@@ -27,11 +27,25 @@ export const config = {
 
   // Setu BillPay pre-built screens (spec 002). Hosts: sandbox https://sandbox-coudc.setu.co,
   // QA https://qa-coudc.setu.co, prod https://coudc.setu.co.
-  setuBillpayBaseUrl: (process.env.SETU_BILLPAY_BASE_URL || "https://sandbox-coudc.setu.co").replace(/\/+$/, ""),
-  setuBillpayClientId: process.env.SETU_BILLPAY_CLIENT_ID,
-  setuBillpaySecret: process.env.SETU_BILLPAY_SECRET,
-  setuBillpayPartnerId: process.env.SETU_BILLPAY_PARTNER_ID,
-  setuBillpayOrgId: process.env.SETU_BILLPAY_ORG_ID,
+  setuBillpayBaseUrl: (
+    process.env.SETU_BILLPAY_BASE_URL ||
+    process.env.SETU_PROD_BASE_URL ||
+    (process.env.SETU_ENVIRONMENT === "production" ? "https://coudc.setu.co" : "https://sandbox-coudc.setu.co")
+  ).replace(/\/+$/, ""),
+  setuBillpayClientId:
+    process.env.SETU_BILLPAY_CLIENT_ID ||
+    process.env.SETU_PROD_CLIENT_ID ||
+    process.env.SETU_UAT_CLIENT_ID,
+  setuBillpaySecret:
+    process.env.SETU_BILLPAY_SECRET ||
+    process.env.SETU_PROD_CLIENT_SECRET ||
+    process.env.SETU_UAT_CLIENT_SECRET,
+  setuBillpayPartnerId:
+    process.env.SETU_BILLPAY_PARTNER_ID ||
+    process.env.SETU_PROD_PARTNER_ID,
+  setuBillpayOrgId:
+    process.env.SETU_BILLPAY_ORG_ID ||
+    process.env.SETU_PROD_ORG_ID,
   setuBillpayWebhookApiKey: process.env.SETU_BILLPAY_WEBHOOK_API_KEY,
 
   // InstantPay Identity & Verification Config

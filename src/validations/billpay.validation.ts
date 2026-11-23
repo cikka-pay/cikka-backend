@@ -18,3 +18,12 @@ export const createBillpaySessionSchema = z
   .default({});
 
 export type CreateBillpaySessionBody = z.infer<typeof createBillpaySessionSchema>;
+
+export const fetchCardBillSchema = z.object({
+  billerId: z.string().trim().min(1).max(100),
+  last4: z.string().trim().min(4).max(4),
+  mobileNumber: z.string().trim().optional(),
+});
+
+export type FetchCardBillBody = z.infer<typeof fetchCardBillSchema>;
+
