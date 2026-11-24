@@ -20,11 +20,13 @@
     "publish:products": "tsx scripts/publish-all-pending-products.ts",
     "prisma:studio": "prisma studio",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:generate": "prisma generate"
+    "prisma:generate": "prisma generate",
+    "setu:smoke": "tsx scripts/setu-smoke-test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1151.0",
     "@aws-sdk/s3-request-presigner": "^3.1151.0",
+    "@google-cloud/storage": "^7.22.0",
     "@opentelemetry/api": "^1.10.0",
     "@prisma/adapter-pg": "7.10.0",
     "@prisma/client": "7.10.0",
