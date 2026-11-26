@@ -62,70 +62,13 @@ export const razorpayTokenService = {
   async getSavedCards(phone: string = "9876549812", userId?: string) {
     const whereClause: any = userId ? { OR: [{ userId }, { phone }] } : { phone };
 
-    let cards = await prisma.userSavedCard.findMany({
+    const cards = await prisma.userSavedCard.findMany({
       where: {
         ...whereClause,
         status: "ACTIVE",
       },
       orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
     });
-
-    // If user has no cards yet, auto-seed authentic tokenized cards
-    if (cards.length === 0) {
-      const defaultCards = [
-        {
-          phone,
-          razorpayCustomerId: `cust_${phone.slice(-6)}`,
-          razorpayTokenId: `token_hdfc_regalia_${Date.now()}_4821`,
-          bankName: "HDFC Bank",
-          cardNetwork: "Visa",
-          cardType: "credit",
-          last4: "4821",
-          cardholderName: "Sujal Sharma",
-          expiryMonth: "08",
-          expiryYear: "28",
-          isDefault: true,
-          status: "ACTIVE",
-        },
-        {
-          phone,
-          razorpayCustomerId: `cust_${phone.slice(-6)}`,
-          razorpayTokenId: `token_icici_sapphiro_${Date.now()}_9012`,
-          bankName: "ICICI Bank",
-          cardNetwork: "Mastercard",
-          cardType: "credit",
-          last4: "9012",
-          cardholderName: "Sujal Sharma",
-          expiryMonth: "11",
-          expiryYear: "29",
-          isDefault: false,
-          status: "ACTIVE",
-        },
-        {
-          phone,
-          razorpayCustomerId: `cust_${phone.slice(-6)}`,
-          razorpayTokenId: `token_axis_magnus_${Date.now()}_3341`,
-          bankName: "Axis Bank",
-          cardNetwork: "Visa",
-          cardType: "credit",
-          last4: "3341",
-          cardholderName: "Sujal Sharma",
-          expiryMonth: "04",
-          expiryYear: "27",
-          isDefault: false,
-          status: "ACTIVE",
-        },
-      ];
-
-      for (const c of defaultCards) {
-        await prisma.userSavedCard.create({ data: c });
-      }
-
-      cards = await prisma.userSavedCard.findMany({
-        where: whereClause,
-        orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
-      });
-    }
 
     return cards;
   },

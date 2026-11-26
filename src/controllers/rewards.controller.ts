@@ -175,7 +175,8 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     productId,
     productName = "Cikka Curated Reward",
     productValue = 1000, // In Rupees (e.g. ₹1,000)
-    pointsRequired = 1000,
+    pointsRequired,
+    points_required,
     customerName,
     customerEmail,
     customerPhone,
@@ -183,8 +184,9 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     delivery_option,
   } = req.body;
 
+  const clientPointsRequired = pointsRequired ?? points_required;
   let numProductValue = Number(productValue) || 1000;
-  let numPointsRequired = Number(pointsRequired) || numProductValue;
+  let numPointsRequired = Number(clientPointsRequired) || numProductValue;
   const isExpress = Boolean(is_express || delivery_option === "express");
 
   // Catalog Price & Points Integrity: Verify against authoritative database catalog if productId is provided
@@ -194,7 +196,7 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
       const authoritativePrice = Number(catalogItem.price);
       const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(authoritativePrice);
 
-      if (pointsRequired !== undefined && Number(pointsRequired) < authoritativePoints) {
+      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < authoritativePoints) {
         res.status(400).json({
           success: false,
           error: `Points required cannot be less than catalog value (${authoritativePoints} CI Points)`,
@@ -212,32 +214,22 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
       }
 
       numProductValue = authoritativePrice;
-      numPointsRequired = authoritativePoints;
+      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, authoritativePoints);
     }
   }
 
-  // Validate CI Points Balance
+  // Validate CI Points Balance against authenticated user wallet only
   const authUserId = (req as any).user?.id;
-  const cleanPhone = String(customerPhone || "").replace(/\D/g, "").slice(-10);
-
-  let user = authUserId
-    ? await prisma.user.findUnique({ where: { id: authUserId } })
-    : cleanPhone
-    ? await prisma.user.findFirst({
-        where: {
-          OR: [
-            { phone: { contains: cleanPhone } },
-            { phone: String(customerPhone) },
-          ],
-        },
-      })
-    : null;
-
-  let userBalance = 0;
-  if (user) {
-    const wallet = await walletService.getBalance(user.id);
-    userBalance = wallet.ciPoints;
+  if (!authUserId) {
+    res.status(401).json({
+      success: false,
+      error: "Please sign in to redeem CI Points.",
+    });
+    return;
   }
+
+  const wallet = await walletService.getBalance(authUserId);
+  const userBalance = wallet.ciPoints;
 
   if (userBalance < numPointsRequired) {
     res.status(400).json({
@@ -354,21 +346,11 @@ async function executeRedemptionFulfillment(params: {
   const expressFee = is_express ? 50.0 : 0.0;
   const customerFeePaid = Number((11.79 + expressFee).toFixed(2));
 
-  // 1. Resolve User and Generate Identifiers
-  const cleanPhone = String(customer_phone || "").replace(/\D/g, "").slice(-10);
-  let user = authenticatedUserId
-    ? await prisma.user.findUnique({ where: { id: authenticatedUserId } })
-    : cleanPhone
-    ? await prisma.user.findFirst({
-        where: {
-          OR: [
-            { phone: { contains: cleanPhone } },
-            { phone: String(customer_phone) },
-          ],
-        },
-      })
-    : null;
-
+  // 1. Resolve Authenticated User (never resolve wallet from shipping customer_phone)
+  if (!authenticatedUserId) {
+    throw new Error("Please sign in to redeem CI Points.");
+  }
+  const user = await prisma.user.findUnique({ where: { id: authenticatedUserId } });
   const resolvedUserId = user?.id || authenticatedUserId;
   if (!resolvedUserId) {
     throw new Error("A valid authenticated user account is required to redeem rewards.");
@@ -786,7 +768,8 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
     productId,
     product_name = "Cikka Rewards Store Product",
     product_value = 1000,
-    points_required = 1000,
+    points_required,
+    pointsRequired,
     is_express,
     delivery_option,
     customer_name = "Cikka Member",
@@ -802,7 +785,8 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
     return;
   }
 
-  let numPointsRequired = Number(points_required) || 1000;
+  const clientPointsRequired = pointsRequired ?? points_required;
+  let numPointsRequired = Number(clientPointsRequired) || 1000;
   let numProductValue = Number(product_value) || 1000;
   const isExpress = Boolean(is_express || delivery_option === "express");
 
@@ -810,7 +794,7 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
     const catalogItem = await prisma.product.findUnique({ where: { id: productId } });
     if (catalogItem) {
       const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(Number(catalogItem.price));
-      if (points_required !== undefined && Number(points_required) < authoritativePoints) {
+      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < authoritativePoints) {
         res.status(400).json({
           success: false,
           error: `Points required cannot be less than catalog value (${authoritativePoints} CI Points)`,
@@ -818,32 +802,22 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
         return;
       }
       numProductValue = Number(catalogItem.price);
-      numPointsRequired = authoritativePoints;
+      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, authoritativePoints);
     }
   }
 
-  // Validate CI Points Balance
+  // Validate CI Points Balance against authenticated user wallet only
   const authUserId = (req as any).user?.id;
-  const cleanPhone = String(customer_phone || "").replace(/\D/g, "").slice(-10);
-
-  let user = authUserId
-    ? await prisma.user.findUnique({ where: { id: authUserId } })
-    : cleanPhone
-    ? await prisma.user.findFirst({
-        where: {
-          OR: [
-            { phone: { contains: cleanPhone } },
-            { phone: String(customer_phone) },
-          ],
-        },
-      })
-    : null;
-
-  let userBalance = 0;
-  if (user) {
-    const wallet = await walletService.getBalance(user.id);
-    userBalance = wallet.ciPoints;
+  if (!authUserId) {
+    res.status(401).json({
+      success: false,
+      error: "Please sign in to redeem CI Points.",
+    });
+    return;
   }
+
+  const wallet = await walletService.getBalance(authUserId);
+  const userBalance = wallet.ciPoints;
 
   if (userBalance < numPointsRequired) {
     res.status(400).json({
