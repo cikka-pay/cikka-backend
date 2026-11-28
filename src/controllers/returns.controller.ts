@@ -6,6 +6,7 @@ import { shipwayService } from "../services/shipway.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayService } from "../services/razorpay.service";
 import { walletService } from "../services/wallet.service";
+import { createUserNotificationSafely } from "../utils/userNotifications";
 
 export const listReturns = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -238,6 +239,45 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     include: { order: true, product: true },
   });
 
+  if (updatedReturn.order?.userId) {
+    const returnStatusMsgs: Record<string, { title: string; body: string }> = {
+      APPROVED: {
+        title: `Return Approved · #${updatedReturn.order.orderNumber}`,
+        body: `Your return for ${updatedReturn.product?.name || "your item"} is approved. Reverse pickup is being scheduled.`,
+      },
+      REJECTED: {
+        title: `Return Update · #${updatedReturn.order.orderNumber}`,
+        body: `Your return request for ${updatedReturn.product?.name || "your item"} could not be approved.`,
+      },
+      REFUNDED: {
+        title: `Refund Processed · #${updatedReturn.order.orderNumber}`,
+        body: `₹${Number(updatedReturn.refundAmount).toLocaleString("en-IN")} refund has been initiated to your original payment method.`,
+      },
+    };
+    const msg = returnStatusMsgs[String(status).toUpperCase()];
+    if (msg) {
+      await createUserNotificationSafely({
+        userId: updatedReturn.order.userId,
+        category: "orders",
+        title: msg.title,
+        body: msg.body,
+        screen: "orders",
+        params: {
+          highlightOrderId: updatedReturn.order.id,
+          orderNumber: updatedReturn.order.orderNumber,
+        },
+        actionLabel: "Track Order",
+        metadata: {
+          type: "RETURN_UPDATE",
+          orderId: updatedReturn.order.id,
+          orderNumber: updatedReturn.order.orderNumber,
+          returnId: updatedReturn.id,
+          status: String(status),
+        },
+      });
+    }
+  }
+
   res.json({
     ...updatedReturn,
     reverseDetails,
@@ -389,7 +429,20 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
       },
     }).catch(() => {});
 
-    res.status(201).json({
+    if (order.userId) {
+      await createUserNotificationSafely({
+        userId: order.userId,
+        category: "orders",
+        title: `In-Transit Return Approved · #${order.orderNumber}`,
+        body: `₹${effectiveRefundAmount.toFixed(2)} instant refund initiated for your cancelled transit parcel.`,
+        screen: "orders",
+        params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+        actionLabel: "Track Order",
+        metadata: { type: "RETURN_UPDATE", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+      });
+    }
+
+  res.status(201).json({
       success: true,
       inTransit: true,
       autoApproved: true,
@@ -434,6 +487,19 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
       },
     },
   }).catch(() => {});
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Return Requested · #${order.orderNumber}`,
+      body: `We received your return request for ${ret.product?.name || "your item"}. Seller review is underway.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: { type: "RETURN_REQUESTED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+    });
+  }
 
   res.status(201).json({
     success: true,
@@ -815,6 +881,24 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
         },
       },
     }).catch(() => {});
+  }
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Exchange Confirmed · #${order.orderNumber}`,
+      body: `Your exchange to ${newProduct.name} is approved and scheduled.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: {
+        type: "EXCHANGE_CONFIRMED",
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        returnId: ret.id,
+      },
+    });
   }
 
   res.status(201).json({

@@ -59,4 +59,8 @@ router.get("/resend/overview", adminResend.getResendOverview);
 router.post("/resend/test", adminResend.sendTestEmail);
 router.get("/resend/preview/:templateId", adminResend.getTemplatePreviewHandler);
 
+// User Notification Drops & Deal Campaigns
+import { broadcastUserNotificationHandler } from "../controllers/user-notification.controller";
+router.post("/user-notifications/broadcast", broadcastUserNotificationHandler);
+
 export default router;

@@ -645,6 +645,7 @@ model User {
   orders        Order[]
   vouchers      UserVoucher[]
   notifications UserNotification[]
+  pushTokens    UserPushToken[]
   reviews       ProductReview[]
   bbpsTransactions BbpsTransaction[]
 
@@ -755,6 +756,20 @@ model UserNotification {
   @@index([userId, read])
   @@index([userId, createdAt])
   @@map("user_notifications")
+}
+
+model UserPushToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  platform  String   @default("android") // android | ios | web
+  deviceId  String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("user_push_tokens")
 }
 
 

@@ -285,6 +285,96 @@ function extractFields(p: Record<string, unknown>): Record<keyof TxnFields, unkn
 
 const MAX_WRITE_ATTEMPTS = 3;
 
+async function emitBbpsStatusNotification(params: {
+  userId: string;
+  target: BbpsTxnStatus;
+  billerName: string;
+  amount: number;
+  bbpsTxnId: string;
+  errorMessage?: string | null;
+}) {
+  const { userId, target, billerName, amount, bbpsTxnId, errorMessage } = params;
+  if (!userId) return;
+  const { createUserNotificationSafely } = await import("../utils/userNotifications");
+
+  if (target === BbpsTxnStatus.FAILED) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `${billerName} Payment Failed`,
+      body:
+        errorMessage ||
+        `Payment of ₹${amount.toLocaleString("en-IN")} could not be completed. Tap to inspect.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "failed" },
+      actionLabel: "View Failed Bill",
+      metadata: {
+        type: "BILL_FAILED",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "FAILED",
+      },
+    });
+    return;
+  }
+
+  if (target === BbpsTxnStatus.SUCCESS) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `Bill Paid: ${billerName}`,
+      body: `₹${amount.toLocaleString("en-IN")} payment settled successfully via BBPS.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "utilities" },
+      actionLabel: "View Receipt",
+      metadata: {
+        type: "BILL_PAID",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "SUCCESS",
+      },
+    });
+
+    // Mark matching unread BILL_DUE reminders for this biller as read
+    const token = billerName.toLowerCase().split(/\s+/)[0];
+    if (token && token.length >= 3) {
+      await prisma.userNotification
+        .updateMany({
+          where: {
+            userId,
+            category: "bills",
+            read: false,
+            title: { contains: token, mode: "insensitive" },
+          },
+          data: { read: true },
+        })
+        .catch(() => { });
+    }
+    return;
+  }
+
+  if (target === BbpsTxnStatus.REFUNDED) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `Bill Refunded: ${billerName}`,
+      body: `₹${amount.toLocaleString("en-IN")} for ${billerName} has been refunded.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "utilities" },
+      actionLabel: "View Receipt",
+      metadata: {
+        type: "BILL_REFUNDED",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "REFUNDED",
+      },
+    });
+  }
+}
+
 async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record<string, unknown>): Promise<void> {
   const orderId = str(p.orderId);
   const refId = str(p.refId);
@@ -318,25 +408,14 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
           },
         });
         await applyRewards(event, created);
-        if (target === BbpsTxnStatus.FAILED && userId) {
-          const { createUserNotificationSafely } = await import("../utils/userNotifications");
-          await createUserNotificationSafely({
+        if (userId) {
+          await emitBbpsStatusNotification({
             userId,
-            category: "bills",
-            title: `${created.billerName || "Bill"} Payment Failed`,
-            body: err.message || `Payment of ₹${Number(created.amountPaid ?? created.billAmount ?? 0).toLocaleString("en-IN")} could not be completed.`,
-            screen: "payment-history",
-            params: {
-              highlightTxId: created.bbpsTxnId || created.refId || created.setuOrderId || created.id,
-              initialFilter: "failed",
-            },
-            actionLabel: "View Failed Bill",
-            metadata: {
-              bbpsTxnId: created.bbpsTxnId || created.refId || created.id,
-              billerName: created.billerName,
-              amount: Number(created.amountPaid ?? created.billAmount ?? 0),
-              status: "FAILED",
-            },
+            target,
+            billerName: created.billerName || "Bill",
+            amount: Number(created.amountPaid ?? created.billAmount ?? 0),
+            bbpsTxnId: created.bbpsTxnId || created.refId || created.setuOrderId || created.id,
+            errorMessage: err.message,
           });
         }
         return;
@@ -375,33 +454,23 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
 
     await applyRewards(event, { ...existing, ...(data as Partial<BbpsTransaction>) });
     if (
-      target === BbpsTxnStatus.FAILED &&
       transition &&
-      existing.status !== BbpsTxnStatus.FAILED &&
+      (target === BbpsTxnStatus.FAILED ||
+        target === BbpsTxnStatus.SUCCESS ||
+        target === BbpsTxnStatus.REFUNDED) &&
       (userId || existing.userId)
     ) {
-      const { createUserNotificationSafely } = await import("../utils/userNotifications");
       const targetUserId = (userId || existing.userId) as string;
       const amtNum = Number(fields.amountPaid ?? fields.billAmount ?? existing.amountPaid ?? existing.billAmount ?? 0);
       const billerNameStr = (typeof fields.billerName === "string" && fields.billerName) || existing.billerName || "Bill";
       const bbpsTxnIdStr = (typeof fields.bbpsTxnId === "string" && fields.bbpsTxnId) || existing.bbpsTxnId || existing.refId || existing.id;
-      await createUserNotificationSafely({
+      await emitBbpsStatusNotification({
         userId: targetUserId,
-        category: "bills",
-        title: `${billerNameStr} Payment Failed`,
-        body: err.message || `Payment of ₹${amtNum.toLocaleString("en-IN")} failed. Tap to inspect or raise an issue.`,
-        screen: "payment-history",
-        params: {
-          highlightTxId: bbpsTxnIdStr,
-          initialFilter: "failed",
-        },
-        actionLabel: "View Failed Bill",
-        metadata: {
-          bbpsTxnId: bbpsTxnIdStr,
-          billerName: billerNameStr,
-          amount: amtNum,
-          status: "FAILED",
-        },
+        target,
+        billerName: billerNameStr,
+        amount: amtNum,
+        bbpsTxnId: bbpsTxnIdStr,
+        errorMessage: err.message,
       });
     }
     return;

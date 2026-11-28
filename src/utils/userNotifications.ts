@@ -1,4 +1,20 @@
 import { prisma } from "../config/prisma";
+import { emitUserNotification, type LiveUserNotificationPayload } from "./notificationBus";
+import { dispatchExpoPushForNotification } from "./expoPush";
+
+export const PREFS_SENTINEL_CATEGORY = "__prefs__";
+
+export interface UserNotificationPreferences {
+  billReminders: boolean;
+  mallUpdates: boolean;
+  campaignOffers: boolean;
+}
+
+export const DEFAULT_USER_NOTIFICATION_PREFERENCES: UserNotificationPreferences = {
+  billReminders: true,
+  mallUpdates: true,
+  campaignOffers: true,
+};
 
 export type NotificationTargetScreen =
   | "wallet"
@@ -154,39 +170,141 @@ export function isWalletCreditOrCashbackNotification(notif: {
   );
 }
 
+export function formatNotificationTimeAgo(date: Date): string {
+  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 60) return "Just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return "Yesterday";
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return date.toLocaleDateString("en-IN", { month: "short", day: "numeric" });
+}
+
+export function formatUserNotification(n: {
+  id: string;
+  category: string;
+  title: string;
+  body: string;
+  read: boolean;
+  metadata: unknown;
+  createdAt: Date;
+}): LiveUserNotificationPayload {
+  const meta =
+    n.metadata && typeof n.metadata === "object"
+      ? (n.metadata as Record<string, unknown>)
+      : undefined;
+  return {
+    id: n.id,
+    category: n.category,
+    type: typeof meta?.type === "string" ? meta.type : undefined,
+    title: n.title,
+    desc: n.body,
+    time: formatNotificationTimeAgo(n.createdAt),
+    read: n.read,
+    metadata: meta ?? null,
+    created_at: n.createdAt.toISOString(),
+    createdAt: n.createdAt.toISOString(),
+  };
+}
+
+export async function getUserNotificationPreferences(
+  userId: string,
+): Promise<UserNotificationPreferences> {
+  if (!userId) return { ...DEFAULT_USER_NOTIFICATION_PREFERENCES };
+  try {
+    const row = await prisma.userNotification.findFirst({
+      where: { userId, category: PREFS_SENTINEL_CATEGORY },
+      orderBy: { createdAt: "desc" },
+    });
+    const meta =
+      row?.metadata && typeof row.metadata === "object"
+        ? (row.metadata as Record<string, unknown>)
+        : {};
+    return {
+      billReminders:
+        typeof meta.billReminders === "boolean"
+          ? meta.billReminders
+          : DEFAULT_USER_NOTIFICATION_PREFERENCES.billReminders,
+      mallUpdates:
+        typeof meta.mallUpdates === "boolean"
+          ? meta.mallUpdates
+          : DEFAULT_USER_NOTIFICATION_PREFERENCES.mallUpdates,
+      campaignOffers:
+        typeof meta.campaignOffers === "boolean"
+          ? meta.campaignOffers
+          : DEFAULT_USER_NOTIFICATION_PREFERENCES.campaignOffers,
+    };
+  } catch {
+    return { ...DEFAULT_USER_NOTIFICATION_PREFERENCES };
+  }
+}
+
+export async function saveUserNotificationPreferences(
+  userId: string,
+  updates: Partial<UserNotificationPreferences>,
+): Promise<UserNotificationPreferences> {
+  const current = await getUserNotificationPreferences(userId);
+  const next: UserNotificationPreferences = {
+    billReminders:
+      typeof updates.billReminders === "boolean"
+        ? updates.billReminders
+        : current.billReminders,
+    mallUpdates:
+      typeof updates.mallUpdates === "boolean"
+        ? updates.mallUpdates
+        : current.mallUpdates,
+    campaignOffers:
+      typeof updates.campaignOffers === "boolean"
+        ? updates.campaignOffers
+        : current.campaignOffers,
+  };
+
+  const existing = await prisma.userNotification.findFirst({
+    where: { userId, category: PREFS_SENTINEL_CATEGORY },
+    orderBy: { createdAt: "desc" },
+  });
+
+  if (existing) {
+    await prisma.userNotification.update({
+      where: { id: existing.id },
+      data: { metadata: next as any, read: true },
+    });
+  } else {
+    await prisma.userNotification.create({
+      data: {
+        userId,
+        category: PREFS_SENTINEL_CATEGORY,
+        title: "Notification Preferences",
+        body: "User notification channel preferences",
+        read: true,
+        metadata: next as any,
+      },
+    });
+  }
+
+  return next;
+}
+
 export function isExcludedUserNotification(notif: {
   category?: string | null;
   title?: string | null;
   body?: string | null;
   metadata?: unknown;
 }): boolean {
-  if (isWalletCreditOrCashbackNotification(notif)) {
+  if (String(notif.category || "").trim() === PREFS_SENTINEL_CATEGORY) {
     return true;
   }
-  const category = String(notif.category || "").trim().toLowerCase();
-  if (category === "orders" || category === "order") {
-    return true;
-  }
-  const meta =
-    notif.metadata && typeof notif.metadata === "object"
-      ? (notif.metadata as Record<string, unknown>)
-      : null;
-  const screen = String(meta?.screen || "").trim().toLowerCase();
-  if (screen === "orders") {
-    return true;
-  }
-  const title = String(notif.title || "").trim().toLowerCase();
-  return (
-    /^(reward\s+)?order\s+(confirmed|dispatched|shipped|delivered|cancelled)/.test(title) ||
-    /^out\s+for\s+delivery/.test(title)
-  );
+  return isWalletCreditOrCashbackNotification(notif);
 }
 
 export async function createUserNotificationSafely(
   input: CreateUserNotificationInput,
   client?: PrismaLikeClient,
-): Promise<void> {
-  if (!input.userId) return;
+): Promise<LiveUserNotificationPayload | null> {
+  if (!input.userId) return null;
   if (
     isExcludedUserNotification({
       category: input.category,
@@ -195,10 +313,23 @@ export async function createUserNotificationSafely(
       metadata: { ...(input.metadata || {}), screen: input.screen },
     })
   ) {
-    return;
+    return null;
   }
 
   try {
+    const prefs = await getUserNotificationPreferences(input.userId);
+    const metaType = String(input.metadata?.type || "").toUpperCase();
+    const isCampaign = Boolean(input.metadata?.isCampaign);
+    if (input.category === "bills" && metaType === "BILL_DUE" && !prefs.billReminders) {
+      return null;
+    }
+    if (input.category === "orders" && !prefs.mallUpdates) {
+      return null;
+    }
+    if (isCampaign && !prefs.campaignOffers) {
+      return null;
+    }
+
     const db = client ?? prisma;
     const metadata = buildNotificationMetadata(
       {
@@ -209,7 +340,7 @@ export async function createUserNotificationSafely(
       input.metadata,
     );
 
-    await db.userNotification.create({
+    const created = await db.userNotification.create({
       data: {
         userId: input.userId,
         category: input.category,
@@ -218,7 +349,13 @@ export async function createUserNotificationSafely(
         metadata: metadata as any,
       },
     });
+
+    const formatted = formatUserNotification(created);
+    emitUserNotification(input.userId, formatted);
+    void dispatchExpoPushForNotification(input.userId, formatted);
+    return formatted;
   } catch (err) {
     console.warn("[UserNotification] Non-fatal notification write error:", err);
+    return null;
   }
 }

@@ -43,12 +43,12 @@ export const getUserAddress = asyncHandler(async (req: Request, res: Response) =
     return;
   }
 
-  const orConditions: any[] = [];
-  if (targetUserId) orConditions.push({ userId: targetUserId });
-  if (targetPhone) orConditions.push({ phone: targetPhone });
+  const whereClause = targetUserId
+    ? { userId: targetUserId }
+    : { phone: targetPhone };
 
   const rawAddresses = await prisma.userAddress.findMany({
-    where: orConditions.length > 1 ? { OR: orConditions } : orConditions[0],
+    where: whereClause,
     orderBy: [{ isDefault: "desc" }, { updatedAt: "desc" }],
   });
 
