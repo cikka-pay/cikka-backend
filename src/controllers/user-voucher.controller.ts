@@ -16,12 +16,30 @@ export const listUserVouchers = asyncHandler(async (req: Request, res: Response)
   });
 
   // Reward Store policy: coupons never expire — normalize validTill & legacy EXPIRED rows.
-  const vouchers = dbVouchers.map((v) => ({
-    ...v,
-    validTill: null,
-    neverExpires: true,
-    status: v.status === "EXPIRED" ? "ACTIVE" : v.status,
-  }));
+  // Compute real-time global serial number across all Cikka users based on issuance order.
+  const vouchers = await Promise.all(
+    dbVouchers.map(async (v) => {
+      const globalSerialNumber = v.createdAt
+        ? await prisma.userVoucher.count({
+            where: {
+              OR: [
+                { createdAt: { lt: v.createdAt } },
+                { createdAt: v.createdAt, id: { lte: v.id } },
+              ],
+            },
+          })
+        : undefined;
+      return {
+        ...v,
+        ...(typeof globalSerialNumber === "number" && globalSerialNumber > 0
+          ? { globalSerialNumber }
+          : {}),
+        validTill: null,
+        neverExpires: true,
+        status: v.status === "EXPIRED" ? "ACTIVE" : v.status,
+      };
+    })
+  );
 
   // Compute brand groupings
   const brandMap = new Map<string, {
