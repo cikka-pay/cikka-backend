@@ -620,6 +620,56 @@ async function executeRedemptionFulfillment(params: {
     });
   }
 
+  // 10b. Push Rewards Store product order to Shipway LIVE API and persist Shipway IDs / AWB
+  let rewardShipwayResult: Awaited<ReturnType<typeof shipwayService.pushOrderData>> | null = null;
+  try {
+    rewardShipwayResult = await shipwayService.pushOrderData({
+      order_id: finalOrderId,
+      order_status: "Pending",
+      shipment_status: "PLACED",
+      customer_name: customer_name || "Cikka Rewards Member",
+      customer_email: customer_email || "customer@cikka.club",
+      customer_phone: customer_phone || "9876549812",
+      delivery_address: delivery_address || `${city} (${pincode})`,
+      city: city || "Mumbai",
+      pincode: pincode || "400001",
+      pickup_pincode: pickup_pincode || "122008",
+      carrier_name: carrier_name || "Standard Express Delivery",
+      shipping_mode: is_express ? "express_24_48h" : "standard",
+      total_amount: numProductValue,
+      products: [
+        {
+          product: product_name || "Rewards Store Item",
+          price: numProductValue,
+          product_code: String(productId),
+          product_quantity: 1,
+        },
+      ],
+    });
+
+    if (
+      rewardShipwayResult &&
+      (rewardShipwayResult.awb_number ||
+        rewardShipwayResult.shipway_order_id ||
+        rewardShipwayResult.shipway_shipment_id ||
+        rewardShipwayResult.label_url ||
+        rewardShipwayResult.carrier_name)
+    ) {
+      await prisma.order.update({
+        where: { id: dbOrder.id },
+        data: {
+          ...(rewardShipwayResult.awb_number ? { trackingNumber: rewardShipwayResult.awb_number } : {}),
+          ...(rewardShipwayResult.carrier_name ? { courier: rewardShipwayResult.carrier_name } : {}),
+          ...(rewardShipwayResult.shipway_order_id ? { shipwayOrderId: rewardShipwayResult.shipway_order_id } : {}),
+          ...(rewardShipwayResult.shipway_shipment_id ? { shipwayShipmentId: rewardShipwayResult.shipway_shipment_id } : {}),
+          ...(rewardShipwayResult.label_url ? { shippingLabelUrl: rewardShipwayResult.label_url } : {}),
+        },
+      });
+    }
+  } catch (swErr: any) {
+    console.warn(`[Shipway Rewards Creation Notice] Order #${finalOrderId}: ${swErr.message}`);
+  }
+
   return {
     order_id: finalOrderId,
     redemption_id: redemptionId,
@@ -635,8 +685,11 @@ async function executeRedemptionFulfillment(params: {
     transfer_id: transferResult?.transferId,
     settlement_id: settlement.id,
     hold_until: holdUntil,
-    awb: null,
-    courier: carrier_name,
+    awb: rewardShipwayResult?.awb_number || null,
+    shipway_order_id: rewardShipwayResult?.shipway_order_id || finalOrderId,
+    shipway_shipment_id: rewardShipwayResult?.shipway_shipment_id || null,
+    label_url: rewardShipwayResult?.label_url || null,
+    courier: rewardShipwayResult?.carrier_name || carrier_name,
     tracking_url: `/api/shipway/tracking/${finalOrderId}`,
     wallet: walletDebitResult
       ? {

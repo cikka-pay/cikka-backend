@@ -130,6 +130,46 @@ export const SHIPWAY_STATUS_MAP: Record<string, { description: string; category:
   SHNDR20: { description: "Delivery Not Attempted", category: "Pending" },
 };
 
+function inferIndianStateFromPincode(pincode?: string, city?: string): string {
+  const pin = String(pincode || "").replace(/\D/g, "");
+  if (pin.length >= 2) {
+    const p2 = parseInt(pin.slice(0, 2), 10);
+    const p3 = pin.length >= 3 ? parseInt(pin.slice(0, 3), 10) : 0;
+    if (p2 === 11) return "Delhi";
+    if (p2 === 12 || p2 === 13) return "Haryana";
+    if (p2 >= 14 && p2 <= 16) return p3 === 160 ? "Chandigarh" : "Punjab";
+    if (p2 === 17) return "Himachal Pradesh";
+    if (p2 === 18 || p2 === 19) return "Jammu and Kashmir";
+    if (p2 >= 20 && p2 <= 28) return "Uttar Pradesh";
+    if (p2 >= 30 && p2 <= 34) return "Rajasthan";
+    if (p2 >= 36 && p2 <= 39) return "Gujarat";
+    if (p2 >= 40 && p2 <= 44) return "Maharashtra";
+    if (p2 >= 45 && p2 <= 48) return "Madhya Pradesh";
+    if (p2 === 49) return "Chhattisgarh";
+    if (p2 === 50) return "Telangana";
+    if (p2 >= 51 && p2 <= 53) return "Andhra Pradesh";
+    if (p2 >= 56 && p2 <= 59) return "Karnataka";
+    if (p2 >= 60 && p2 <= 64) return "Tamil Nadu";
+    if (p2 >= 67 && p2 <= 69) return "Kerala";
+    if (p2 >= 70 && p2 <= 74) return "West Bengal";
+    if (p2 >= 75 && p2 <= 77) return "Odisha";
+    if (p2 === 78) return "Assam";
+    if (p2 >= 80 && p2 <= 85) return "Bihar";
+  }
+  const c = (city || "").toLowerCase();
+  if (/bhopal|indore|gwalior|jabalpur|ujjain/.test(c)) return "Madhya Pradesh";
+  if (/delhi|new delhi/.test(c)) return "Delhi";
+  if (/bengaluru|bangalore|mysuru|mysore/.test(c)) return "Karnataka";
+  if (/hyderabad|secunderabad/.test(c)) return "Telangana";
+  if (/chennai|coimbatore|madurai/.test(c)) return "Tamil Nadu";
+  if (/kolkata|howrah/.test(c)) return "West Bengal";
+  if (/jaipur|udaipur|jodhpur/.test(c)) return "Rajasthan";
+  if (/ahmedabad|surat|vadodara|rajkot/.test(c)) return "Gujarat";
+  if (/lucknow|noida|kanpur|varanasi|agra|ghaziabad/.test(c)) return "Uttar Pradesh";
+  if (/gurugram|gurgaon|faridabad/.test(c)) return "Haryana";
+  return "India";
+}
+
 function getCredentials() {
   return {
     username: config.shipwayUsername || "",
@@ -239,6 +279,8 @@ export const shipwayService = {
     status: string;
     message: string;
     awb_number?: string;
+    shipway_order_id?: string;
+    shipway_shipment_id?: string;
     carrier_name?: string;
     label_url?: string;
     data?: any;
@@ -273,9 +315,38 @@ export const shipwayService = {
 
     const creds = getCredentials();
     const authHeaders = getAuthHeader();
-    const nameParts = (data.customer_name || "Cikka Customer").trim().split(" ");
+
+    // Ekart & other Shipway carriers strictly reject special characters in name/addressLine1
+    const cleanFullName = (data.customer_name || "Cikka Customer")
+      .replace(/^.*?(?:·|•|\||-)\s*/u, "") // strip "HOME · " / "WORK · " prefix if present
+      .replace(/[^A-Za-z\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const nameParts = (cleanFullName || "Cikka Customer").split(" ");
     const firstName = nameParts[0] || "Cikka";
     const lastName = nameParts.slice(1).join(" ") || "Customer";
+
+    const cleanAddress = (data.delivery_address || "123 Cikka Tech Park")
+      .replace(/[/\\|·•–—#&()[\]{}:;'"@!$%^*_+=~`?<>]/g, " ")
+      .replace(/[^A-Za-z0-9\s,.-]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "123 Cikka Tech Park";
+
+    const cleanCity = (data.city || "Mumbai")
+      .replace(/[^A-Za-z\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "Mumbai";
+
+    const resolvedState =
+      (data.state || "").trim() ||
+      inferIndianStateFromPincode(data.pincode, cleanCity);
+
+    const cleanState = resolvedState
+      .replace(/[^A-Za-z\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "India";
+
+    const cleanPhone = String(data.customer_phone || "9876543210").replace(/\D/g, "").slice(-10) || "9876543210";
     const amountStr = String(data.total_amount || 100);
 
     // Automatic Carrier Selection Logic
@@ -319,6 +390,9 @@ export const shipwayService = {
       generate_label: isPendingPlacement ? "0" : "1",
       assign_awb: isPendingPlacement ? "0" : "1",
       auto_assign_awb: isPendingPlacement ? "0" : "1",
+      is_insured: "0",
+      protect: "0",
+      insurance: "0",
       awb_number: data.awb_number || "",
       gst_no: "",
       seller_gst_no: "",
@@ -337,27 +411,36 @@ export const shipwayService = {
       order_total: amountStr,
       payment_type: data.payment_type === "COD" ? "C" : "P",
       email: data.customer_email || "customer@cikka.club",
-      billing_address: data.delivery_address || "123 Cikka Tech Park",
-      billing_city: data.city || "Mumbai",
-      billing_state: data.state || "Maharashtra",
+      billing_address: cleanAddress,
+      billing_city: cleanCity,
+      billing_state: cleanState,
       billing_country: "India",
       billing_firstname: firstName,
       billing_lastname: lastName,
-      billing_phone: data.customer_phone || "9876543210",
+      billing_phone: cleanPhone,
       billing_zipcode: data.pincode || "400001",
-      shipping_address: data.delivery_address || "123 Cikka Tech Park",
-      shipping_city: data.city || "Mumbai",
-      shipping_state: data.state || "Maharashtra",
+      shipping_address: cleanAddress,
+      shipping_city: cleanCity,
+      shipping_state: cleanState,
       shipping_country: "India",
       shipping_firstname: firstName,
       shipping_lastname: lastName,
-      shipping_phone: data.customer_phone || "9876543210",
+      shipping_phone: cleanPhone,
       shipping_zipcode: data.pincode || "400001",
       order_weight: "0.5",
       order_date: data.order_date || new Date().toISOString().replace("T", " ").slice(0, 19),
     };
 
     try {
+      if (!creds.username || !creds.password) {
+        console.warn(
+          `[Shipway LIVE Warning] Missing SHIPWAY_USERNAME or SHIPWAY_LICENSE_KEY in cikka-backend/.env for Order #${data.order_id}`
+        );
+      }
+      console.log(
+        `[Shipway LIVE -> POST /v2orders] Order #${data.order_id} | Status: ${v2Payload.order_status} | Carrier: ${v2Payload.carrier_name} (${v2Payload.carrier_id || "auto"}) | Pickup: ${data.pickup_pincode || "122008"} -> Dest: ${v2Payload.shipping_zipcode}`
+      );
+
       const response = await axios.post(`${SHIPWAY_PRIMARY_URL}/v2orders`, v2Payload, {
         headers: {
           "Content-Type": "application/json",
@@ -367,10 +450,24 @@ export const shipwayService = {
       });
 
       const resData = response.data;
-      console.log(`[Shipway API] Order #${data.order_id} v2orders response:`, resData);
 
-      // Extract real carrier AWB from Shipway response
+      // Extract real Shipway Order ID, Shipment ID & Carrier AWB from Shipway response
+      const shipwayOrderId =
+        resData?.order_id ||
+        resData?.data?.order_id ||
+        resData?.response?.order_id ||
+        (typeof resData?.message === "object" ? resData?.message?.order_id : undefined) ||
+        data.order_id;
+
+      const shipwayShipmentId =
+        resData?.shipment_id ||
+        resData?.data?.shipment_id ||
+        resData?.response?.shipment_id ||
+        (typeof resData?.message === "object" ? resData?.message?.shipment_id : undefined);
+
       const realAwb =
+        resData?.awb_response?.AWB ||
+        resData?.awb_response?.awb_number ||
         resData?.awb_number ||
         resData?.awb ||
         resData?.data?.awb_number ||
@@ -379,6 +476,7 @@ export const shipwayService = {
         (typeof resData?.message === "object" ? resData?.message?.awb_number : undefined);
 
       const realCarrier =
+        resData?.awb_response?.carrier_name ||
         resData?.carrier_name ||
         resData?.courier_name ||
         resData?.data?.carrier_name ||
@@ -386,16 +484,24 @@ export const shipwayService = {
         data.carrier_name;
 
       const realLabelUrl =
+        resData?.awb_response?.shipping_url ||
         resData?.label_url ||
         resData?.label ||
         resData?.data?.label_url ||
         (realAwb ? `https://app.shipway.com/label/${encodeURIComponent(realAwb)}` : undefined);
+
+      console.log(
+        `[Shipway LIVE <- /v2orders] Order #${data.order_id} | ShipwayOrderId: ${shipwayOrderId || "—"} | ShipmentId: ${shipwayShipmentId || "—"} | AWB: ${realAwb || "pending"} | Carrier: ${realCarrier || "—"} | Response:`,
+        JSON.stringify(resData)
+      );
 
       if (realAwb) {
         return {
           status: "success",
           message: resData?.message || "Order allocated real carrier AWB by Shipway",
           awb_number: String(realAwb),
+          shipway_order_id: shipwayOrderId ? String(shipwayOrderId) : undefined,
+          shipway_shipment_id: shipwayShipmentId ? String(shipwayShipmentId) : undefined,
           carrier_name: String(realCarrier || "Shipway Partner"),
           label_url: realLabelUrl,
           data: resData,
@@ -415,13 +521,19 @@ export const shipwayService = {
         status: "success",
         message: typeof resData?.message === "string" ? resData.message : "Shipway accepted order",
         awb_number: realAwb ? String(realAwb) : undefined,
+        shipway_order_id: shipwayOrderId ? String(shipwayOrderId) : undefined,
+        shipway_shipment_id: shipwayShipmentId ? String(shipwayShipmentId) : undefined,
         carrier_name: realCarrier ? String(realCarrier) : undefined,
         label_url: realLabelUrl,
         data: resData,
       };
     } catch (err: any) {
       const errMsg = err.response?.data?.message || err.response?.data?.error || err.message;
-      console.error(`[Shipway API Error] Order #${data.order_id} failed:`, errMsg);
+      console.error(
+        `[Shipway LIVE Error] Order #${data.order_id} failed (HTTP ${err.response?.status || "?"}):`,
+        errMsg,
+        err.response?.data ? JSON.stringify(err.response.data) : ""
+      );
       return {
         status: "failed",
         message: `Shipway API error: ${typeof errMsg === "string" ? errMsg : JSON.stringify(errMsg)}`,
@@ -886,7 +998,7 @@ export const shipwayService = {
   /**
    * Automatic Carrier Selection Algorithm
    * Supports:
-   * 1. 'standard' (default): 4-5 Days SLA Window with ₹7.00 price difference rule.
+   * 1. 'standard' (default): 4-5 Days SLA Window with ₹9.00 price difference rule.
    * 2. 'express_24_48h': Super-Fast 24-48 Hours Delivery SLA (1-2 Days) for +₹50 customer express fee tier.
    */
   async selectOptimalCarrier(
@@ -973,7 +1085,7 @@ export const shipwayService = {
       console.warn(`[Express 48h Selection Notice]: All 48h express partners exceeded ₹30.00 premium limit over base price ₹${baseStandardPrice}. Falling back to standard selection.`);
     }
 
-    // MODE 1: Standard Shipping Mode (4-5 Days SLA with ₹7.00 price difference rule)
+    // MODE 1: Standard Shipping Mode (4-5 Days SLA with ₹9.00 price difference rule)
     const validSlaCandidates = processedCandidates.filter((c) => c.estimated_days <= 5);
 
     if (validSlaCandidates.length > 0) {
@@ -989,22 +1101,22 @@ export const shipwayService = {
         const cheapest4Day = fourDayCandidates[0];
         const priceDiff = cheapest4Day.delivery_charge - absoluteCheapest.delivery_charge;
 
-        // Rule: If 4-day delivery price difference is <= ₹7.00 over lowest price, opt for 4-day partner!
-        // If price difference is > ₹7.00 (e.g. 7.01), reject 4-day partner and pick lowest price.
-        if (priceDiff <= 7.0) {
+        // Rule: Prioritize 4-day delivery partner if price difference is <= ₹9.00 over lowest price.
+        // Only if the gap exceeds ₹9.00 (e.g. 9.01), fall back to the 5-day / lowest price partner.
+        if (priceDiff <= 9.0) {
           return {
             carrier_id: cheapest4Day.carrier_id,
             courier_name: cheapest4Day.courier_name,
             delivery_charge: cheapest4Day.delivery_charge,
             rto_charge: cheapest4Day.rto_charge,
             estimated_days: cheapest4Day.estimated_days,
-            selection_reason: `Opted for 4-Day Delivery SLA (Price ₹${cheapest4Day.delivery_charge}, Premium +₹${priceDiff.toFixed(2)} <= ₹7.00 limit)`,
+            selection_reason: `Opted for 4-Day Delivery SLA (Price ₹${cheapest4Day.delivery_charge}, Premium +₹${priceDiff.toFixed(2)} <= ₹9.00 limit)`,
             all_candidates: processedCandidates,
           };
         }
       }
 
-      // If 4-day premium exceeds ₹7.00 (e.g. 7.01), select the absolute cheapest option
+      // If 4-day premium exceeds ₹9.00 (e.g. 9.01), select the absolute cheapest option
       return {
         carrier_id: absoluteCheapest.carrier_id,
         courier_name: absoluteCheapest.courier_name,
@@ -1013,7 +1125,7 @@ export const shipwayService = {
         estimated_days: absoluteCheapest.estimated_days,
         selection_reason: `Selected Lowest Price (₹${absoluteCheapest.delivery_charge}, ${absoluteCheapest.estimated_days} Days SLA) as 4-day upgrade premium (+₹${(
           (fourDayCandidates[0]?.delivery_charge || absoluteCheapest.delivery_charge) - absoluteCheapest.delivery_charge
-        ).toFixed(2)}) exceeded ₹7.00 limit`,
+        ).toFixed(2)}) exceeded ₹9.00 limit`,
         all_candidates: processedCandidates,
       };
     }

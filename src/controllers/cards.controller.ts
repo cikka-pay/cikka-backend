@@ -1,22 +1,26 @@
 import { Request, Response } from "express";
-import { razorpayTokenService } from "../services/razorpayToken.service";
+import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 
 /**
  * GET /api/cards/saved
- * Fetch all active saved tokenized credit cards for the user (RBI CoF compliant)
+ * Fetch all active saved credit cards for the user
  */
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
-  const phone = (req.query.phone as string) || (req.query.userPhone as string) || "9876549812";
   const userId = (req.query.userId as string) || (req as any).user?.id;
-
-  const cards = await razorpayTokenService.getSavedCards(phone, userId);
+  const cards = userId
+    ? await prisma.userSavedCard.findMany({
+        where: { userId, status: "ACTIVE" },
+        orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
+      })
+    : [];
 
   res.status(200).json({
     success: true,
+    customer_id: null,
     cards: cards.map((c) => ({
       id: c.id,
-      tokenId: c.razorpayTokenId,
+      tokenId: null,
       bankName: c.bankName,
       cardNetwork: c.cardNetwork,
       cardType: c.cardType,
@@ -32,8 +36,7 @@ export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Respo
 
 /**
  * POST /api/cards/save
- * POST /api/cards/tokenize
- * Tokenize newly added card and store token (RBI compliant - zero PAN stored)
+ * Save card metadata (zero PAN stored)
  */
 export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Response) => {
   const {
@@ -41,40 +44,69 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
     cardNetwork = "Visa",
     cardType = "credit",
     last4,
-    cardholderName = "Sujal Sharma",
+    cardholderName = "Cikka Member",
     expiryMonth = "08",
     expiryYear = "28",
-    phone = "9876549812",
     isDefault = false,
   } = req.body;
 
   if (!last4 || last4.length < 4) {
     res.status(400).json({
       success: false,
-      error: "Last 4 digits of card are required for tokenization record",
+      error: "Last 4 digits of card are required",
     });
     return;
   }
 
-  const savedCard = await razorpayTokenService.saveCardToken({
-    phone,
-    userId: (req as any).user?.id,
-    bankName,
-    cardNetwork,
-    cardType,
-    last4: last4.slice(-4),
-    cardholderName,
-    expiryMonth,
-    expiryYear,
-    isDefault,
+  const userId = (req as any).user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+
+  const cleanLast4 = last4.replace(/\D/g, "").slice(-4);
+  const existingCard = await prisma.userSavedCard.findFirst({
+    where: {
+      userId,
+      last4: cleanLast4,
+      bankName: { equals: bankName, mode: "insensitive" },
+      status: "ACTIVE",
+    },
   });
+
+  const savedCard = existingCard
+    ? await prisma.userSavedCard.update({
+        where: { id: existingCard.id },
+        data: {
+          cardNetwork,
+          cardType,
+          cardholderName,
+          expiryMonth,
+          expiryYear,
+        },
+      })
+    : await prisma.userSavedCard.create({
+        data: {
+          userId,
+          razorpayTokenId: `card_${Date.now()}_${cleanLast4}`,
+          bankName,
+          cardNetwork,
+          cardType,
+          last4: cleanLast4,
+          cardholderName,
+          expiryMonth,
+          expiryYear,
+          isDefault: Boolean(isDefault),
+          status: "ACTIVE",
+        },
+      });
 
   res.status(201).json({
     success: true,
-    message: "Card securely tokenized as per RBI guidelines",
+    message: "Card saved successfully",
     card: {
       id: savedCard.id,
-      tokenId: savedCard.razorpayTokenId,
+      tokenId: null,
       bankName: savedCard.bankName,
       cardNetwork: savedCard.cardNetwork,
       cardType: savedCard.cardType,
@@ -86,15 +118,17 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
 
 /**
  * DELETE /api/cards/:id
- * Revoke and remove saved card token
+ * Remove saved card
  */
 export const deleteCardTokenHandler = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
-
-  await razorpayTokenService.deleteCardToken(id);
+  await prisma.userSavedCard.updateMany({
+    where: { id: String(id) },
+    data: { status: "DELETED" },
+  });
 
   res.status(200).json({
     success: true,
-    message: "Card token revoked successfully",
+    message: "Card removed successfully",
   });
 });

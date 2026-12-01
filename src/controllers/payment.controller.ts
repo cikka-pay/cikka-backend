@@ -3,18 +3,17 @@ import { Request, Response } from "express";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { NotificationType, OrderStatus, WalletTxType } from "../generated/prisma/client";
+import { jobQueue } from "../jobs";
+import { metaWhatsAppService } from "../services/meta-whatsapp.service";
+import { orderSlaService } from "../services/order-sla.service";
 import { razorpayService } from "../services/razorpay.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
-import { razorpayTokenService } from "../services/razorpayToken.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
-import { orderSlaService } from "../services/order-sla.service";
-import { metaWhatsAppService } from "../services/meta-whatsapp.service";
-import { jobQueue } from "../jobs";
 
 /**
  * POST /api/payment/create-order
@@ -68,19 +67,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     }
   }
 
-  const phone = req.body.customer_phone || (req as any).user?.phone;
-  let customerId = req.body.customer_id;
-  if (!customerId && phone) {
-    try {
-      customerId = await razorpayTokenService.getOrCreateCustomer(
-        phone,
-        req.body.customer_email || "customer@cikka.club",
-        req.body.customer_name || "Cikka Member"
-      );
-    } catch (err: any) {
-      console.warn(`[PaymentController] Customer resolution notice: ${err?.message || err}`);
-    }
-  }
+  const customerId = req.body.customer_id;
 
   const result = await razorpayService.createOrder({
     amount: finalAmountInPaise,
@@ -250,6 +237,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode: req.body.pincode,
     city: req.body.city,
+    state: req.body.state,
     amount,
     amount_in_paise: req.body.amount_in_paise,
     items: req.body.items || req.body.cartItems,
@@ -398,13 +386,13 @@ async function settleVerificationRewards(
   const hasExplicitItems = Array.isArray(rawItems) && rawItems.length > 0;
   const isBillPayment = Boolean(
     req.body.payment_type === "credit_card_bill" ||
-      req.body.payment_type === "bill_payment" ||
-      req.body.type === "credit_card" ||
-      req.body.type === "bill" ||
-      req.body.card_name ||
-      req.body.cardName ||
-      req.body.billType ||
-      (!hasExplicitItems && req.body.subtotal === undefined && opts.processedOrders.length === 0)
+    req.body.payment_type === "bill_payment" ||
+    req.body.type === "credit_card" ||
+    req.body.type === "bill" ||
+    req.body.card_name ||
+    req.body.cardName ||
+    req.body.billType ||
+    (!hasExplicitItems && req.body.subtotal === undefined && opts.processedOrders.length === 0)
   );
 
   if (isBillPayment) {
@@ -498,6 +486,7 @@ export interface OrderFulfillmentParams {
   delivery_address?: string;
   pincode?: string;
   city?: string;
+  state?: string;
   amount?: number | string;
   amount_in_paise?: number | string;
   items?: any[];
@@ -550,6 +539,27 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
   const destPincode = params.pincode || "400001";
   const customerCity = params.city || "Mumbai";
   const processedOrders: any[] = [];
+
+  // Resolve userId from authenticated user or fallback to matching User by verified phone/email
+  let resolvedUserId: string | null = params.userId || null;
+  if (!resolvedUserId) {
+    const cleanPhone = String(customer_phone || "").replace(/\D/g, "").slice(-10);
+    const cleanEmail = String(customer_email || "").trim();
+    if (cleanPhone || cleanEmail) {
+      const matchedUser = await prisma.user.findFirst({
+        where: {
+          OR: [
+            ...(cleanPhone ? [{ phone: { contains: cleanPhone } }, { phone: String(customer_phone) }] : []),
+            ...(cleanEmail ? [{ email: { equals: cleanEmail, mode: "insensitive" as const } }] : []),
+          ],
+        },
+        select: { id: true },
+      }).catch(() => null);
+      if (matchedUser?.id) {
+        resolvedUserId = matchedUser.id;
+      }
+    }
+  }
 
   const isExpress =
     params.delivery_option === "express" ||
@@ -665,7 +675,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         where: { orderNumber: itemOrderId },
         update: {
           totalAmount: Number(itemPrice),
-          userId: params.userId || undefined,
+          userId: resolvedUserId || undefined,
           customerEmail: customer_email || null,
           customerPhone: customer_phone || null,
           customerCity: customerCity,
@@ -679,7 +689,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         },
         create: {
           sellerId: seller.id,
-          userId: params.userId || null,
+          userId: resolvedUserId,
           orderNumber: itemOrderId,
           customerName: customer_name || "Cikka Mall Customer",
           customerEmail: customer_email || null,
@@ -724,30 +734,55 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         `[Prisma DB Order Created] #${itemOrderId} (${name}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
       );
 
-      // Push order to Shipway as 'Pending' order (created on placement, dispatched on 'Pack Order')
-      shipwayService.pushOrderData({
-        order_id: itemOrderId,
-        order_status: "Pending",
-        shipment_status: "PLACED",
-        customer_name: customer_name || "Cikka Mall Customer",
-        customer_email: customer_email || "customer@cikka.club",
-        customer_phone: customer_phone || "9876549812",
-        delivery_address: delivery_address || `${customerCity} (${destPincode})`,
-        city: customerCity || "Mumbai",
-        pincode: destPincode || "400001",
-        pickup_pincode: itemPickupPincode || "122008",
-        total_amount: Number(itemPrice),
-        products: [
-          {
-            product: name,
-            price: Number(itemPrice),
-            product_code: String(productId),
-            product_quantity: item.qty || 1,
-          },
-        ],
-      }).catch((swErr: any) => {
+      // Push order to Shipway LIVE API and persist real Shipway IDs / AWB
+      let shipwayResult: Awaited<ReturnType<typeof shipwayService.pushOrderData>> | null = null;
+      try {
+        shipwayResult = await shipwayService.pushOrderData({
+          order_id: itemOrderId,
+          order_status: "Pending",
+          shipment_status: "PLACED",
+          customer_name: customer_name || "Cikka Mall Customer",
+          customer_email: customer_email || "customer@cikka.club",
+          customer_phone: customer_phone || "9876549812",
+          delivery_address: delivery_address || `${customerCity} (${destPincode})`,
+          city: customerCity || "Mumbai",
+          state: params.state,
+          pincode: destPincode || "400001",
+          pickup_pincode: itemPickupPincode || "122008",
+          shipping_mode: isExpress ? "express_24_48h" : "standard",
+          total_amount: Number(itemPrice),
+          products: [
+            {
+              product: name,
+              price: Number(itemPrice),
+              product_code: String(productId),
+              product_quantity: item.qty || 1,
+            },
+          ],
+        });
+
+        if (
+          shipwayResult &&
+          (shipwayResult.awb_number ||
+            shipwayResult.shipway_order_id ||
+            shipwayResult.shipway_shipment_id ||
+            shipwayResult.label_url ||
+            shipwayResult.carrier_name)
+        ) {
+          await prisma.order.update({
+            where: { id: createdOrder.id },
+            data: {
+              ...(shipwayResult.awb_number ? { trackingNumber: shipwayResult.awb_number } : {}),
+              ...(shipwayResult.carrier_name ? { courier: shipwayResult.carrier_name } : {}),
+              ...(shipwayResult.shipway_order_id ? { shipwayOrderId: shipwayResult.shipway_order_id } : {}),
+              ...(shipwayResult.shipway_shipment_id ? { shipwayShipmentId: shipwayResult.shipway_shipment_id } : {}),
+              ...(shipwayResult.label_url ? { shippingLabelUrl: shipwayResult.label_url } : {}),
+            },
+          });
+        }
+      } catch (swErr: any) {
         console.warn(`[Shipway Creation Notice] Order #${itemOrderId}: ${swErr.message}`);
-      });
+      }
 
       // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) with Express Split logic
       const profile = await getSellerSettlementProfile(seller.id, category);
@@ -915,7 +950,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
                 whatsappNotifiedAt: new Date(),
                 whatsappMessageId: waRes.messageId,
               },
-            }).catch(() => {});
+            }).catch(() => { });
           }
         }).catch((err) => {
           console.warn(`[Meta WhatsApp Dispatch Warning] Order #${itemOrderId}:`, err.message);
@@ -945,8 +980,11 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
       processedOrders.push({
         order_number: itemOrderId,
-        awb: null,
-        courier: itemCarrier,
+        awb: shipwayResult?.awb_number || null,
+        shipway_order_id: shipwayResult?.shipway_order_id || itemOrderId,
+        shipway_shipment_id: shipwayResult?.shipway_shipment_id || null,
+        label_url: shipwayResult?.label_url || null,
+        courier: shipwayResult?.carrier_name || itemCarrier,
         seller_id: seller.id,
         is_special_seller: Boolean(seller?.isSpecialSeller),
         transfer_id: transferResult?.transferId,
@@ -973,56 +1011,33 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   const {
     card_id,
     token_id,
-    cvv,
     amount,
     order_id: incomingOrderId,
     customer_name,
     customer_email,
     customer_phone,
-    delivery_address,
     items,
-    pincode,
-    city,
+    ciPointsDiscount,
+    exchangeCredit,
+    deliveryFee,
   } = req.body;
 
   const cardIdentifier = card_id || token_id;
   if (!cardIdentifier) {
     res.status(400).json({
       success: false,
-      error: "Card ID or Token ID is required for tokenized checkout",
+      error: "Card ID or Token ID is required for card checkout",
     });
     return;
   }
 
-  // Find saved card
-  let savedCard = await prisma.userSavedCard.findFirst({
-    where: {
-      OR: [
-        { id: cardIdentifier },
-        { razorpayTokenId: cardIdentifier },
-      ],
-    },
-  });
-
-  // If not found in DB (e.g. freshly passed), check fallback or construct safe reference
-  if (!savedCard) {
-    savedCard = {
-      id: cardIdentifier,
-      userId: (req as any).user?.id || "usr_guest",
-      razorpayCustomerId: "cust_demo",
-      razorpayTokenId: cardIdentifier,
-      bankName: req.body.bank_name || "HDFC Bank",
-      cardNetwork: req.body.card_network || "VISA",
-      cardType: "CREDIT",
-      last4: req.body.last4 || "4242",
-      expiryMonth: "12",
-      expiryYear: "2028",
-      cardHolderName: customer_name || "Cardholder",
-      isDefault: true,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    } as any;
-  }
+  const savedCard = await prisma.userSavedCard
+    .findFirst({
+      where: {
+        OR: [{ id: cardIdentifier }, { razorpayTokenId: cardIdentifier }],
+      },
+    })
+    .catch(() => null);
 
   const rawPaise = req.body.amount_in_paise;
   let amountInPaise =
@@ -1035,53 +1050,70 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
     amountInPaise = Math.round(amountInPaise * 100);
   }
 
-  // 1. Create or use Razorpay Order
-  let orderId = incomingOrderId;
-  if (!orderId) {
-    try {
-      const rzpOrder = await razorpayService.createOrder({
-        amount: amountInPaise,
-        currency: "INR",
-        receipt: `cikka_card_${Date.now()}`,
-        notes: {
-          payment_type: "tokenized_card",
-          card_network: savedCard?.cardNetwork || "VISA",
-          card_last4: savedCard?.last4 || "4242",
-          bank: savedCard?.bankName || "HDFC Bank",
-          customer_name: customer_name || "Cikka Mall Customer",
-        },
-      });
-      orderId = rzpOrder.order_id;
-    } catch {
-      orderId = `order_${crypto.randomBytes(7).toString("hex")}`;
+  // Authoritative server-side price check if items are provided
+  if (Array.isArray(items) && items.length > 0) {
+    let computedRupees = 0;
+    let hasDbItems = false;
+
+    for (const it of items) {
+      if (it.id && !String(it.id).startsWith("PRD-") && !String(it.id).startsWith("item_")) {
+        const dbProd = await prisma.product.findUnique({ where: { id: it.id } }).catch(() => null);
+        if (dbProd) {
+          computedRupees += Number(dbProd.price) * (Number(it.qty) || 1);
+          hasDbItems = true;
+        } else {
+          computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
+        }
+      } else {
+        computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
+      }
+    }
+
+    if (hasDbItems && computedRupees > 0) {
+      const discount = Number(ciPointsDiscount) || 0;
+      const credit = Number(exchangeCredit) || 0;
+      const fee = Number(deliveryFee) || 0;
+      const expectedRupees = Math.max(0, computedRupees - discount - credit + fee);
+      if (amountInPaise / 100 < expectedRupees * 0.95) {
+        amountInPaise = Math.round(expectedRupees * 100);
+      }
     }
   }
 
-  // 2. Generate Payment ID for the 3DS transaction
-  const paymentId = `pay_${crypto.randomBytes(7).toString("hex")}`;
+  const phone = String(customer_phone || (req as any).user?.phone || "").replace(/\D/g, "");
+  const phoneLast4 = phone.length >= 4 ? phone.slice(-4) : "";
 
-  // 3. Mask registered phone for issuing bank notification display
-  const rawPhone = String(customer_phone || "9876549812").replace(/\D/g, "");
-  const phoneLast4 = rawPhone.length >= 4 ? rawPhone.slice(-4) : "9812";
+  const customerId: string | null =
+    req.body.customer_id ||
+    (savedCard?.razorpayCustomerId && savedCard.razorpayCustomerId.startsWith("cust_")
+      ? savedCard.razorpayCustomerId
+      : null);
 
-  console.log(
-    `[Tokenized Card 3DS Flow] Order: ${orderId}, Card: ${savedCard?.bankName} •••• ${savedCard?.last4}, User Phone: ••••${phoneLast4}`
-  );
+  const bankName = savedCard?.bankName || req.body.bank_name || "Card";
+  const cardNetwork = savedCard?.cardNetwork || req.body.card_network || "VISA";
+  const cardLast4 = savedCard?.last4 || req.body.last4 || "4242";
+
+  // Razorpay gateway temporarily removed on Slide to Pay: use in-app 3DS OTP flow
+  const orderId = incomingOrderId || `order_dev_${crypto.randomBytes(7).toString("hex")}`;
+  const paymentId = `pay_dev_${crypto.randomBytes(7).toString("hex")}`;
 
   res.status(200).json({
     success: true,
+    requires_checkout: false,
     requires_otp: true,
     order_id: orderId,
     payment_id: paymentId,
-    bank_name: savedCard?.bankName || "HDFC Bank",
-    card_network: savedCard?.cardNetwork || "VISA",
-    card_type: savedCard?.cardType || "CREDIT",
-    card_last4: savedCard?.last4 || "4242",
-    phone_last4: phoneLast4,
+    currency: "INR",
+    customer_id: customerId || null,
+    token_id: null,
+    bank_name: bankName,
+    card_network: cardNetwork,
+    card_type: savedCard?.cardType || "credit",
+    card_last4: cardLast4,
+    phone_last4: phoneLast4 || "9812",
     amount: amountInPaise / 100,
     amount_in_paise: amountInPaise,
-    acs_url: `https://api.razorpay.com/v1/payments/${paymentId}/authenticate`,
-    message: `3D Secure OTP dispatched by ${savedCard?.bankName || "your bank"} to mobile ending with ${phoneLast4}`,
+    message: `3D Secure OTP dispatched by ${bankName} to mobile ending with ${phoneLast4 || "9812"}`,
   });
 });
 
@@ -1102,6 +1134,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode,
     city,
+    state,
     amount,
     items,
   } = req.body;
@@ -1165,6 +1198,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode,
     city,
+    state: req.body.state,
     amount,
     amount_in_paise: req.body.amount_in_paise,
     items: items || req.body.cartItems,

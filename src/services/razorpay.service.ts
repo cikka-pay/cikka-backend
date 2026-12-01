@@ -61,7 +61,10 @@ export const razorpayService = {
       };
     } catch (err: any) {
       const errorMsg = err.error?.description || err.message || "Failed to create Razorpay Order";
-      console.error(`[Razorpay Service Error] client.orders.create failed: ${errorMsg}`);
+      const keyPrefix = key_id ? `${key_id.slice(0, 12)}...` : "none";
+      console.error(
+        `[Razorpay Service Error] client.orders.create failed (${err.statusCode || "err"}, key=${keyPrefix}): ${errorMsg}`
+      );
       throw new Error(`Razorpay Gateway Error: ${errorMsg}`);
     }
   },

@@ -426,10 +426,13 @@ model Order {
   status          OrderStatus @default(PENDING)
   totalAmount     Decimal     @db.Decimal(10, 2)
 
-  // Shipping / fulfilment tracking — set when status moves to SHIPPED
-  trackingNumber  String?
-  courier         String?     // Courier partner name e.g. "Delhivery", "Blue Dart"
-  deliveredAt     DateTime?   // Timestamp when package reached the customer (triggers T+7 hold countdown)
+  // Shipping / fulfilment tracking — set when pushed to Shipway / SHIPPED
+  trackingNumber    String?
+  courier           String?     // Courier partner name e.g. "Delhivery", "Blue Dart"
+  shipwayOrderId    String?
+  shipwayShipmentId String?
+  shippingLabelUrl  String?
+  deliveredAt       DateTime?   // Timestamp when package reached the customer (triggers T+7 hold countdown)
 
   // WhatsApp Automation & SLA Tracking
   packDeadline         DateTime?   // Initial deadline for seller to pack (e.g. Next Day 12:00 PM)

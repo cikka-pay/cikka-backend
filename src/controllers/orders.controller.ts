@@ -1,11 +1,11 @@
 import { Request, Response } from "express";
-import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
-import { Prisma, OrderStatus, WalletTxType } from "../generated/prisma/client";
-import { walletService } from "../services/wallet.service";
-import { shipwayService } from "../services/shipway.service";
-import { orderSlaService } from "../services/order-sla.service";
+import { OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
+import { orderSlaService } from "../services/order-sla.service";
+import { shipwayService } from "../services/shipway.service";
+import { walletService } from "../services/wallet.service";
+import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 
 export const listOrders = asyncHandler(async (req: Request, res: Response) => {
@@ -222,9 +222,9 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
             whatsappNotifiedAt: new Date(),
             whatsappMessageId: waRes.messageId,
           },
-        }).catch(() => {});
+        }).catch(() => { });
       }
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.status(201).json({
@@ -383,8 +383,21 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
     return;
   }
 
+  const authUser = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { phone: true, email: true },
+  });
+  const cleanPhone = String(authUser?.phone || "").replace(/\D/g, "").slice(-10);
+  const userEmail = String(authUser?.email || "").trim();
+
   const orders = await prisma.order.findMany({
-    where: { userId },
+    where: {
+      OR: [
+        { userId },
+        ...(cleanPhone ? [{ userId: null, customerPhone: { contains: cleanPhone } }] : []),
+        ...(userEmail ? [{ userId: null, customerEmail: { equals: userEmail, mode: "insensitive" as const } }] : []),
+      ],
+    },
     orderBy: { createdAt: "desc" },
     include: {
       items: {
@@ -472,16 +485,24 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       image: resolvedImage || "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=800&q=80",
       price: `₹${Number(o.totalAmount).toLocaleString("en-IN")}`,
       totalAmount: Number(o.totalAmount),
+      shippingAddress: o.shippingAddress || null,
+      customerCity: o.customerCity || null,
+      pincode: o.pincode || null,
+      createdAt: o.createdAt.toISOString(),
+      deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
       date: new Date(o.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
       status: o.status,
       statusText: o.status === OrderStatus.DELIVERED ? "Delivered" : o.status === OrderStatus.SHIPPED ? "In Transit" : o.status === OrderStatus.PACKED ? "Packed" : o.status === OrderStatus.CANCELLED ? "Cancelled" : "Confirmed",
       statusSubtext: o.status === OrderStatus.DELIVERED
         ? `Delivered on ${o.deliveredAt ? new Date(o.deliveredAt).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "recent"}`
         : o.trackingNumber
-        ? `${o.courier || "Carrier"} (AWB #${o.trackingNumber})`
-        : "Preparing for dispatch",
+          ? `${o.courier || "Carrier"} (AWB #${o.trackingNumber})`
+          : "Preparing for dispatch",
       courier: o.courier || "Shipway Automated Dispatch",
       trackingNumber: o.trackingNumber,
+      shipwayOrderId: o.shipwayOrderId || o.orderNumber || o.id,
+      shipwayShipmentId: o.shipwayShipmentId || null,
+      shippingLabelUrl: o.shippingLabelUrl || null,
       trackingHistory,
       items: o.items.map((it) => ({
         id: it.id,
@@ -576,7 +597,7 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
             where: { id: it.productId },
             data: { stockQty: { increment: it.quantity } },
           })
-          .catch(() => {});
+          .catch(() => { });
       }
     }
   }
