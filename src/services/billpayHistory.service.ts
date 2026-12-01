@@ -5,6 +5,7 @@
 
 import type { BbpsTransaction } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
+import { creditBbpsSlabRewards, type BbpsRewardSummary } from "./billpayRewards.service";
 
 export const BILLPAY_HISTORY_LIMIT = 50;
 
@@ -27,6 +28,7 @@ export interface BillpayHistoryItem {
   disputeStatus: string | null;
   createdAt: string;
   updatedAt: string;
+  rewards?: BbpsRewardSummary;
 }
 
 function money(v: BbpsTransaction["billAmount"]): string | null {
@@ -155,7 +157,8 @@ export async function recordBillpayReceipt(
           },
         },
       });
-      return toBillpayHistoryItem(updated);
+      const rewards = await creditBbpsSlabRewards(updated);
+      return { ...toBillpayHistoryItem(updated), rewards };
     }
   } else if (input.billerName && amountVal > 0) {
     const dayStart = new Date(validPaidOn);
@@ -171,7 +174,8 @@ export async function recordBillpayReceipt(
       },
     });
     if (existingSameDay) {
-      return toBillpayHistoryItem(existingSameDay);
+      const rewards = await creditBbpsSlabRewards(existingSameDay);
+      return { ...toBillpayHistoryItem(existingSameDay), rewards };
     }
   }
 
@@ -192,5 +196,6 @@ export async function recordBillpayReceipt(
       rawPayload,
     },
   });
-  return toBillpayHistoryItem(created);
+  const rewards = await creditBbpsSlabRewards(created);
+  return { ...toBillpayHistoryItem(created), rewards };
 }

@@ -199,10 +199,14 @@ describe("RewardsCalcService - Unified Calculation Engine", () => {
       });
       expect(coupon1000.pointsBurned).toBe(6000);
 
-      // Verify Mall effectiveSavings converts earned CI Points to INR at 6 CI Points = ₹1
+      // Verify Mall effectiveSavings converts earned CI Points (8.5% of GSV @ 6 pts/₹1) to INR
+      const mall1k = RewardsCalcService.calculateMallPurchaseRewards(1000, false);
+      expect(mall1k.ciPointsEarned).toBe(510);
+      expect(mall1k.effectiveSavings).toBe(mall1k.cashbackEarned + 85);
+
       const mall25k = RewardsCalcService.calculateMallPurchaseRewards(25000, false);
-      expect(mall25k.ciPointsEarned).toBe(11000);
-      expect(mall25k.effectiveSavings).toBe(mall25k.cashbackEarned + Math.round(11000 / 6));
+      expect(mall25k.ciPointsEarned).toBe(12750);
+      expect(mall25k.effectiveSavings).toBe(mall25k.cashbackEarned + Math.round(12750 / 6));
     });
   });
 

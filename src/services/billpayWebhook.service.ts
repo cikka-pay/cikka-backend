@@ -23,10 +23,10 @@
  */
 
 import crypto from "crypto";
-import { Prisma, BbpsTxnStatus, WalletTxType } from "../generated/prisma/client";
+import { Prisma, BbpsTxnStatus } from "../generated/prisma/client";
 import type { BbpsTransaction } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
-import { walletService } from "./wallet.service";
+import { creditBbpsSlabRewards, reverseBbpsSlabRewards } from "./billpayRewards.service";
 
 // ── Config (read lazily from env; wired into src/config/env.ts separately) ────────────
 
@@ -339,7 +339,7 @@ async function emitBbpsStatusNotification(params: {
 
     // Mark matching unread BILL_DUE reminders for this biller as read
     const token = billerName.toLowerCase().split(/\s+/)[0];
-    if (token && token.length >= 3) {
+    if (token && token.length >= 3 && prisma.userNotification) {
       await prisma.userNotification
         .updateMany({
           where: {
@@ -490,41 +490,22 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
  *     credited, if anything (independent of the flag, so turning the flag off later
  *     doesn't leave earned points on a refunded bill).
  */
-async function applyRewards(event: string, txn: Pick<BbpsTransaction, "status" | "userId" | "setuOrderId" | "amountPaid" | "billAmount" | "billerName">): Promise<void> {
-  if (!txn.userId || !txn.setuOrderId) return;
+async function applyRewards(
+  event: string,
+  txn: Pick<
+    BbpsTransaction,
+    "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
+  >
+): Promise<void> {
+  if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return;
 
   if (event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
-    const { enabled, pointsPer100 } = getBbpsRewardsConfig();
-    if (!enabled || pointsPer100 <= 0) return;
-    const amount = txn.amountPaid ?? txn.billAmount;
-    if (!amount) return;
-    const points = new Prisma.Decimal(amount.toString()).mul(pointsPer100).div(100).floor().toNumber();
-    if (points <= 0) return;
-    await walletService.creditPoints(txn.userId, points, WalletTxType.EARN_BBPS, {
-      idempotencyKey: `EARN_BBPS:${txn.setuOrderId}`,
-      description: `CI Points for bill payment${txn.billerName ? ` to ${txn.billerName}` : ""} (order ${txn.setuOrderId})`,
-    });
+    await creditBbpsSlabRewards(txn);
     return;
   }
 
   if (event === "bill_payment_refunded" && txn.status === BbpsTxnStatus.REFUNDED) {
-    const earned = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS:${txn.setuOrderId}` },
-    });
-    if (!earned || earned.pointsDelta <= 0) return;
-    try {
-      await walletService.debitPoints(earned.userId, earned.pointsDelta, WalletTxType.DEBIT_BBPS, {
-        idempotencyKey: `DEBIT_BBPS:${txn.setuOrderId}`,
-        description: `CI Points reversed: bill payment refunded (order ${txn.setuOrderId})`,
-      });
-    } catch (e) {
-      // The user already spent the points: retrying won't help, so don't fail the webhook.
-      if (/Insufficient CI Points/i.test(errorText(e))) {
-        console.warn(`[BillPay webhook] Could not reverse BBPS points for order ${txn.setuOrderId}: ${errorText(e)}`);
-        return;
-      }
-      throw e;
-    }
+    await reverseBbpsSlabRewards(txn);
   }
 }
 

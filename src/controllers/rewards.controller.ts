@@ -163,6 +163,73 @@ export const getUserRewardBalance = asyncHandler(async (req: Request, res: Respo
 });
 
 /**
+ * Resolves authoritative catalog price and required CI Points for a Reward Store product.
+ * Falls back to Dual Calculator Mode 1: P = ceil(quantize(6 * (1 - c) * V)) when
+ * `Product.loyaltyPoints` is not explicitly set.
+ */
+async function resolveCatalogRedemptionPricing(productId: string): Promise<{
+  authoritativePrice: number;
+  authoritativePoints: number;
+  isSpecialSeller: boolean;
+  commRate: number;
+  inStock: boolean;
+  productName: string;
+} | null> {
+  const catalogItem = await prisma.product.findUnique({
+    where: { id: productId },
+    include: {
+      seller: {
+        select: { id: true, isSpecialSeller: true, businessName: true },
+      },
+    },
+  });
+  if (!catalogItem) return null;
+
+  const authoritativePrice = Number(catalogItem.price);
+  const nameLower = String(catalogItem.name || "").toLowerCase();
+  const brandLower = String(catalogItem.brandName || catalogItem.seller?.businessName || "").toLowerCase();
+  let isSpecialSeller = Boolean(
+    catalogItem.seller?.isSpecialSeller ||
+    nameLower.includes("aeraa") ||
+    nameLower.includes("zara") ||
+    brandLower.includes("aeraa") ||
+    brandLower.includes("zara")
+  );
+  let commRate = isSpecialSeller
+    ? RewardsCalcService.SPECIAL_SELLER_COMMISSION_RATE
+    : RewardsCalcService.NORMAL_SELLER_COMMISSION_RATE;
+
+  if (catalogItem.loyaltyPoints === null || catalogItem.loyaltyPoints === undefined || catalogItem.loyaltyPoints <= 0) {
+    if (catalogItem.sellerId) {
+      const profile = await getSellerSettlementProfile(
+        catalogItem.sellerId,
+        catalogItem.category || undefined
+      ).catch(() => null);
+      if (profile) {
+        if (profile.isSpecialSeller || profile.commissionRate >= 42) {
+          isSpecialSeller = true;
+        }
+        commRate = Math.max(0, Math.min(0.99, profile.commissionRate / 100));
+      }
+    }
+  }
+
+  const authoritativePoints =
+    catalogItem.loyaltyPoints !== null && catalogItem.loyaltyPoints !== undefined && catalogItem.loyaltyPoints > 0
+      ? catalogItem.loyaltyPoints
+      : RewardsCalcService.calculateRewardProductPointsRequired(authoritativePrice, commRate);
+
+  return {
+    authoritativePrice,
+    authoritativePoints,
+    isSpecialSeller,
+    commRate,
+    inStock: catalogItem.stockQty >= 1 && catalogItem.status === "ACTIVE",
+    productName: catalogItem.name,
+  };
+}
+
+/**
  * POST /api/rewards/initiate-redemption
  * Step 1: Customer selects physical product to redeem with CI Points.
  * Validates points balance against authoritative database catalog points requirement.
@@ -186,35 +253,34 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
 
   const clientPointsRequired = pointsRequired ?? points_required;
   let numProductValue = Number(productValue) || 1000;
-  let numPointsRequired = Number(clientPointsRequired) || numProductValue;
+  let numPointsRequired =
+    Number(clientPointsRequired) ||
+    RewardsCalcService.calculateRewardProductPointsRequired(numProductValue);
   const isExpress = Boolean(is_express || delivery_option === "express");
 
   // Catalog Price & Points Integrity: Verify against authoritative database catalog if productId is provided
   if (productId) {
-    const catalogItem = await prisma.product.findUnique({ where: { id: productId } });
-    if (catalogItem) {
-      const authoritativePrice = Number(catalogItem.price);
-      const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(authoritativePrice);
-
-      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < authoritativePoints) {
+    const pricing = await resolveCatalogRedemptionPricing(productId);
+    if (pricing) {
+      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < pricing.authoritativePoints) {
         res.status(400).json({
           success: false,
-          error: `Points required cannot be less than catalog value (${authoritativePoints} CI Points)`,
-          authoritative_points: authoritativePoints,
+          error: `Points required cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
+          authoritative_points: pricing.authoritativePoints,
         });
         return;
       }
 
-      if (catalogItem.stockQty < 1 || catalogItem.status !== "ACTIVE") {
+      if (!pricing.inStock) {
         res.status(400).json({
           success: false,
-          error: `Reward item "${catalogItem.name}" is currently out of stock.`,
+          error: `Reward item "${pricing.productName}" is currently out of stock.`,
         });
         return;
       }
 
-      numProductValue = authoritativePrice;
-      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, authoritativePoints);
+      numProductValue = pricing.authoritativePrice;
+      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, pricing.authoritativePoints);
     }
   }
 
@@ -447,7 +513,26 @@ async function executeRedemptionFulfillment(params: {
 
   // 5. Calculate Deterministic Settlement Breakdown (Paid by Cikka Corporate Treasury)
   const profile = await getSellerSettlementProfile(seller.id, category);
-  const breakdown = calculateSettlementBreakdown(numProductValue, profile.customConfig);
+  const resolvedIsSpecialSeller = Boolean(
+    isSpecialSellerOrder || seller.isSpecialSeller || profile.isSpecialSeller || profile.commissionRate >= 42
+  );
+  const resolvedCommRate = resolvedIsSpecialSeller
+    ? (profile.commissionRate >= 42 ? profile.commissionRate / 100 : RewardsCalcService.SPECIAL_SELLER_COMMISSION_RATE)
+    : profile.commissionRate / 100 || commRate;
+  const effectiveProfileConfig = {
+    ...profile.customConfig,
+    commissionRate: Number((resolvedCommRate * 100).toFixed(2)),
+  };
+  const breakdown = calculateSettlementBreakdown(
+    numProductValue,
+    effectiveProfileConfig,
+    1,
+    {
+      isExpress: Boolean(is_express),
+      isSameBrandExpress: true,
+      isPrimarySubOrder: true,
+    }
+  );
   const netSellerPayout = breakdown.sellerNetSettlement;
   const netPaise = Math.round(netSellerPayout * 100);
 
@@ -526,7 +611,7 @@ async function executeRedemptionFulfillment(params: {
       customerPlatformFee: breakdown.customerPlatformFee,
       customerPlatformTotal: breakdown.customerPlatformTotal,
       customerTotalPayment: customerFeePaid,
-      cikkaFeeRevenue: Number((breakdown.cikkaFeeRevenue + expressFee).toFixed(2)),
+      cikkaFeeRevenue: breakdown.cikkaFeeRevenue,
       cikkaGstCollected: breakdown.cikkaGstCollected,
       totalDeductions: breakdown.totalSellerDeductions,
       netPayable: breakdown.sellerNetSettlement,
@@ -548,7 +633,7 @@ async function executeRedemptionFulfillment(params: {
         isExpress: Boolean(is_express),
         platformFeeDirectToCikka: 11.79,
         expressFeeDirectToCikka: expressFee,
-        redemptionSplit: RewardsCalcService.computeRedemptionSplit(numProductValue, commRate),
+        redemptionSplit: RewardsCalcService.computeRedemptionSplit(numProductValue, resolvedCommRate),
       } as any,
     } as any,
   });
@@ -682,7 +767,7 @@ async function executeRedemptionFulfillment(params: {
     cashback_earned: 0,
     points_earned: 0,
     net_seller_payout: netSellerPayout,
-    cikka_retained_earnings: Number((breakdown.cikkaFeeRevenue + expressFee).toFixed(2)),
+    cikka_retained_earnings: breakdown.cikkaFeeRevenue,
     transfer_id: transferResult?.transferId,
     settlement_id: settlement.id,
     hold_until: holdUntil,
@@ -753,23 +838,24 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
   }
 
   let finalProductValue = Number(product_value) || 1000;
-  let finalPointsBurned = Number(points_burned) || finalProductValue;
+  let finalPointsBurned =
+    Number(points_burned) ||
+    RewardsCalcService.calculateRewardProductPointsRequired(finalProductValue);
 
   // Catalog validation
   if (productId) {
-    const catalogItem = await prisma.product.findUnique({ where: { id: productId } });
-    if (catalogItem) {
-      const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(Number(catalogItem.price));
-      if (points_burned !== undefined && Number(points_burned) < authoritativePoints) {
+    const pricing = await resolveCatalogRedemptionPricing(productId);
+    if (pricing) {
+      if (points_burned !== undefined && Number(points_burned) < pricing.authoritativePoints) {
         res.status(400).json({
           success: false,
           verified: false,
-          error: `Points burned cannot be less than catalog value (${authoritativePoints} CI Points)`,
+          error: `Points burned cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
         });
         return;
       }
-      finalProductValue = Number(catalogItem.price);
-      finalPointsBurned = authoritativePoints;
+      finalProductValue = pricing.authoritativePrice;
+      finalPointsBurned = pricing.authoritativePoints;
     }
   }
 
@@ -840,23 +926,24 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
   }
 
   const clientPointsRequired = pointsRequired ?? points_required;
-  let numPointsRequired = Number(clientPointsRequired) || 1000;
   let numProductValue = Number(product_value) || 1000;
+  let numPointsRequired =
+    Number(clientPointsRequired) ||
+    RewardsCalcService.calculateRewardProductPointsRequired(numProductValue);
   const isExpress = Boolean(is_express || delivery_option === "express");
 
   if (productId) {
-    const catalogItem = await prisma.product.findUnique({ where: { id: productId } });
-    if (catalogItem) {
-      const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(Number(catalogItem.price));
-      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < authoritativePoints) {
+    const pricing = await resolveCatalogRedemptionPricing(productId);
+    if (pricing) {
+      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < pricing.authoritativePoints) {
         res.status(400).json({
           success: false,
-          error: `Points required cannot be less than catalog value (${authoritativePoints} CI Points)`,
+          error: `Points required cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
         });
         return;
       }
-      numProductValue = Number(catalogItem.price);
-      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, authoritativePoints);
+      numProductValue = pricing.authoritativePrice;
+      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, pricing.authoritativePoints);
     }
   }
 
@@ -1026,22 +1113,23 @@ export const verifyCardOtpForRewards = asyncHandler(async (req: Request, res: Re
   }
 
   let finalProductValue = Number(product_value) || 1000;
-  let finalPointsBurned = Number(points_burned) || finalProductValue;
+  let finalPointsBurned =
+    Number(points_burned) ||
+    RewardsCalcService.calculateRewardProductPointsRequired(finalProductValue);
 
   if (productId) {
-    const catalogItem = await prisma.product.findUnique({ where: { id: productId } });
-    if (catalogItem) {
-      const authoritativePoints = catalogItem.loyaltyPoints ?? Math.round(Number(catalogItem.price));
-      if (points_burned !== undefined && Number(points_burned) < authoritativePoints) {
+    const pricing = await resolveCatalogRedemptionPricing(productId);
+    if (pricing) {
+      if (points_burned !== undefined && Number(points_burned) < pricing.authoritativePoints) {
         res.status(400).json({
           success: false,
           verified: false,
-          error: `Points burned cannot be less than catalog value (${authoritativePoints} CI Points)`,
+          error: `Points burned cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
         });
         return;
       }
-      finalProductValue = Number(catalogItem.price);
-      finalPointsBurned = authoritativePoints;
+      finalProductValue = pricing.authoritativePrice;
+      finalPointsBurned = pricing.authoritativePoints;
     }
   }
 

@@ -8,7 +8,51 @@ vi.mock("../../config/prisma", async () => {
   return { prisma: fakePrisma.prisma };
 });
 
+vi.mock("../../services/wallet.service", async () => {
+  const { fakePrisma } = await import("../billpayFakePrisma");
+  const apply = (sign: 1 | -1) =>
+    vi.fn(async (userId: string, points: number, txType: string, opts: { idempotencyKey?: string } = {}) => {
+      const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === opts.idempotencyKey);
+      if (existing) return { ledgerEntryId: existing.id, duplicate: true };
+      const row = {
+        id: `led-${fakePrisma.db.ledger.length + 1}`,
+        userId,
+        txType,
+        pointsDelta: sign * points,
+        cashPaiseDelta: 0,
+        ...opts,
+      };
+      fakePrisma.db.ledger.push(row);
+      return { ledgerEntryId: row.id };
+    });
+  const applyCash = (sign: 1 | -1) =>
+    vi.fn(async (userId: string, cashPaise: number, txType: string, opts: { idempotencyKey?: string } = {}) => {
+      const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === opts.idempotencyKey);
+      if (existing) return { ledgerEntryId: existing.id, duplicate: true };
+      const row = {
+        id: `led-${fakePrisma.db.ledger.length + 1}`,
+        userId,
+        txType,
+        pointsDelta: 0,
+        cashPaiseDelta: sign * cashPaise,
+        ...opts,
+      };
+      fakePrisma.db.ledger.push(row);
+      return { ledgerEntryId: row.id };
+    });
+  return {
+    walletService: {
+      creditPoints: apply(1),
+      debitPoints: apply(-1),
+      creditCash: applyCash(1),
+      debitCash: applyCash(-1),
+    },
+  };
+});
+
 import { fakePrisma } from "../billpayFakePrisma";
+import { walletService } from "../../services/wallet.service";
+import { RewardsCalcService } from "../../services/rewardsCalc.service";
 import billpayHistoryRoutes from "../../routes/billpayHistory.routes";
 import { signUserToken } from "../../utils/jwt";
 
@@ -97,5 +141,48 @@ describe("GET /api/bbps/history/:id", () => {
   it("404s for an unknown id", async () => {
     const res = await request(app).get("/api/bbps/history/nope").set("Authorization", `Bearer ${aliceToken}`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe("POST /api/bbps/history", () => {
+  it("credits slab Cashback and CI Points once and returns rewards", async () => {
+    vi.clearAllMocks();
+    const expected = RewardsCalcService.calculateCikkaPayRewards("BBPS-CC-1", 5000, false);
+
+    const res1 = await request(app)
+      .post("/api/bbps/history")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        bbpsTxnId: "BBPS-CC-1",
+        billerName: "HDFC Bank Credit Card",
+        category: "Credit Card",
+        amountPaid: 5000,
+        billAmount: 5000,
+        status: "SUCCESS",
+      });
+
+    expect(res1.status).toBe(201);
+    expect(res1.body.success).toBe(true);
+    expect(res1.body.rewards.ciPointsEarned).toBe(expected.ciPointsEarned);
+    expect(res1.body.rewards.cashbackEarned).toBe(expected.cashbackEarned);
+    expect(walletService.creditPoints).toHaveBeenCalledTimes(1);
+    expect(walletService.creditCash).toHaveBeenCalledTimes(1);
+
+    // Repeat sync with same bbpsTxnId does not double credit
+    const res2 = await request(app)
+      .post("/api/bbps/history")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        bbpsTxnId: "BBPS-CC-1",
+        billerName: "HDFC Bank Credit Card",
+        category: "Credit Card",
+        amountPaid: 5000,
+        status: "SUCCESS",
+      });
+
+    expect(res2.status).toBe(201);
+    expect(res2.body.rewards.alreadyCredited).toBe(true);
+    expect(walletService.creditPoints).toHaveBeenCalledTimes(1);
+    expect(walletService.creditCash).toHaveBeenCalledTimes(1);
   });
 });

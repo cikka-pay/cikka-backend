@@ -45,7 +45,7 @@ export const postBillpayHistory = asyncHandler(async (req: Request, res: Respons
     paidVia: typeof req.body?.paidVia === "string" ? req.body.paidVia : undefined,
     mobileNumber: typeof req.body?.mobileNumber === "string" ? req.body.mobileNumber : undefined,
   });
-  res.status(201).json({ success: true, payment });
+  res.status(201).json({ success: true, payment, rewards: payment.rewards ?? null });
 });
 
 // GET /api/bbps/history/:id — one bill payment; 404 if it isn't the caller's

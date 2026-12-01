@@ -232,23 +232,12 @@ export class RewardsCalcService {
       baseRange[1] * multiplier,
     ];
 
-    // CI Points calculation:
-    // - Special Seller: 25% rewards (2x rewards) at 6 CI Points = ₹1 -> total * 0.25 * 6 = total * 1.5
-    // - Normal Seller: usual 8-9% rewards (~8%) -> total * 0.42 to 0.48
-    let ciRate = 0.44;
-    if (isSpecialSeller) {
-      ciRate = 1.5;
-    } else {
-      if (total >= 100000) {
-        ciRate = 0.48;
-      } else if (total >= 40000) {
-        ciRate = 0.46;
-      } else if (total >= 15000) {
-        ciRate = 0.44;
-      } else {
-        ciRate = 0.42;
-      }
-    }
+    // CI Points calculation (6 CI Points = ₹1):
+    // - Special Seller: 25% rewards of GSV -> total * 0.25 * 6 = total * 1.5
+    // - Normal Seller: 8.5% rewards of GSV -> total * 0.085 * 6 = total * 0.51
+    const ciRate = isSpecialSeller
+      ? 0.25 * RewardsCalcService.CI_POINTS_PER_RUPEE
+      : 0.085 * RewardsCalcService.CI_POINTS_PER_RUPEE;
 
     const ciPointsEarned = Math.round(total * ciRate);
 

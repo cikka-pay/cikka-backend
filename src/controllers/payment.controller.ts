@@ -16,12 +16,56 @@ import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
 /**
+ * Enforces minimum authoritative Razorpay order amount (in paise) when DB items are supplied,
+ * preventing client-side price tampering while accounting for Express & Buyer Platform Fees (₹11.79).
+ */
+async function enforceAuthoritativeOrderPaise(
+  currentPaise: number,
+  body: Record<string, any>
+): Promise<number> {
+  const { items, ciPointsDiscount, exchangeCredit, deliveryFee } = body;
+  if (!Array.isArray(items) || items.length === 0) return currentPaise;
+
+  let computedRupees = 0;
+  let hasDbItems = false;
+
+  for (const it of items) {
+    const qty = Number(it.qty) || 1;
+    if (it.id && !String(it.id).startsWith("PRD-") && !String(it.id).startsWith("item_")) {
+      const dbProd = await prisma.product.findUnique({ where: { id: it.id } }).catch(() => null);
+      if (dbProd) {
+        computedRupees += Number(dbProd.price) * qty;
+        hasDbItems = true;
+        continue;
+      }
+    }
+    computedRupees += (Number(it.price) || 0) * qty;
+  }
+
+  if (hasDbItems && computedRupees > 0) {
+    const discount = Number(ciPointsDiscount) || 0;
+    const credit = Number(exchangeCredit) || 0;
+    const isExpress =
+      body.deliveryOption === "express" ||
+      body.delivery_option === "express" ||
+      body.is_express === true;
+    const fee = (Number(deliveryFee) || (isExpress ? 50 : 0)) + 11.79;
+    const expectedRupees = Math.max(0, computedRupees - discount - credit + fee);
+    if (currentPaise / 100 < expectedRupees * 0.95) {
+      return Math.round(expectedRupees * 100);
+    }
+  }
+
+  return currentPaise;
+}
+
+/**
  * POST /api/payment/create-order
  * POST /api/create-order
  * Create a new Razorpay order for Cikka Mall purchases.
  */
 export const createOrder = asyncHandler(async (req: Request, res: Response) => {
-  const { amount, amount_in_paise, currency, receipt, notes, items, ciPointsDiscount, exchangeCredit, deliveryFee } = req.body;
+  const { amount, amount_in_paise, currency, receipt, notes } = req.body;
 
   const rawAmount = amount !== undefined && amount !== null ? amount : amount_in_paise;
   if (rawAmount === undefined || rawAmount === null || isNaN(Number(rawAmount))) {
@@ -32,40 +76,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
-  let finalAmountInPaise = Number(rawAmount);
-
-  // Authoritative server-side price recalculation if items are provided
-  if (Array.isArray(items) && items.length > 0) {
-    let computedRupees = 0;
-    let hasDbItems = false;
-
-    for (const it of items) {
-      if (it.id && !it.id.startsWith("PRD-") && !it.id.startsWith("item_")) {
-        const dbProd = await prisma.product.findUnique({ where: { id: it.id } }).catch(() => null);
-        if (dbProd) {
-          computedRupees += Number(dbProd.price) * (Number(it.qty) || 1);
-          hasDbItems = true;
-        } else {
-          computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
-        }
-      } else {
-        computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
-      }
-    }
-
-    if (hasDbItems && computedRupees > 0) {
-      const discount = Number(ciPointsDiscount) || 0;
-      const credit = Number(exchangeCredit) || 0;
-      const fee = Number(deliveryFee) || 0;
-      const expectedRupees = Math.max(0, computedRupees - discount - credit + fee);
-      const clientRupees = finalAmountInPaise / 100;
-
-      // If price was tampered with downwards by client, enforce authoritative server price
-      if (clientRupees < expectedRupees * 0.95) {
-        finalAmountInPaise = Math.round(expectedRupees * 100);
-      }
-    }
-  }
+  const finalAmountInPaise = await enforceAuthoritativeOrderPaise(Number(rawAmount), req.body);
 
   const customerId = req.body.customer_id;
 
@@ -355,9 +366,42 @@ async function settleOrderRewardsAndCashback(
   await debitAppliedCashback(targetUserId, req, opts.orderId, opts.paymentId);
 
   const totalRupees = resolveOrderRupees(req.body);
-  const hasSpecialSeller =
-    opts.processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
-  const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
+  const specialFlags = opts.processedOrders.map((p: any) => Boolean(p?.is_special_seller));
+  const hasAnySpecial = specialFlags.some(Boolean) || Boolean(req.body.is_special_seller);
+  const hasAnyNormal = specialFlags.some((flag) => !flag);
+  const isMixedSellerCart = opts.processedOrders.length > 1 && hasAnySpecial && hasAnyNormal;
+
+  let mallRewards = RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasAnySpecial);
+
+  if (isMixedSellerCart) {
+    // Mixed Normal + Special Seller cart: award 8.5% on Normal items and 25% on Special items
+    let combinedCashback = 0;
+    let combinedPoints = 0;
+    let combinedMinCb = 0;
+    let combinedMaxCb = 0;
+    for (const po of opts.processedOrders) {
+      const subTotal = Number(po?.line_total ?? 0);
+      if (subTotal <= 0) continue;
+      const subRes = RewardsCalcService.calculateMallPurchaseRewards(subTotal, Boolean(po?.is_special_seller));
+      combinedCashback += subRes.cashbackEarned;
+      combinedPoints += subRes.ciPointsEarned;
+      combinedMinCb += subRes.cashbackRange?.[0] ?? 0;
+      combinedMaxCb += subRes.cashbackRange?.[1] ?? 0;
+    }
+    if (combinedPoints > 0 || combinedCashback > 0) {
+      mallRewards = {
+        orderAmount: totalRupees,
+        cashbackEarned: combinedCashback,
+        cashbackRange: [combinedMinCb, combinedMaxCb],
+        isSpecialSeller: true,
+        cashbackMultiplier: 2,
+        ciPointsEarned: combinedPoints,
+        effectiveSavings:
+          combinedCashback + Math.round(combinedPoints / RewardsCalcService.CI_POINTS_PER_RUPEE),
+        status: "PENDING_DELIVERY_WINDOW",
+      };
+    }
+  }
 
   // Credit asynchronously through the reward.credit job (idempotent per Razorpay order)
   await enqueueMallRewardCredit(targetUserId ?? undefined, opts.orderId, opts.paymentId, mallRewards);
@@ -400,7 +444,14 @@ async function settleVerificationRewards(
     await debitAppliedCashback(targetUserId, req, opts.orderId, opts.paymentId);
 
     const totalRupees = resolveOrderRupees(req.body, true);
-    const billRewards = RewardsCalcService.calculateCikkaPayRewards(opts.paymentId, totalRupees);
+    const billTypeStr = String(req.body.billType ?? req.body.category ?? req.body.type ?? "").toLowerCase();
+    const isUtilityBill =
+      Boolean(billTypeStr) &&
+      !billTypeStr.includes("credit") &&
+      !req.body.card_name &&
+      !req.body.cardName &&
+      req.body.payment_type !== "credit_card_bill";
+    const billRewards = RewardsCalcService.calculateCikkaPayRewards(opts.paymentId, totalRupees, isUtilityBill);
 
     if (targetUserId) {
       if (billRewards.ciPointsEarned > 0) {
@@ -569,10 +620,13 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
   const itemResolvedList: Array<{
     item: any;
     name: string;
+    itemBrand: string;
     category: string;
     itemPickupPincode: string;
     itemCarrier: string;
-    itemPrice: number;
+    itemQty: number;
+    unitPrice: number;
+    itemLineTotal: number;
     seller: any;
     productId: string;
   }> = [];
@@ -604,14 +658,16 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             ? "Delhivery Surface (0.5kg)"
             : carrier_name || "Delhivery (0.5kg)");
 
-    const itemPrice =
+    const itemQty = Math.max(1, Math.round(Number(item.qty ?? item.quantity) || 1));
+    const unitPrice =
       Number(item.price) ||
       Number(item.unit_price) ||
       (amount_in_paise
-        ? Number(amount_in_paise) / (100 * rawItems.length)
+        ? Number(amount_in_paise) / (100 * rawItems.length * itemQty)
         : amount
-          ? Number(amount) / rawItems.length
+          ? Number(amount) / (rawItems.length * itemQty)
           : 3499);
+    const itemLineTotal = Math.round(unitPrice * itemQty * 100) / 100;
 
     let seller = null;
     if (item.sellerId) {
@@ -639,15 +695,18 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
     const itemBrand = item.brand || item.brandName || "Cikka Mall";
     const itemImage = item.image || (Array.isArray(item.images) ? item.images[0] : item.imageUrls?.[0] || "");
-    const productId = await getOrCreateProductForSeller(seller.id, name, itemPrice, category, itemBrand, itemImage);
+    const productId = await getOrCreateProductForSeller(seller.id, name, unitPrice, category, itemBrand, itemImage);
 
     itemResolvedList.push({
       item,
       name,
+      itemBrand,
       category,
       itemPickupPincode,
       itemCarrier,
-      itemPrice,
+      itemQty,
+      unitPrice,
+      itemLineTotal,
       seller,
       productId,
     });
@@ -662,7 +721,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
   let itemIdx = 1;
   for (const resolved of itemResolvedList) {
-    const { item, name, category, itemPickupPincode, itemCarrier, itemPrice, seller, productId } = resolved;
+    const { item, name, itemBrand, category, itemPickupPincode, itemCarrier, itemQty, unitPrice, itemLineTotal, seller, productId } = resolved;
     const isPrimarySubOrder = itemIdx === 1;
 
     const itemOrderId =
@@ -674,7 +733,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       const createdOrder = await prisma.order.upsert({
         where: { orderNumber: itemOrderId },
         update: {
-          totalAmount: Number(itemPrice),
+          totalAmount: itemLineTotal,
           userId: resolvedUserId || undefined,
           customerEmail: customer_email || null,
           customerPhone: customer_phone || null,
@@ -697,7 +756,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           customerCity: customerCity,
           shippingAddress: delivery_address || null,
           pincode: destPincode,
-          totalAmount: Number(itemPrice),
+          totalAmount: itemLineTotal,
           status: OrderStatus.PENDING,
           trackingNumber: null,
           courier: itemCarrier,
@@ -707,8 +766,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             create: [
               {
                 productId,
-                quantity: item.qty || 1,
-                unitPrice: Number(itemPrice),
+                quantity: itemQty,
+                unitPrice,
               },
             ],
           },
@@ -720,7 +779,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       try {
         const prodRecord = await prisma.product.findUnique({ where: { id: productId } });
         if (prodRecord) {
-          const qtyToDeduct = Math.min(prodRecord.stockQty, Number(item.qty) || 1);
+          const qtyToDeduct = Math.min(prodRecord.stockQty, itemQty);
           if (qtyToDeduct > 0) {
             await prisma.product.update({
               where: { id: productId },
@@ -731,7 +790,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       } catch (_stockErr) { }
 
       console.log(
-        `[Prisma DB Order Created] #${itemOrderId} (${name}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
+        `[Prisma DB Order Created] #${itemOrderId} (${name} × ${itemQty}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
       );
 
       // Push order to Shipway LIVE API and persist real Shipway IDs / AWB
@@ -750,13 +809,13 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           pincode: destPincode || "400001",
           pickup_pincode: itemPickupPincode || "122008",
           shipping_mode: isExpress ? "express_24_48h" : "standard",
-          total_amount: Number(itemPrice),
+          total_amount: itemLineTotal,
           products: [
             {
               product: name,
-              price: Number(itemPrice),
+              price: unitPrice,
               product_code: String(productId),
-              product_quantity: item.qty || 1,
+              product_quantity: itemQty,
             },
           ],
         });
@@ -786,10 +845,30 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
       // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) with Express Split logic
       const profile = await getSellerSettlementProfile(seller.id, category);
+      const isSpecialBrandItem =
+        name.toLowerCase().includes("aeraa") ||
+        name.toLowerCase().includes("zara") ||
+        itemBrand.toLowerCase().includes("aeraa") ||
+        itemBrand.toLowerCase().includes("zara");
+      const isItemSpecialSeller = Boolean(
+        seller?.isSpecialSeller ||
+        profile.isSpecialSeller ||
+        profile.commissionRate >= 42 ||
+        item.isSpecialSeller === true ||
+        item.is_special_seller === true ||
+        isSpecialBrandItem
+      );
+      const effectiveSettlementConfig = {
+        ...profile.customConfig,
+        commissionRate:
+          isItemSpecialSeller && profile.commissionRate === 22.0
+            ? 42.0
+            : profile.commissionRate,
+      };
       const breakdown = calculateSettlementBreakdown(
-        itemPrice,
-        profile.customConfig,
-        1,
+        itemLineTotal,
+        effectiveSettlementConfig,
+        itemQty,
         {
           isExpress,
           isSameBrandExpress,
@@ -841,7 +920,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
               commissionRate: `${profile.commissionRate}%`,
               flatOrderFee: `₹${profile.flatOrderFee}`,
               settlementCycle: profile.settlementCycle,
-              grossSales: String(itemPrice),
+              grossSales: String(itemLineTotal),
               netPayable: String(netSellerPayout),
               isExpress: String(isExpress),
               isSameBrandExpress: String(isSameBrandExpress),
@@ -905,7 +984,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           sellerId: seller.id,
           type: NotificationType.ORDER,
           title: `New Order: #${itemOrderId}`,
-          body: `New prepaid order for ${name} (₹${itemPrice.toFixed(2)}). Assigned to ${itemCarrier}. Please pack the order to generate shipping label.`,
+          body: `New prepaid order for ${name} × ${itemQty} (₹${itemLineTotal.toFixed(2)}). Assigned to ${itemCarrier}. Please pack the order to generate shipping label.`,
           metadata: {
             orderNumber: itemOrderId,
             courier: itemCarrier,
@@ -963,7 +1042,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           userId: createdOrder.userId,
           category: "orders",
           title: name,
-          body: `Order confirmed · ₹${Number(itemPrice).toLocaleString("en-IN")} • ${itemCarrier}`,
+          body: `Order confirmed${itemQty > 1 ? ` (×${itemQty})` : ""} · ₹${Number(itemLineTotal).toLocaleString("en-IN")} • ${itemCarrier}`,
           screen: "orders",
           params: {
             highlightOrderId: createdOrder.id,
@@ -987,7 +1066,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         label_url: shipwayResult?.label_url || null,
         courier: shipwayResult?.carrier_name || itemCarrier,
         seller_id: seller.id,
-        is_special_seller: Boolean(seller?.isSpecialSeller),
+        line_total: itemLineTotal,
+        commission_rate: breakdown.commissionRate,
+        is_special_seller: isItemSpecialSeller,
         transfer_id: transferResult?.transferId,
         settlement_id: settlement.id,
         net_payable: netSellerPayout,
@@ -1017,10 +1098,6 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
     customer_name,
     customer_email,
     customer_phone,
-    items,
-    ciPointsDiscount,
-    exchangeCredit,
-    deliveryFee,
   } = req.body;
 
   const cardIdentifier = card_id || token_id;
@@ -1052,34 +1129,7 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   }
 
   // Authoritative server-side price check if items are provided
-  if (Array.isArray(items) && items.length > 0) {
-    let computedRupees = 0;
-    let hasDbItems = false;
-
-    for (const it of items) {
-      if (it.id && !String(it.id).startsWith("PRD-") && !String(it.id).startsWith("item_")) {
-        const dbProd = await prisma.product.findUnique({ where: { id: it.id } }).catch(() => null);
-        if (dbProd) {
-          computedRupees += Number(dbProd.price) * (Number(it.qty) || 1);
-          hasDbItems = true;
-        } else {
-          computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
-        }
-      } else {
-        computedRupees += (Number(it.price) || 0) * (Number(it.qty) || 1);
-      }
-    }
-
-    if (hasDbItems && computedRupees > 0) {
-      const discount = Number(ciPointsDiscount) || 0;
-      const credit = Number(exchangeCredit) || 0;
-      const fee = Number(deliveryFee) || 0;
-      const expectedRupees = Math.max(0, computedRupees - discount - credit + fee);
-      if (amountInPaise / 100 < expectedRupees * 0.95) {
-        amountInPaise = Math.round(expectedRupees * 100);
-      }
-    }
-  }
+  amountInPaise = await enforceAuthoritativeOrderPaise(amountInPaise, req.body);
 
   const phone = String(customer_phone || (req as any).user?.phone || "").replace(/\D/g, "");
   const phoneLast4 = phone.length >= 4 ? phone.slice(-4) : "";

@@ -6,6 +6,8 @@ import { signUserToken } from "../../utils/jwt";
 import { walletService } from "../../services/wallet.service";
 import { HubbleRestClient } from "../../services/hubble-rest.service";
 import { razorpayService } from "../../services/razorpay.service";
+import { shipwayService } from "../../services/shipway.service";
+import { jobQueue } from "../../jobs";
 import { WalletTxType } from "../../generated/prisma/client";
 
 describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
@@ -401,6 +403,72 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       expect(res.body.success).toBe(false);
       expect(res.body.error).toContain("out of stock");
     });
+
+    it("computes 6 * (1 - c) * V (4,680 normal / 3,480 special on ₹1,000) when catalogItem.loyaltyPoints is null", async () => {
+      vi.spyOn(prisma.sellerCommissionConfig, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
+
+      // 1. Normal Seller (22% comm) -> requires 4,680 CI Points (rejects 1,000 pts)
+      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({
+        id: "sel-norm-rw",
+        isSpecialSeller: false,
+        businessName: "Normal Merch",
+      } as any);
+      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
+        id: "prod-norm-1000",
+        name: "Cotton Shirt",
+        category: "Fashion",
+        price: 1000 as any,
+        loyaltyPoints: null,
+        stockQty: 10,
+        status: "ACTIVE" as any,
+        sellerId: "sel-norm-rw",
+        seller: { id: "sel-norm-rw", isSpecialSeller: false, businessName: "Normal Merch" },
+      } as any);
+
+      const resNormLow = await request(app)
+        .post("/api/rewards/initiate-redemption")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({
+          productId: "prod-norm-1000",
+          productValue: 1000,
+          pointsRequired: 1000,
+        });
+
+      expect(resNormLow.status).toBe(400);
+      expect(resNormLow.body.authoritative_points).toBe(4680);
+
+      // 2. Special Seller (42% comm) -> requires 3,480 CI Points
+      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({
+        id: "sel-spec-rw",
+        isSpecialSeller: true,
+        businessName: "Aeraa Studio",
+      } as any);
+      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
+        id: "prod-spec-1000",
+        name: "Aeraa Perfume",
+        category: "Cosmetics",
+        price: 1000 as any,
+        loyaltyPoints: null,
+        stockQty: 10,
+        status: "ACTIVE" as any,
+        sellerId: "sel-spec-rw",
+        seller: { id: "sel-spec-rw", isSpecialSeller: true, businessName: "Aeraa Studio" },
+      } as any);
+
+      const resSpecLow = await request(app)
+        .post("/api/rewards/initiate-redemption")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({
+          productId: "prod-spec-1000",
+          productValue: 1000,
+          pointsRequired: 1000,
+        });
+
+      expect(resSpecLow.status).toBe(400);
+      expect(resSpecLow.body.authoritative_points).toBe(3480);
+    });
   });
 
   describe("5. User Balance Endpoint Security", () => {
@@ -477,7 +545,10 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       expect(res.status).toBe(200);
       expect(res.body.cashback_balance).toBe(25);
       expect(res.body.discounts.cashback).toBe(25);
-      expect(res.body.total).toBe(2475);
+      expect(res.body.fees.platform_fee).toBe(9.99);
+      expect(res.body.fees.platform_fee_gst).toBe(1.8);
+      expect(res.body.fees.platform_fee_total).toBe(11.79);
+      expect(res.body.total).toBe(2486.79);
     });
 
     it("rejects /api/mall/quote with 401 AUTH_REQUIRED_FOR_CASHBACK when unauthenticated user requests cashback", async () => {
@@ -505,6 +576,13 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
 
     it("computes accurate Mall rewards for >₹1,000 subtotal without dividing rupees by 100", async () => {
       vi.spyOn(razorpayService, "verifyPaymentSignature").mockReturnValue(true);
+      vi.spyOn(shipwayService, "pushOrderData").mockResolvedValue({
+        status: "success",
+        message: "Mocked for unit test",
+        awb_number: "TEST_AWB_2500",
+        shipway_order_id: "order_dev_test_2500",
+        carrier_name: "DTDC",
+      });
       vi.spyOn(prisma.seller, "findMany").mockResolvedValue([
         {
           id: "sel-1",
@@ -522,12 +600,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         orderNumber: "order_dev_test_2500",
         items: [],
       } as any);
-      const applySpy = vi.spyOn(walletService, "applyEntry").mockResolvedValue({
-        ledgerEntryId: "led-mall-1",
-        walletId: "w-rich",
-        balanceAfterPoints: 6050,
-        balanceAfterPaise: 2100,
-      });
+      const enqueueSpy = vi.spyOn(jobQueue, "enqueue").mockResolvedValue(undefined as any);
 
       const res = await request(app)
         .post("/api/payment/verify-payment")
@@ -537,25 +610,212 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
           razorpay_payment_id: "pay_dev_test_2500",
           razorpay_signature: "mock_signature_valid",
           subtotal: 2500,
-          amount_in_paise: 250000,
+          amount_in_paise: 251179,
           customer_phone: "+919876543210",
           items: [],
         });
 
       expect(res.status).toBe(200);
       expect(res.body.cashback_earned).toBe(21);
-      expect(res.body.ci_points_earned).toBe(1050);
-      expect(applySpy).toHaveBeenCalledWith(
+      expect(res.body.ci_points_earned).toBe(1275);
+      expect(enqueueSpy).toHaveBeenCalledWith(
+        "reward.credit",
         expect.objectContaining({
           userId: "user-uuid-111",
-          cashPaiseDelta: 2100,
+          razorpayOrderId: "order_dev_test_2500",
+          ciPoints: 1275,
+          cashbackRupees: 21,
+        }),
+        expect.objectContaining({ key: "order_dev_test_2500" })
+      );
+    });
+
+    it("scales Order totalAmount and Seller Settlement deductions for qty > 1", async () => {
+      vi.spyOn(razorpayService, "verifyPaymentSignature").mockReturnValue(true);
+      const shipwaySpy = vi.spyOn(shipwayService, "pushOrderData").mockResolvedValue({
+        status: "success",
+        message: "Mocked for unit test",
+        awb_number: "TEST_AWB_QTY2",
+        shipway_order_id: "order_qty_2x",
+        carrier_name: "DTDC",
+      });
+      vi.spyOn(prisma.seller, "findMany").mockResolvedValue([
+        {
+          id: "sel-qty-1",
+          businessName: "Cikka Normal Seller",
+          isSpecialSeller: false,
+          razorpayAccountId: "acc_test_qty",
+          onboarding: { pickupAddress: { pincode: "122008" } },
+          commissionConfig: null,
+        } as any,
+      ]);
+      vi.spyOn(prisma.sellerCommissionConfig, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({
+        id: "sel-qty-1",
+        businessName: "Cikka Normal Seller",
+      } as any);
+      vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-qty-1", stockQty: 10 } as any);
+      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({ id: "prod-qty-1", stockQty: 10, seller: { id: "sel-qty-1", businessName: "Cikka Normal Seller", onboarding: { pickupAddress: { pincode: "122008" } }, commissionConfig: null } } as any);
+      vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
+      const orderUpsertSpy = vi.spyOn(prisma.order, "upsert").mockResolvedValue({
+        id: "ord-qty-1",
+        orderNumber: "order_qty_2x",
+        items: [],
+      } as any);
+      const settlementCreateSpy = vi.spyOn(prisma.settlement, "create").mockResolvedValue({
+        id: "settle-qty-1",
+      } as any);
+      vi.spyOn(jobQueue, "enqueue").mockResolvedValue(undefined as any);
+
+      const res = await request(app)
+        .post("/api/payment/verify-payment")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({
+          razorpay_order_id: "order_qty_2x",
+          razorpay_payment_id: "pay_qty_2x",
+          razorpay_signature: "mock_signature_valid",
+          subtotal: 2000,
+          amount_in_paise: 201179,
+          items: [{ id: "prod-qty-1", name: "Cotton Tee", price: 1000, qty: 2 }],
+        });
+
+      expect(res.status).toBe(200);
+      expect(res.body.ci_points_earned).toBe(1020);
+      expect(shipwaySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          total_amount: 2000,
+          products: [
+            expect.objectContaining({
+              price: 1000,
+              product_quantity: 2,
+            }),
+          ],
         })
       );
-      expect(applySpy).toHaveBeenCalledWith(
+      expect(orderUpsertSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          userId: "user-uuid-111",
-          pointsDelta: 1050,
+          create: expect.objectContaining({
+            totalAmount: 2000,
+          }),
         })
+      );
+      expect(settlementCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            grossSales: 2000,
+            shippingFee: 110,
+            sellerPlatformFee: 30,
+          }),
+        })
+      );
+    });
+
+    it("applies 42% default commission and 25% rewards (1,500 pts on ₹1,000) for Special Sellers and handles mixed carts", async () => {
+      vi.spyOn(razorpayService, "verifyPaymentSignature").mockReturnValue(true);
+      vi.spyOn(shipwayService, "pushOrderData").mockResolvedValue({
+        status: "success",
+        message: "Mocked for unit test",
+        awb_number: "TEST_AWB_SPEC",
+        shipway_order_id: "order_special_1000",
+        carrier_name: "DTDC",
+      });
+
+      const specialSeller = {
+        id: "sel-special-1",
+        businessName: "Aeraa Luxury",
+        isSpecialSeller: true,
+        razorpayAccountId: "acc_spec_1",
+        onboarding: { pickupAddress: { pincode: "122008" } },
+        commissionConfig: null,
+      } as any;
+      const normalSeller = {
+        id: "sel-normal-1",
+        businessName: "Normal Merch",
+        isSpecialSeller: false,
+        razorpayAccountId: "acc_norm_1",
+        onboarding: { pickupAddress: { pincode: "226005" } },
+        commissionConfig: null,
+      } as any;
+
+      vi.spyOn(prisma.seller, "findUnique").mockImplementation(async ({ where }: any) => {
+        if (where.id === "sel-special-1") return specialSeller;
+        if (where.id === "sel-normal-1") return normalSeller;
+        return null;
+      });
+      vi.spyOn(prisma.sellerCommissionConfig, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-spec-1", stockQty: 10 } as any);
+      vi.spyOn(prisma.product, "findUnique").mockImplementation(async ({ where }: any) => {
+        if (where.id === "prod-spec-1") return { id: "prod-spec-1", stockQty: 10, seller: specialSeller } as any;
+        if (where.id === "prod-norm-1") return { id: "prod-norm-1", stockQty: 10, seller: normalSeller } as any;
+        return null;
+      });
+      vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
+      vi.spyOn(prisma.order, "upsert").mockResolvedValue({
+        id: "ord-spec-1",
+        orderNumber: "order_special_1000",
+        items: [],
+      } as any);
+      const settlementCreateSpy = vi.spyOn(prisma.settlement, "create").mockResolvedValue({
+        id: "settle-spec-1",
+      } as any);
+      const enqueueSpy = vi.spyOn(jobQueue, "enqueue").mockResolvedValue(undefined as any);
+
+      // 1. Single Special Seller product (₹1,000) -> 42% commission (₹468.56 payout), 1,500 pts (25%)
+      const resSpecial = await request(app)
+        .post("/api/payment/verify-payment")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({
+          razorpay_order_id: "order_special_1000",
+          razorpay_payment_id: "pay_special_1000",
+          razorpay_signature: "mock_signature_valid",
+          subtotal: 1000,
+          amount_in_paise: 101179,
+          items: [{ id: "prod-spec-1", name: "Luxury Jacket", sellerId: "sel-special-1", price: 1000, qty: 1 }],
+        });
+
+      expect(resSpecial.status).toBe(200);
+      expect(resSpecial.body.is_special_seller).toBe(true);
+      expect(resSpecial.body.ci_points_earned).toBe(1500);
+      expect(resSpecial.body.cashback_earned).toBe(24);
+      expect(settlementCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            commissionRate: 42,
+            commissionAmount: 355.93,
+            netPayable: 468.56,
+          }),
+        })
+      );
+
+      // 2. Mixed cart: ₹1,000 Normal Seller (510 pts) + ₹1,000 Special Seller (1,500 pts) = 2,010 pts
+      enqueueSpy.mockClear();
+      const resMixed = await request(app)
+        .post("/api/payment/verify-payment")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({
+          razorpay_order_id: "order_mixed_2000",
+          razorpay_payment_id: "pay_mixed_2000",
+          razorpay_signature: "mock_signature_valid",
+          subtotal: 2000,
+          amount_in_paise: 201179,
+          items: [
+            { id: "prod-norm-1", name: "Normal Shirt", sellerId: "sel-normal-1", price: 1000, qty: 1 },
+            { id: "prod-spec-1", name: "Luxury Jacket", sellerId: "sel-special-1", price: 1000, qty: 1 },
+          ],
+        });
+
+      expect(resMixed.status).toBe(200);
+      expect(resMixed.body.ci_points_earned).toBe(2010);
+      expect(enqueueSpy).toHaveBeenCalledWith(
+        "reward.credit",
+        expect.objectContaining({
+          ciPoints: 2010,
+        }),
+        expect.anything()
       );
     });
   });

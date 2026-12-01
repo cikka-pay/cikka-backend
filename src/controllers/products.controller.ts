@@ -3,6 +3,7 @@ import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { Prisma } from "../generated/prisma/client";
 import { walletService } from "../services/wallet.service";
+import { DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
 async function getValidSellerId(req: Request): Promise<string> {
@@ -551,7 +552,12 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
   const ciPointsDiscount = 0;
   const totalDiscount = cashbackDiscount + couponDiscount + ciPointsDiscount;
 
-  const total = Math.max(0, subtotal + expressFee - totalDiscount);
+  // Buyer Platform Fee: ₹9.99 + 18% GST (₹1.80) = ₹11.79
+  const platformFee = DEFAULT_SETTLEMENT_CONFIG.customerPlatformFee;
+  const platformFeeGst = round2(platformFee * (DEFAULT_SETTLEMENT_CONFIG.gstRate / 100));
+  const platformFeeTotal = round2(platformFee + platformFeeGst);
+
+  const total = Math.max(0, round2(subtotal + expressFee + platformFeeTotal - totalDiscount));
   const totalPaise = Math.round(total * 100);
   const quoteId = `quote_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -574,9 +580,9 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
     },
     fees: {
       express_delivery_fee: expressFee,
-      platform_fee: 0,
-      platform_fee_gst: 0,
-      platform_fee_total: 0,
+      platform_fee: platformFee,
+      platform_fee_gst: platformFeeGst,
+      platform_fee_total: platformFeeTotal,
     },
     cashback_balance: cashbackBalance,
     total,
