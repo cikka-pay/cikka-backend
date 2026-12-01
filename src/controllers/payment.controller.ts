@@ -962,8 +962,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         await createUserNotificationSafely({
           userId: createdOrder.userId,
           category: "orders",
-          title: `Order Confirmed · #${itemOrderId}`,
-          body: `${name} (₹${Number(itemPrice).toLocaleString("en-IN")}) is confirmed and scheduled with ${itemCarrier}.`,
+          title: name,
+          body: `Order confirmed · ₹${Number(itemPrice).toLocaleString("en-IN")} • ${itemCarrier}`,
           screen: "orders",
           params: {
             highlightOrderId: createdOrder.id,
@@ -973,6 +973,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           metadata: {
             orderId: createdOrder.id,
             orderNumber: itemOrderId,
+            productTitle: name,
             courier: itemCarrier,
           },
         });

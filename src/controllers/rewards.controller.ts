@@ -575,8 +575,8 @@ async function executeRedemptionFulfillment(params: {
     await createUserNotificationSafely({
       userId: resolvedUserId,
       category: "orders",
-      title: `Reward Order Confirmed · #${finalOrderId}`,
-      body: `${product_name} (${numPointsBurned.toLocaleString("en-IN")} CI Points) is confirmed and being packed.`,
+      title: product_name,
+      body: `Reward order confirmed · ${numPointsBurned.toLocaleString("en-IN")} CI Points`,
       screen: "orders",
       params: {
         highlightOrderId: dbOrder.id,
@@ -586,6 +586,7 @@ async function executeRedemptionFulfillment(params: {
       metadata: {
         orderId: dbOrder.id,
         orderNumber: finalOrderId,
+        productTitle: product_name,
         redemptionId,
         pointsBurned: numPointsBurned,
       },

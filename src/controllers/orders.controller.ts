@@ -304,25 +304,30 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
   });
 
   if (updatedOrder.userId) {
+    const firstItemRow = await prisma.orderItem.findFirst({
+      where: { orderId: updatedOrder.id },
+      include: { product: { select: { name: true } } },
+    });
+    const productLabel = firstItemRow?.product?.name || "Cikka Mall Order";
     const statusLabelMap: Record<string, { title: string; body: string }> = {
       PACKED: {
-        title: `Order Packed · #${updatedOrder.orderNumber}`,
-        body: `Your order has been packed${assignedCourier ? ` and assigned to ${assignedCourier}` : ""}.`,
+        title: `Order Packed · ${productLabel}`,
+        body: `Your item has been packed${assignedCourier ? ` and assigned to ${assignedCourier}` : ""}.`,
       },
       SHIPPED: {
-        title: `Order Dispatched · #${updatedOrder.orderNumber}`,
+        title: `Order Dispatched · ${productLabel}`,
         body: `${assignedAwb ? `Tracking AWB ${assignedAwb} via ${assignedCourier || "Courier"}. ` : ""}Tap to track live delivery progress.`,
       },
       OUT_FOR_DELIVERY: {
-        title: `Out for Delivery · #${updatedOrder.orderNumber}`,
+        title: `Out for Delivery · ${productLabel}`,
         body: "Your package is out for delivery today.",
       },
       DELIVERED: {
-        title: `Order Delivered · #${updatedOrder.orderNumber}`,
+        title: `Order Delivered · ${productLabel}`,
         body: "Your Cikka Mall delivery is complete. Tap to view your order.",
       },
       CANCELLED: {
-        title: `Order Cancelled · #${updatedOrder.orderNumber}`,
+        title: `Order Cancelled · ${productLabel}`,
         body: "This order was cancelled. Tap to review order & refund details.",
       },
     };
