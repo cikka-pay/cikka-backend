@@ -1,5 +1,7 @@
 import { Request, Response } from "express";
-import { shipwayService, SHIPWAY_STATUS_MAP } from "../services/shipway.service";
+import { shipwayService, SHIPWAY_STATUS_MAP, inferIndianStateFromPincode } from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
+import { createUserNotificationSafely } from "../utils/userNotifications";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -58,23 +60,30 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
-  // Resolve Seller Pickup Pincode from onboarding
+  // Resolve Seller Pickup Warehouse & Pincode from onboarding
+  const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
   const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-  const fromPincode = pickupAddress?.pincode || pickupAddress?.pin || "122008";
-  const toPincode = order.pincode || "110001";
-  const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity}, Pincode: ${toPincode}` : "Delivery Address");
-  const toPhone = order.customerPhone || "9876543210";
+  const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "";
+  const toPincode = order.pincode || "";
+  const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
+  const toPhone = order.customerPhone || "";
   const toEmail = order.customerEmail || "customer@cikka.club";
 
-  // Calculate or use requested courier
+  // Use seller-requested carrier, order's pre-selected carrier, or optimal carrier
   let selectedCarrier: any = null;
   if (carrierName) {
     selectedCarrier = {
       courier_name: carrierName,
-      carrier_id: carrierId || "1",
+      carrier_id: carrierId || undefined,
       selection_reason: "Seller Selected",
     };
-  } else {
+  } else if (order.courier) {
+    selectedCarrier = {
+      courier_name: order.courier,
+      carrier_id: carrierId || undefined,
+      selection_reason: "Pre-Selected at Checkout",
+    };
+  } else if (fromPincode && toPincode) {
     selectedCarrier = await shipwayService.selectOptimalCarrier(
       fromPincode,
       toPincode,
@@ -84,19 +93,27 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     );
   }
 
-  // Push to Shipway and request real carrier AWB allocation
+  // Push to Shipway and request real carrier AWB allocation & manifest
   const pushRes = await shipwayService.pushOrderData({
     order_id: order.orderNumber,
     carrier_name: selectedCarrier?.courier_name,
     carrier_id: selectedCarrier?.carrier_id,
+    warehouse_id: sellerWh?.warehouseId,
+    return_warehouse_id: sellerWh?.warehouseId,
     customer_name: order.customerName,
     customer_email: toEmail,
     customer_phone: toPhone,
     delivery_address: toAddress,
-    city: order.customerCity || "Mumbai",
+    city: order.customerCity || "",
     pincode: toPincode,
     pickup_pincode: fromPincode,
     total_amount: Number(order.totalAmount),
+    products: order.items?.map((it) => ({
+      product: it.product?.name || "Cikka Product",
+      price: Number(it.unitPrice),
+      product_code: it.product?.sku || it.productId,
+      product_quantity: it.quantity,
+    })),
   });
 
   if (pushRes.status === "failed" || !pushRes.awb_number) {
@@ -109,17 +126,40 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
 
   const realAwb = pushRes.awb_number;
   const courierTitle = pushRes.carrier_name || selectedCarrier?.courier_name || "Shipway Partner";
+  const labelUrl = pushRes.label_url || `https://app.shipway.com/label/${encodeURIComponent(realAwb)}`;
 
-  // Update Order in database with official carrier details
+  // Update Order in database with official carrier details & SHIPPED (In Transit) status
   const updatedOrder = await prisma.order.update({
     where: { id: order.id },
     data: {
       status: OrderStatus.SHIPPED,
       trackingNumber: realAwb,
       courier: courierTitle,
+      ...(pushRes.shipway_order_id ? { shipwayOrderId: pushRes.shipway_order_id } : {}),
+      ...(pushRes.shipway_shipment_id ? { shipwayShipmentId: pushRes.shipway_shipment_id } : {}),
+      shippingLabelUrl: labelUrl,
     },
     include: { items: { include: { product: true } } },
   });
+
+  if (order.userId) {
+    const firstItemName = updatedOrder.items?.[0]?.product?.name || "Cikka Order";
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Order In Transit · ${firstItemName}`,
+      body: `Dispatched via ${courierTitle}. Tracking AWB: ${realAwb}.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: {
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        awb: realAwb,
+        courier: courierTitle,
+      },
+    });
+  }
 
   // Create In-App Notification for Seller
   if (order.sellerId) {
@@ -198,9 +238,11 @@ export const bookReversePickup = asyncHandler(async (req: Request, res: Response
     customerName: returnRecord.order.customerName,
     customerPhone: "9876543210",
     customerAddress: `Customer Residence, ${returnRecord.order.customerCity || "City"}`,
-    customerCity: returnRecord.order.customerCity || "Mumbai",
-    customerState: "Maharashtra",
-    customerPincode: "400001",
+    customerCity: returnRecord.order.customerCity || "",
+    customerState:
+      (returnRecord.order as any).shippingState ||
+      inferIndianStateFromPincode((returnRecord.order as any).shippingPincode, returnRecord.order.customerCity),
+    customerPincode: (returnRecord.order as any).shippingPincode || "400001",
     warehousePincode,
     warehouseCity,
     productName: returnRecord.product?.name || "Returned Item",
@@ -358,22 +400,57 @@ async function resolveOrderLabelData(idOrAwb: string, sellerId?: string, isAdmin
     },
   });
 
-  if (!order || !order.trackingNumber) {
+  if (!order || (!order.trackingNumber && !order.shipwayOrderId && order.status === OrderStatus.PENDING)) {
     return null;
   }
 
-  const awb = order.trackingNumber;
+  const awb = order.trackingNumber || order.shipwayOrderId || order.orderNumber;
   const courier = order.courier || "Shipway Partner";
-  const sellerBiz = order.seller?.onboarding?.businessName || "Cikka Verified Merchant";
-  const sellerGst = order.seller?.onboarding?.gstNumber || "07AAAAA0000A1Z5";
-  const pickupAddr = order.seller?.onboarding?.pickupAddress as any;
-  const sellerAddress = pickupAddr?.addressLine1
-    ? `${pickupAddr.addressLine1}, ${pickupAddr.city || "Gurugram"}, ${pickupAddr.state || "Haryana"} - ${pickupAddr.pincode || "122008"}`
-    : "Seller Fulfillment Center";
+  const sellerBiz = order.seller?.onboarding?.businessName || order.seller?.businessName || "Cikka Verified Merchant";
+  const sellerGst = order.seller?.onboarding?.gstNumber || "";
+  const pickupAddr = (order.seller?.onboarding?.pickupAddress as any) || {};
+  const sellerStreet = pickupAddr?.line1 || pickupAddr?.addressLine1 || pickupAddr?.address || "";
+  const sellerCity = String(pickupAddr?.city || "").trim();
+  const sellerPin = String(pickupAddr?.pincode || pickupAddr?.pin || "").replace(/\D/g, "").slice(0, 6);
+  const sellerState =
+    String(pickupAddr?.state || "").trim() ||
+    (sellerPin ? inferIndianStateFromPincode(sellerPin, sellerCity) : "");
+  const sellerAddress = sellerStreet
+    ? [sellerStreet, sellerCity, sellerState, sellerPin].filter(Boolean).join(", ")
+    : [sellerCity, sellerState, sellerPin].filter(Boolean).join(", ") || "Seller Pickup Address";
 
   const customerName = order.customerName || "Customer";
-  const customerCity = order.customerCity || "City";
-  const labelUrl = `https://app.shipway.com/label/${encodeURIComponent(awb)}`;
+  const customerCity = order.customerCity || "";
+  const destPin = String(order.pincode || "").replace(/\D/g, "").slice(0, 6);
+  const customerAddress = order.shippingAddress || [customerCity, destPin].filter(Boolean).join(", ");
+
+  const toHubCode = (city: string, state: string, fallbackPin: string) => {
+    const c = city.toLowerCase();
+    if (c.includes("delhi")) return "DEL";
+    if (c.includes("mumbai") || c.includes("thane") || c.includes("navi mumbai")) return "BOM";
+    if (c.includes("bengaluru") || c.includes("bangalore")) return "BLR";
+    if (c.includes("hyderabad")) return "HYD";
+    if (c.includes("chennai")) return "MAA";
+    if (c.includes("kolkata")) return "CCU";
+    if (c.includes("pune")) return "PNQ";
+    if (c.includes("ahmedabad")) return "AMD";
+    if (c.includes("bhopal")) return "BHO";
+    if (c.includes("jaipur")) return "JAI";
+    if (c.includes("lucknow")) return "LKO";
+    if (c.includes("gurugram") || c.includes("gurgaon") || c.includes("noida")) return "DEL";
+    const alpha = (city || state || "").replace(/[^A-Za-z]/g, "").toUpperCase();
+    return alpha.slice(0, 3) || fallbackPin.slice(0, 3) || "IND";
+  };
+  const originHub = toHubCode(sellerCity, sellerState, sellerPin);
+  const destState = destPin ? inferIndianStateFromPincode(destPin, customerCity) : "";
+  const destHub = toHubCode(customerCity, destState, destPin);
+  const routingCode = [originHub, destHub, destPin || sellerPin].filter(Boolean).join(" / ");
+  const rawShipwayLabelUrl =
+    order.shippingLabelUrl && !order.shippingLabelUrl.includes("app.shipway.com/label/")
+      ? order.shippingLabelUrl
+      : null;
+  const printUrl = `/api/shipway/label/${encodeURIComponent(order.id)}/print`;
+  const labelUrl = rawShipwayLabelUrl || printUrl;
   const orderDate = new Date(order.createdAt).toLocaleDateString("en-IN", {
     day: "2-digit",
     month: "short",
@@ -385,15 +462,27 @@ async function resolveOrderLabelData(idOrAwb: string, sellerId?: string, isAdmin
     orderNumber: order.orderNumber.startsWith("#") ? order.orderNumber : `#${order.orderNumber}`,
     orderDate,
     awb,
+    hasOfficialAwb: Boolean(order.trackingNumber),
     courier,
+    routingCode,
+    packageWeight: "0.50 KG",
+    paymentMode: "PREPAID",
     consignee: {
       name: customerName,
+      phone: order.customerPhone || "",
+      address: customerAddress,
       city: customerCity,
+      state: destState,
+      pincode: destPin,
     },
     consignor: {
       name: sellerBiz,
       gstin: sellerGst,
       address: sellerAddress,
+      line1: sellerStreet,
+      city: sellerCity,
+      state: sellerState,
+      pincode: sellerPin,
     },
     items: order.items.map((it) => ({
       name: it.product?.name || "Catalog Product",
@@ -403,7 +492,8 @@ async function resolveOrderLabelData(idOrAwb: string, sellerId?: string, isAdmin
     })),
     declaredValue: Number(order.totalAmount || 0),
     labelUrl,
-    printUrl: labelUrl,
+    printUrl,
+    rawShipwayLabelUrl,
   };
 }
 
@@ -426,7 +516,15 @@ export const getShippingLabel = asyncHandler(async (req: Request, res: Response)
     return;
   }
 
-  res.status(200).json({ success: true, data: labelData, labelUrl: labelData.labelUrl });
+  const baseUrl = `${req.protocol}://${req.get("host")}`;
+  const fullPrintUrl = `${baseUrl}${labelData.printUrl}`;
+  const resolvedLabelUrl = labelData.rawShipwayLabelUrl || fullPrintUrl;
+
+  res.status(200).json({
+    success: true,
+    data: { ...labelData, printUrl: fullPrintUrl, labelUrl: resolvedLabelUrl },
+    labelUrl: resolvedLabelUrl,
+  });
 });
 
 /**
@@ -455,8 +553,84 @@ export const printShippingLabel = asyncHandler(async (req: Request, res: Respons
     return;
   }
 
-  // Direct 302 redirect to Shipway's official carrier PDF label
-  res.redirect(data.labelUrl);
+  if (data.rawShipwayLabelUrl) {
+    res.redirect(data.rawShipwayLabelUrl);
+    return;
+  }
+
+  const esc = (v: unknown) =>
+    String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const itemsRows = data.items
+    .map(
+      (it) =>
+        `<tr><td>${esc(it.name)}</td><td>${esc(it.sku)}</td><td style="text-align:center;">${it.qty}</td><td style="text-align:right;">&#8377;${it.price.toFixed(2)}</td></tr>`
+    )
+    .join("");
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.status(200).send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Shipping Label ${esc(data.orderNumber)}</title>
+  <style>
+    * { box-sizing: border-box; font-family: Arial, Helvetica, sans-serif; }
+    body { margin: 0; padding: 16px; background: #f3f4f6; }
+    .label { width: 4in; min-height: 6in; margin: 0 auto; background: #fff; border: 2px solid #111827; padding: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; border-bottom: 1.5px solid #111827; padding-bottom: 8px; margin-bottom: 8px; }
+    .brand { font-weight: 800; font-size: 16px; letter-spacing: 0.5px; }
+    .badge { background: #111827; color: #fff; padding: 3px 8px; font-size: 11px; font-weight: 700; border-radius: 3px; }
+    .awb-box { text-align: center; border-bottom: 1.5px solid #111827; padding: 8px 0; margin-bottom: 8px; }
+    .awb-code { font-family: monospace; font-size: 18px; font-weight: 700; letter-spacing: 2px; margin-top: 4px; }
+    .section { border-bottom: 1px solid #d1d5db; padding-bottom: 8px; margin-bottom: 8px; font-size: 12px; line-height: 1.4; }
+    .title { font-size: 10px; font-weight: 700; text-transform: uppercase; color: #4b5563; margin-bottom: 2px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
+    th, td { border-bottom: 1px solid #e5e7eb; padding: 4px 2px; text-align: left; }
+    .actions { text-align: center; margin-top: 12px; }
+    .btn { background: #111827; color: #fff; border: none; padding: 8px 16px; font-size: 13px; border-radius: 6px; cursor: pointer; }
+    @media print { body { background: #fff; padding: 0; } .actions { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="label">
+    <div class="row">
+      <div class="brand">CIKKA · ${esc(data.courier)}</div>
+      <div class="badge">PREPAID</div>
+    </div>
+    <div class="awb-box">
+      <div class="title">${data.hasOfficialAwb ? "AWB NUMBER" : "SHIPMENT / ORDER REF"}</div>
+      <div class="awb-code">${esc(data.awb)}</div>
+      <div style="font-size:11px;color:#4b5563;margin-top:2px;">Order ${esc(data.orderNumber)} · ${esc(data.orderDate)}</div>
+    </div>
+    <div class="section">
+      <div class="title">Deliver To</div>
+      <div><strong>${esc(data.consignee.name)}</strong></div>
+      <div>${esc(data.consignee.address)}</div>
+      ${data.consignee.phone ? `<div>Phone: ${esc(data.consignee.phone)}</div>` : ""}
+    </div>
+    <div class="section">
+      <div class="title">Pickup / Return From</div>
+      <div><strong>${esc(data.consignor.name)}</strong>${data.consignor.gstin ? ` · GSTIN: ${esc(data.consignor.gstin)}` : ""}</div>
+      <div>${esc(data.consignor.address)}</div>
+    </div>
+    <div class="section" style="border-bottom:none;">
+      <div class="title">Package Contents (Total: &#8377;${data.declaredValue.toFixed(2)})</div>
+      <table>
+        <thead><tr><th>Item</th><th>SKU</th><th style="text-align:center;">Qty</th><th style="text-align:right;">Price</th></tr></thead>
+        <tbody>${itemsRows}</tbody>
+      </table>
+    </div>
+  </div>
+  <div class="actions">
+    <button class="btn" onclick="window.print()">Print 4x6 Shipping Label</button>
+  </div>
+</body>
+</html>`);
 });
 
 /**

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
+import { inferIndianStateFromPincode } from "../services/shipway.service";
 
 /**
  * Helper to format full address string
@@ -91,11 +92,16 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
     houseNo,
     street,
     landmark,
-    city = "Mumbai",
-    state = "Maharashtra",
+    city = "",
+    state: rawState,
     pincode,
     isDefault = true,
   } = req.body;
+
+  const state =
+    typeof rawState === "string" && rawState.trim()
+      ? rawState.trim()
+      : inferIndianStateFromPincode(pincode, city);
 
   const effectivePhone = authUserPhone || phone;
   const effectiveUserId = authUserId || (req.body.userId as string);

@@ -5,6 +5,7 @@ import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { shipwayService } from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse, resolveUserDeliveryAddress } from "../services/shipwayWarehouse.service";
 import { orderSlaService } from "../services/order-sla.service";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { walletService } from "../services/wallet.service";
@@ -387,10 +388,10 @@ async function executeRedemptionFulfillment(params: {
     customer_email = "member@cikka.club",
     customer_phone = "9876549812",
     delivery_address = "123, Sample Street, Mumbai – 400001",
-    pincode = "400001",
-    city = "Mumbai",
-    pickup_pincode = "122008",
-    carrier_name = "Delhivery 3PL Express (0.5kg)",
+    pincode = "",
+    city = "",
+    pickup_pincode = "",
+    carrier_name = "",
     category = "Rewards",
     is_express = false,
     authenticatedUserId = null,
@@ -446,13 +447,60 @@ async function executeRedemptionFulfillment(params: {
     );
   }
 
-  // 3. Resolve Seller & Product
-  const seller = await findOrCreateSeller(pickup_pincode, "Rewards");
+  // 3. Resolve Seller & Product (use real Product.seller first, then seller's Shipway warehouse)
+  let seller: any = null;
+  let productId = "";
+  const requestedProductId = (params as any).productId ? String((params as any).productId) : "";
+  if (requestedProductId && !requestedProductId.startsWith("PRD-")) {
+    const dbProd = await prisma.product.findUnique({
+      where: { id: requestedProductId },
+      include: { seller: { include: { onboarding: true, commissionConfig: true } } },
+    });
+    if (dbProd?.seller) {
+      seller = dbProd.seller;
+      productId = dbProd.id;
+    }
+  }
+  if (!seller) {
+    seller = await findOrCreateSeller(pickup_pincode || "122008", "Rewards");
+  }
   if (!seller) {
     throw new Error("Failed to resolve seller for redemption pickup");
   }
+  if (!productId) {
+    productId = await getOrCreateProductForSeller(seller.id, product_name, numProductValue, "Rewards");
+  }
 
-  const productId = await getOrCreateProductForSeller(seller.id, product_name, numProductValue, "Rewards");
+  // Ensure seller's real pickup address is registered in Shipway & resolve user's real delivery address
+  const [sellerWh, resolvedDelivery] = await Promise.all([
+    ensureSellerShipwayWarehouse(seller.id).catch(() => null),
+    resolveUserDeliveryAddress(resolvedUserId, params),
+  ]);
+  const effectivePickupPincode = sellerWh?.pickupPincode || pickup_pincode || "122008";
+  const effectiveWarehouseId = sellerWh?.warehouseId;
+  const effectiveDestPincode = resolvedDelivery.pincode || pincode;
+  const effectiveCity = resolvedDelivery.city || city;
+  const effectiveState = resolvedDelivery.state;
+  const effectiveDeliveryAddr = resolvedDelivery.deliveryAddress || delivery_address;
+  const effectiveCustomerName = resolvedDelivery.customerName || customer_name;
+  const effectiveCustomerPhone = resolvedDelivery.customerPhone || customer_phone;
+  const effectiveCustomerEmail = resolvedDelivery.customerEmail || customer_email;
+
+  // Select optimal carrier at order creation time
+  let selectedCarrierName = carrier_name || "";
+  let selectedCarrierId: string | undefined;
+  if (!selectedCarrierName && effectivePickupPincode && effectiveDestPincode) {
+    const optimal = await shipwayService
+      .selectOptimalCarrier(effectivePickupPincode, effectiveDestPincode, "prepaid", 0.5, is_express ? "express_24_48h" : "standard")
+      .catch(() => null);
+    if (optimal) {
+      selectedCarrierName = optimal.courier_name;
+      selectedCarrierId = String(optimal.carrier_id);
+    }
+  }
+  if (!selectedCarrierName) {
+    selectedCarrierName = is_express ? "Delhivery Express Air (24-48h)" : "Standard Express Delivery";
+  }
 
   // Inventory Check & Atomic Decrement
   const product = await prisma.product.findUnique({ where: { id: productId } });
@@ -486,12 +534,16 @@ async function executeRedemptionFulfillment(params: {
       sellerId: seller.id,
       userId: resolvedUserId,
       orderNumber: finalOrderId,
-      customerName: `${customer_name} (${redemptionId})`,
-      customerCity: `${city} (${pincode})`,
+      customerName: `${effectiveCustomerName} (${redemptionId})`,
+      customerEmail: effectiveCustomerEmail || null,
+      customerPhone: effectiveCustomerPhone || null,
+      customerCity: effectiveCity || null,
+      shippingAddress: effectiveDeliveryAddr || null,
+      pincode: effectiveDestPincode || null,
       totalAmount: numProductValue,
       status: OrderStatus.PENDING,
       trackingNumber: null,
-      courier: carrier_name || null,
+      courier: selectedCarrierName,
       packDeadline: rewardsSla.packDeadline,
       cancellationDeadline: rewardsSla.cancellationDeadline,
       items: {
@@ -713,14 +765,18 @@ async function executeRedemptionFulfillment(params: {
       order_id: finalOrderId,
       order_status: "Pending",
       shipment_status: "PLACED",
-      customer_name: customer_name || "Cikka Rewards Member",
-      customer_email: customer_email || "customer@cikka.club",
-      customer_phone: customer_phone || "9876549812",
-      delivery_address: delivery_address || `${city} (${pincode})`,
-      city: city || "Mumbai",
-      pincode: pincode || "400001",
-      pickup_pincode: pickup_pincode || "122008",
-      carrier_name: carrier_name || "Standard Express Delivery",
+      carrier_id: selectedCarrierId,
+      carrier_name: selectedCarrierName,
+      warehouse_id: effectiveWarehouseId,
+      return_warehouse_id: effectiveWarehouseId,
+      customer_name: effectiveCustomerName || "Cikka Rewards Member",
+      customer_email: effectiveCustomerEmail || "customer@cikka.club",
+      customer_phone: effectiveCustomerPhone || "",
+      delivery_address: effectiveDeliveryAddr || `${effectiveCity} ${effectiveDestPincode}`.trim(),
+      city: effectiveCity,
+      state: effectiveState,
+      pincode: effectiveDestPincode,
+      pickup_pincode: effectivePickupPincode,
       shipping_mode: is_express ? "express_24_48h" : "standard",
       total_amount: numProductValue,
       products: [

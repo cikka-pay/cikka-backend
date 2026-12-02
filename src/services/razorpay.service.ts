@@ -275,5 +275,118 @@ export const razorpayService = {
       return { success: false, error: errorMsg };
     }
   },
+
+  /**
+   * Ensure a Razorpay Customer exists for the buyer (fail_existing: 0 returns existing customer).
+   */
+  async ensureCustomer(data: {
+    name?: string | null;
+    email?: string | null;
+    contact?: string | null;
+  }): Promise<string | null> {
+    const contact = String(data.contact || "").replace(/\D/g, "").slice(-10);
+    const email = String(data.email || "").trim();
+    if (!contact && !email) return null;
+
+    const cleanName =
+      String(data.name || "")
+        .replace(/^.*?(?:·|•|\||-)\s*/u, "")
+        .replace(/[^A-Za-z\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 50) || "Cikka Buyer";
+
+    try {
+      const { client } = getRazorpayClient();
+      const customer = await (client.customers as any).create({
+        name: cleanName,
+        ...(email ? { email } : {}),
+        ...(contact ? { contact } : {}),
+        fail_existing: "0",
+      });
+      return customer?.id ? String(customer.id) : null;
+    } catch (err: any) {
+      console.warn(`[Razorpay Customer Notice]: ${err.error?.description || err.message}`);
+      return null;
+    }
+  },
+
+  /**
+   * Fetch all tokenised saved cards for a Razorpay Customer.
+   */
+  async fetchCustomerTokens(customerId: string): Promise<any[]> {
+    if (!customerId || !customerId.startsWith("cust_")) return [];
+    try {
+      const { client } = getRazorpayClient();
+      const res = await (client.customers as any).fetchTokens(customerId);
+      const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+      return items.filter((t: any) => t?.method === "card" && t?.card);
+    } catch (err: any) {
+      console.warn(`[Razorpay Tokens Notice]: ${err.error?.description || err.message}`);
+      return [];
+    }
+  },
+
+  /**
+   * Delete a tokenised saved card for a Razorpay Customer.
+   */
+  async deleteCustomerToken(customerId: string, tokenId: string): Promise<boolean> {
+    if (!customerId?.startsWith("cust_") || !tokenId?.startsWith("token_")) return false;
+    try {
+      const { client } = getRazorpayClient();
+      await (client.customers as any).deleteToken(customerId, tokenId);
+      return true;
+    } catch (err: any) {
+      console.warn(`[Razorpay Delete Token Notice]: ${err.error?.description || err.message}`);
+      return false;
+    }
+  },
+
+  /**
+   * Fetch payment details from Razorpay to verify captured status (Step 1.6)
+   * and extract any newly created card token_id / card metadata.
+   */
+  async fetchPaymentDetails(paymentId: string): Promise<{
+    status: string;
+    captured: boolean;
+    method?: string;
+    token_id?: string | null;
+    customer_id?: string | null;
+    card?: {
+      last4?: string;
+      network?: string;
+      type?: string;
+      issuer?: string;
+      name?: string;
+      expiry_month?: string;
+      expiry_year?: string;
+    } | null;
+  } | null> {
+    if (!paymentId || paymentId.startsWith("pay_dev_") || paymentId.startsWith("pay_s2s_")) {
+      return null;
+    }
+    try {
+      const { client } = getRazorpayClient();
+      let payment: any = await client.payments.fetch(paymentId);
+      if (payment?.status === "authorized" && payment.amount) {
+        try {
+          payment = await client.payments.capture(paymentId, Number(payment.amount), payment.currency || "INR");
+        } catch (capErr: any) {
+          console.warn(`[Razorpay Capture Notice]: ${capErr.error?.description || capErr.message}`);
+        }
+      }
+      return {
+        status: String(payment?.status || ""),
+        captured: payment?.status === "captured" || Boolean(payment?.captured),
+        method: payment?.method,
+        token_id: payment?.token_id || null,
+        customer_id: payment?.customer_id || null,
+        card: payment?.card || null,
+      };
+    } catch (err: any) {
+      console.warn(`[Razorpay Fetch Payment Notice]: ${err.error?.description || err.message}`);
+      return null;
+    }
+  },
 };
 

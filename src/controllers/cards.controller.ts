@@ -1,26 +1,95 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
+import { razorpayService } from "../services/razorpay.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
 /**
  * GET /api/cards/saved
- * Fetch all active saved credit cards for the user
+ * Fetch all active saved credit cards for the user, syncing live Razorpay tokens when available.
  */
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
   const userId = (req.query.userId as string) || (req as any).user?.id;
-  const cards = userId
+  let cards = userId
     ? await prisma.userSavedCard.findMany({
         where: { userId, status: "ACTIVE" },
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
       })
     : [];
 
+  let customerId: string | null =
+    cards.find((c) => c.razorpayCustomerId && c.razorpayCustomerId.startsWith("cust_"))?.razorpayCustomerId || null;
+
+  if (userId && !customerId) {
+    const user = await prisma.user
+      .findUnique({ where: { id: userId }, select: { name: true, email: true, phone: true } })
+      .catch(() => null);
+    if (user) {
+      customerId = await razorpayService.ensureCustomer({
+        name: user.name,
+        email: user.email,
+        contact: user.phone,
+      });
+    }
+  }
+
+  // Sync any live Razorpay card tokens for this customer into UserSavedCard
+  if (userId && customerId) {
+    const tokens = await razorpayService.fetchCustomerTokens(customerId);
+    for (const tok of tokens) {
+      if (!tok?.id || !tok?.card?.last4) continue;
+      const tokenId = String(tok.id);
+      const cardMeta = tok.card;
+      const alreadyExists = cards.some((c) => c.razorpayTokenId === tokenId);
+      if (!alreadyExists) {
+        await prisma.userSavedCard
+          .upsert({
+            where: { razorpayTokenId: tokenId },
+            update: {
+              userId,
+              razorpayCustomerId: customerId,
+              status: "ACTIVE",
+              bankName: cardMeta.issuer || cardMeta.network || "Card",
+              cardNetwork: cardMeta.network || "VISA",
+              cardType: cardMeta.type || "credit",
+              last4: String(cardMeta.last4).slice(-4),
+              cardholderName: cardMeta.name || null,
+              expiryMonth: cardMeta.expiry_month ? String(cardMeta.expiry_month).padStart(2, "0") : null,
+              expiryYear: cardMeta.expiry_year ? String(cardMeta.expiry_year).slice(-2) : null,
+            },
+            create: {
+              userId,
+              razorpayCustomerId: customerId,
+              razorpayTokenId: tokenId,
+              bankName: cardMeta.issuer || cardMeta.network || "Card",
+              cardNetwork: cardMeta.network || "VISA",
+              cardType: cardMeta.type || "credit",
+              last4: String(cardMeta.last4).slice(-4),
+              cardholderName: cardMeta.name || null,
+              expiryMonth: cardMeta.expiry_month ? String(cardMeta.expiry_month).padStart(2, "0") : null,
+              expiryYear: cardMeta.expiry_year ? String(cardMeta.expiry_year).slice(-2) : null,
+              isDefault: cards.length === 0,
+              status: "ACTIVE",
+            },
+          })
+          .catch(() => {});
+      }
+    }
+    if (tokens.length > 0) {
+      cards = await prisma.userSavedCard.findMany({
+        where: { userId, status: "ACTIVE" },
+        orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
+      });
+    }
+  }
+
   res.status(200).json({
     success: true,
-    customer_id: null,
+    key_id: process.env.RAZORPAY_KEY_ID || null,
+    customer_id: customerId,
     cards: cards.map((c) => ({
       id: c.id,
-      tokenId: null,
+      tokenId: c.razorpayTokenId?.startsWith("token_") ? c.razorpayTokenId : null,
+      razorpayTokenId: c.razorpayTokenId?.startsWith("token_") ? c.razorpayTokenId : null,
       bankName: c.bankName,
       cardNetwork: c.cardNetwork,
       cardType: c.cardType,

@@ -12,6 +12,7 @@ import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse, resolveUserDeliveryAddress } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
@@ -78,7 +79,32 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
 
   const finalAmountInPaise = await enforceAuthoritativeOrderPaise(Number(rawAmount), req.body);
 
-  const customerId = req.body.customer_id;
+  let customerId: string | null =
+    typeof req.body.customer_id === "string" && req.body.customer_id.startsWith("cust_")
+      ? req.body.customer_id
+      : null;
+
+  const authUserId = (req as any).user?.id;
+  if (!customerId && authUserId) {
+    const existingCard = await prisma.userSavedCard
+      .findFirst({
+        where: { userId: authUserId, razorpayCustomerId: { startsWith: "cust_" } },
+        select: { razorpayCustomerId: true },
+      })
+      .catch(() => null);
+    customerId = existingCard?.razorpayCustomerId || null;
+
+    if (!customerId) {
+      const user = await prisma.user
+        .findUnique({ where: { id: authUserId }, select: { name: true, email: true, phone: true } })
+        .catch(() => null);
+      customerId = await razorpayService.ensureCustomer({
+        name: req.body.customer_name || user?.name,
+        email: req.body.customer_email || user?.email,
+        contact: req.body.customer_phone || user?.phone,
+      });
+    }
+  }
 
   const result = await razorpayService.createOrder({
     amount: finalAmountInPaise,
@@ -237,6 +263,62 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
       error: "Invalid payment signature",
     });
     return;
+  }
+
+  // Step 1.6: Confirm captured payment status & sync any newly tokenised card from Custom Checkout
+  const verifyUserId = (req as any).user?.id;
+  if (!razorpay_payment_id.startsWith("pay_dev_") && !razorpay_payment_id.startsWith("pay_s2s_")) {
+    const paymentDetails = await razorpayService.fetchPaymentDetails(razorpay_payment_id);
+    if (paymentDetails && !paymentDetails.captured) {
+      res.status(400).json({
+        success: false,
+        verified: false,
+        error: `Payment status is "${paymentDetails.status}" and has not been captured yet.`,
+      });
+      return;
+    }
+
+    if (verifyUserId && paymentDetails?.token_id && paymentDetails.card?.last4) {
+      await prisma.userSavedCard
+        .upsert({
+          where: { razorpayTokenId: paymentDetails.token_id },
+          update: {
+            userId: verifyUserId,
+            razorpayCustomerId: paymentDetails.customer_id || undefined,
+            status: "ACTIVE",
+            bankName: paymentDetails.card.issuer || paymentDetails.card.network || "Card",
+            cardNetwork: paymentDetails.card.network || "VISA",
+            cardType: paymentDetails.card.type || "credit",
+            last4: String(paymentDetails.card.last4).slice(-4),
+            cardholderName: paymentDetails.card.name || customer_name || null,
+            expiryMonth: paymentDetails.card.expiry_month
+              ? String(paymentDetails.card.expiry_month).padStart(2, "0")
+              : null,
+            expiryYear: paymentDetails.card.expiry_year
+              ? String(paymentDetails.card.expiry_year).slice(-2)
+              : null,
+          },
+          create: {
+            userId: verifyUserId,
+            razorpayCustomerId: paymentDetails.customer_id || null,
+            razorpayTokenId: paymentDetails.token_id,
+            bankName: paymentDetails.card.issuer || paymentDetails.card.network || "Card",
+            cardNetwork: paymentDetails.card.network || "VISA",
+            cardType: paymentDetails.card.type || "credit",
+            last4: String(paymentDetails.card.last4).slice(-4),
+            cardholderName: paymentDetails.card.name || customer_name || null,
+            expiryMonth: paymentDetails.card.expiry_month
+              ? String(paymentDetails.card.expiry_month).padStart(2, "0")
+              : null,
+            expiryYear: paymentDetails.card.expiry_year
+              ? String(paymentDetails.card.expiry_year).slice(-2)
+              : null,
+            isDefault: false,
+            status: "ACTIVE",
+          },
+        })
+        .catch(() => {});
+    }
   }
 
   const processedOrders = await executeOrderFulfillmentPipeline({
@@ -587,10 +669,6 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     ];
   }
 
-  const destPincode = params.pincode || "400001";
-  const customerCity = params.city || "Mumbai";
-  const processedOrders: any[] = [];
-
   // Resolve userId from authenticated user or fallback to matching User by verified phone/email
   let resolvedUserId: string | null = params.userId || null;
   if (!resolvedUserId) {
@@ -612,6 +690,18 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     }
   }
 
+  // Fetch user's real selected delivery address from UserAddress + checkout params (zero Mumbai/400001 fallback)
+  const resolvedDelivery = await resolveUserDeliveryAddress(resolvedUserId, params);
+  const destPincode = resolvedDelivery.pincode;
+  const customerCity = resolvedDelivery.city;
+  const destState = resolvedDelivery.state;
+  const resolvedDeliveryAddress = resolvedDelivery.deliveryAddress;
+  const resolvedCustomerName = resolvedDelivery.customerName;
+  const resolvedCustomerPhone = resolvedDelivery.customerPhone;
+  const resolvedCustomerEmail = resolvedDelivery.customerEmail;
+
+  const processedOrders: any[] = [];
+
   const isExpress =
     params.delivery_option === "express" ||
     params.is_express === true;
@@ -623,7 +713,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     itemBrand: string;
     category: string;
     itemPickupPincode: string;
+    itemWarehouseId?: string;
     itemCarrier: string;
+    itemCarrierId?: string;
     itemQty: number;
     unitPrice: number;
     itemLineTotal: number;
@@ -643,20 +735,10 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       name.toLowerCase().includes("linen") || name.toLowerCase().includes("fabindia");
 
     const category = isSneakers ? "Footwear" : isLinen ? "Apparel" : "Lifestyle";
-    const itemPickupPincode =
+    const fallbackPincode =
       item.pickupPincode ||
       item.originPincode ||
       (isSneakers ? "122008" : isLinen ? "226005" : "122008");
-
-    const itemCarrier =
-      item.carrier ||
-      (isExpress
-        ? "Delhivery Express Air (24-48h)"
-        : isSneakers
-          ? "Xpressbees Express (0.5kg)"
-          : isLinen
-            ? "Delhivery Surface (0.5kg)"
-            : carrier_name || "Delhivery (0.5kg)");
 
     const itemQty = Math.max(1, Math.round(Number(item.qty ?? item.quantity) || 1));
     const unitPrice =
@@ -686,12 +768,33 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       }
     }
     if (!seller) {
-      seller = await findOrCreateSeller(itemPickupPincode, category);
+      seller = await findOrCreateSeller(fallbackPincode, category);
     }
     if (!seller) {
-      throw new Error(`Unable to resolve merchant partner for pickup pincode ${itemPickupPincode}`);
+      throw new Error(`Unable to resolve merchant partner for pickup pincode ${fallbackPincode}`);
     }
     distinctSellerIds.add(seller.id);
+
+    // Ensure seller's real pickup address is registered as a Shipway warehouse
+    const sellerWh = await ensureSellerShipwayWarehouse(seller.id).catch(() => null);
+    const itemPickupPincode = sellerWh?.pickupPincode || fallbackPincode;
+    const itemWarehouseId = sellerWh?.warehouseId;
+
+    // Select optimal carrier at order creation time
+    let itemCarrier = item.carrier || carrier_name || "";
+    let itemCarrierId: string | undefined;
+    if (!itemCarrier && itemPickupPincode && destPincode) {
+      const optimal = await shipwayService
+        .selectOptimalCarrier(itemPickupPincode, destPincode, "prepaid", 0.5, isExpress ? "express_24_48h" : "standard")
+        .catch(() => null);
+      if (optimal) {
+        itemCarrier = optimal.courier_name;
+        itemCarrierId = String(optimal.carrier_id);
+      }
+    }
+    if (!itemCarrier) {
+      itemCarrier = isExpress ? "Delhivery Express Air (24-48h)" : "Delhivery (0.5kg)";
+    }
 
     const itemBrand = item.brand || item.brandName || "Cikka Mall";
     const itemImage = item.image || (Array.isArray(item.images) ? item.images[0] : item.imageUrls?.[0] || "");
@@ -703,7 +806,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       itemBrand,
       category,
       itemPickupPincode,
+      itemWarehouseId,
       itemCarrier,
+      itemCarrierId,
       itemQty,
       unitPrice,
       itemLineTotal,
@@ -721,7 +826,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
   let itemIdx = 1;
   for (const resolved of itemResolvedList) {
-    const { item, name, itemBrand, category, itemPickupPincode, itemCarrier, itemQty, unitPrice, itemLineTotal, seller, productId } = resolved;
+    const { item, name, itemBrand, category, itemPickupPincode, itemWarehouseId, itemCarrier, itemCarrierId, itemQty, unitPrice, itemLineTotal, seller, productId } = resolved;
     const isPrimarySubOrder = itemIdx === 1;
 
     const itemOrderId =
@@ -735,11 +840,12 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         update: {
           totalAmount: itemLineTotal,
           userId: resolvedUserId || undefined,
-          customerEmail: customer_email || null,
-          customerPhone: customer_phone || null,
-          customerCity: customerCity,
-          shippingAddress: delivery_address || null,
-          pincode: destPincode,
+          customerName: resolvedCustomerName || "Cikka Mall Customer",
+          customerEmail: resolvedCustomerEmail || null,
+          customerPhone: resolvedCustomerPhone || null,
+          customerCity: customerCity || null,
+          shippingAddress: resolvedDeliveryAddress || null,
+          pincode: destPincode || null,
           trackingNumber: null,
           courier: itemCarrier,
           status: OrderStatus.PENDING,
@@ -750,12 +856,12 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           sellerId: seller.id,
           userId: resolvedUserId,
           orderNumber: itemOrderId,
-          customerName: customer_name || "Cikka Mall Customer",
-          customerEmail: customer_email || null,
-          customerPhone: customer_phone || null,
-          customerCity: customerCity,
-          shippingAddress: delivery_address || null,
-          pincode: destPincode,
+          customerName: resolvedCustomerName || "Cikka Mall Customer",
+          customerEmail: resolvedCustomerEmail || null,
+          customerPhone: resolvedCustomerPhone || null,
+          customerCity: customerCity || null,
+          shippingAddress: resolvedDeliveryAddress || null,
+          pincode: destPincode || null,
           totalAmount: itemLineTotal,
           status: OrderStatus.PENDING,
           trackingNumber: null,
@@ -790,58 +896,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       } catch (_stockErr) { }
 
       console.log(
-        `[Prisma DB Order Created] #${itemOrderId} (${name} × ${itemQty}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
+        `[Prisma DB Order Created] #${itemOrderId} (${name} × ${itemQty}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Awaiting Seller Pack Order before Shipway creation)`
       );
-
-      // Push order to Shipway LIVE API and persist real Shipway IDs / AWB
-      let shipwayResult: Awaited<ReturnType<typeof shipwayService.pushOrderData>> | null = null;
-      try {
-        shipwayResult = await shipwayService.pushOrderData({
-          order_id: itemOrderId,
-          order_status: "Pending",
-          shipment_status: "PLACED",
-          customer_name: customer_name || "Cikka Mall Customer",
-          customer_email: customer_email || "customer@cikka.club",
-          customer_phone: customer_phone || "9876549812",
-          delivery_address: delivery_address || `${customerCity} (${destPincode})`,
-          city: customerCity || "Mumbai",
-          state: params.state,
-          pincode: destPincode || "400001",
-          pickup_pincode: itemPickupPincode || "122008",
-          shipping_mode: isExpress ? "express_24_48h" : "standard",
-          total_amount: itemLineTotal,
-          products: [
-            {
-              product: name,
-              price: unitPrice,
-              product_code: String(productId),
-              product_quantity: itemQty,
-            },
-          ],
-        });
-
-        if (
-          shipwayResult &&
-          (shipwayResult.awb_number ||
-            shipwayResult.shipway_order_id ||
-            shipwayResult.shipway_shipment_id ||
-            shipwayResult.label_url ||
-            shipwayResult.carrier_name)
-        ) {
-          await prisma.order.update({
-            where: { id: createdOrder.id },
-            data: {
-              ...(shipwayResult.awb_number ? { trackingNumber: shipwayResult.awb_number } : {}),
-              ...(shipwayResult.carrier_name ? { courier: shipwayResult.carrier_name } : {}),
-              ...(shipwayResult.shipway_order_id ? { shipwayOrderId: shipwayResult.shipway_order_id } : {}),
-              ...(shipwayResult.shipway_shipment_id ? { shipwayShipmentId: shipwayResult.shipway_shipment_id } : {}),
-              ...(shipwayResult.label_url ? { shippingLabelUrl: shipwayResult.label_url } : {}),
-            },
-          });
-        }
-      } catch (swErr: any) {
-        console.warn(`[Shipway Creation Notice] Order #${itemOrderId}: ${swErr.message}`);
-      }
 
       // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) with Express Split logic
       const profile = await getSellerSettlementProfile(seller.id, category);
@@ -1060,11 +1116,11 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
       processedOrders.push({
         order_number: itemOrderId,
-        awb: shipwayResult?.awb_number || null,
-        shipway_order_id: shipwayResult?.shipway_order_id || itemOrderId,
-        shipway_shipment_id: shipwayResult?.shipway_shipment_id || null,
-        label_url: shipwayResult?.label_url || null,
-        courier: shipwayResult?.carrier_name || itemCarrier,
+        awb: null,
+        shipway_order_id: null,
+        shipway_shipment_id: null,
+        label_url: null,
+        courier: itemCarrier,
         seller_id: seller.id,
         line_total: itemLineTotal,
         commission_rate: breakdown.commissionRate,
@@ -1134,17 +1190,29 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   const phone = String(customer_phone || (req as any).user?.phone || "").replace(/\D/g, "");
   const phoneLast4 = phone.length >= 4 ? phone.slice(-4) : "";
 
-  const customerId: string | null =
+  let customerId: string | null =
     req.body.customer_id ||
     (savedCard?.razorpayCustomerId && savedCard.razorpayCustomerId.startsWith("cust_")
       ? savedCard.razorpayCustomerId
       : null);
 
+  const authCardUserId = (req as any).user?.id;
+  if (!customerId && authCardUserId) {
+    const user = await prisma.user
+      .findUnique({ where: { id: authCardUserId }, select: { name: true, email: true, phone: true } })
+      .catch(() => null);
+    customerId = await razorpayService.ensureCustomer({
+      name: req.body.customer_name || user?.name,
+      email: req.body.customer_email || user?.email,
+      contact: phone || user?.phone,
+    });
+  }
+
   const bankName = savedCard?.bankName || req.body.bank_name || "Card";
   const cardNetwork = savedCard?.cardNetwork || req.body.card_network || "VISA";
   const cardLast4 = savedCard?.last4 || req.body.last4 || "4242";
 
-  // Razorpay gateway temporarily removed on Slide to Pay: use in-app 3DS OTP flow
+  // Razorpay checkout bypassed as requested: use in-app 3DS OTP flow
   const orderId = incomingOrderId || `order_dev_${crypto.randomBytes(7).toString("hex")}`;
   const paymentId = `pay_dev_${crypto.randomBytes(7).toString("hex")}`;
 
@@ -1345,20 +1413,6 @@ export const processCustomPayment = asyncHandler(async (req: Request, res: Respo
   // Generate authentic Razorpay payment identifier
   const paymentId = `pay_${crypto.randomBytes(7).toString("hex")}`;
   const signature = razorpayService.generatePaymentSignature(finalOrderId, paymentId);
-
-  // Push tracking data asynchronously to Shipway
-  shipwayService.pushOrderData({
-    order_id: finalOrderId,
-    customer_name: customer_name || "Cikka Mall Customer",
-    customer_email: customer_email || "customer@cikka.club",
-    customer_phone: customer_phone || "9876549812",
-    delivery_address: delivery_address || "123, Sample Street, Mumbai – 400001",
-    total_amount: amountInPaise / 100,
-    carrier_name: "Bluedart",
-    awb_number: `BD${Date.now().toString().slice(-8)}`,
-  }).catch((err) => {
-    console.warn(`[Shipway Push Notice] Asynchronous push error: ${err.message}`);
-  });
 
   res.status(200).json({
     success: true,

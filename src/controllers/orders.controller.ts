@@ -3,7 +3,8 @@ import { prisma } from "../config/prisma";
 import { OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { orderSlaService } from "../services/order-sla.service";
-import { shipwayService } from "../services/shipway.service";
+import { inferIndianStateFromPincode, shipwayService } from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
@@ -254,15 +255,25 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
 
   let assignedAwb = trackingNumber || order.trackingNumber;
   let assignedCourier = courier || order.courier;
+  let assignedShipwayOrderId = order.shipwayOrderId;
+  let assignedShipwayShipmentId = order.shipwayShipmentId;
+  let assignedLabelUrl = order.shippingLabelUrl;
 
-  // When seller packs the order, request REAL carrier allocation from Shipway
-  if (status === "PACKED" && !assignedAwb) {
-    const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-    const fromPincode = pickupAddress?.pincode || pickupAddress?.pin || "122008";
-    const toPincode = order.pincode || "400001";
-    const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity}, Pincode: ${toPincode}` : "Delivery Address");
+  // When seller packs or dispatches the order, request REAL carrier allocation & label from Shipway
+  if ((status === "PACKED" || status === "SHIPPED") && !assignedAwb) {
+    const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
+    const fromPincode = sellerWh?.pickupPincode || (order.seller?.onboarding?.pickupAddress as any)?.pincode || "";
+    const toPincode = order.pincode || "";
+    const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
     const toEmail = order.customerEmail || "customer@cikka.club";
-    const toPhone = order.customerPhone || "9876543210";
+    const toPhone = order.customerPhone || "";
+
+    // Preserve Express 24-48h mode if requested or pre-selected on the order
+    const isExpressOrder =
+      req.body.shippingMode === "express_24_48h" ||
+      /24-48|48h/i.test(order.courier || "");
+
+    const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
     const pushRes = await shipwayService.pushOrderData({
       order_id: order.orderNumber,
@@ -270,11 +281,15 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       customer_email: toEmail,
       customer_phone: toPhone,
       delivery_address: toAddress,
-      city: order.customerCity || "Mumbai",
+      city: order.customerCity || "",
+      state: toState,
       pincode: toPincode,
       pickup_pincode: fromPincode,
+      warehouse_id: sellerWh?.warehouseId,
+      return_warehouse_id: sellerWh?.warehouseId,
+      shipping_mode: isExpressOrder ? "express_24_48h" : "standard",
       total_amount: Number(order.totalAmount),
-      carrier_name: courier || order.courier,
+      carrier_name: assignedCourier || undefined,
       products: order.items?.map((it) => ({
         product: it.product?.name || "Catalog Product",
         price: Number(it.unitPrice),
@@ -283,15 +298,18 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       })),
     });
 
-    if (pushRes.status === "failed" || !pushRes.awb_number) {
+    if (pushRes.status === "failed") {
       res.status(400).json({
-        error: `Shipway Allocation Failed: ${pushRes.message || "Shipway could not allocate an official AWB. Please check courier integrations and wallet balance."}`,
+        error: `Shipway Allocation Failed: ${pushRes.message || "Shipway could not create shipment. Please check courier integrations and wallet balance."}`,
       });
       return;
     }
 
-    assignedAwb = pushRes.awb_number;
+    assignedAwb = pushRes.awb_number || assignedAwb;
     assignedCourier = pushRes.carrier_name || assignedCourier || "Shipway Courier";
+    assignedShipwayOrderId = pushRes.shipway_order_id || assignedShipwayOrderId;
+    assignedShipwayShipmentId = pushRes.shipway_shipment_id || assignedShipwayShipmentId;
+    assignedLabelUrl = pushRes.label_url || assignedLabelUrl;
   }
 
   const updatedOrder = await prisma.order.update({
@@ -300,6 +318,9 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       status,
       trackingNumber: assignedAwb,
       courier: assignedCourier,
+      shipwayOrderId: assignedShipwayOrderId,
+      shipwayShipmentId: assignedShipwayShipmentId,
+      shippingLabelUrl: assignedLabelUrl,
     },
   });
 

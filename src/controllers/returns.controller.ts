@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { Prisma, ReturnStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
-import { shipwayService } from "../services/shipway.service";
+import { shipwayService, inferIndianStateFromPincode } from "../services/shipway.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayService } from "../services/razorpay.service";
 import { walletService } from "../services/wallet.service";
@@ -96,9 +96,11 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
         customerName: ret.order.customerName,
         customerPhone: "9876543210",
         customerAddress: `Customer Residence, ${ret.order.customerCity || "City"}`,
-        customerCity: ret.order.customerCity || "Mumbai",
-        customerState: "Maharashtra",
-        customerPincode: "400001",
+        customerCity: ret.order.customerCity || "",
+        customerState:
+          (ret.order as any).shippingState ||
+          inferIndianStateFromPincode((ret.order as any).shippingPincode, ret.order.customerCity),
+        customerPincode: (ret.order as any).shippingPincode || "400001",
         warehousePincode,
         warehouseCity,
         productName: ret.product.name,
@@ -613,9 +615,11 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
       customerName: order.customerName,
       customerPhone: "9876543210",
       customerAddress: `Customer Residence, ${order.customerCity || "City"}`,
-      customerCity: order.customerCity || "Mumbai",
-      customerState: "Maharashtra",
-      customerPincode: "400001",
+      customerCity: order.customerCity || "",
+      customerState:
+        (order as any).shippingState ||
+        inferIndianStateFromPincode((order as any).shippingPincode, order.customerCity),
+      customerPincode: (order as any).shippingPincode || "400001",
       warehousePincode: pickupAddress?.pincode || "122008",
       warehouseCity: pickupAddress?.city || "Gurugram",
       productName: ret.product?.name || "Original Item",

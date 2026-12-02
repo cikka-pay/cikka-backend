@@ -26,7 +26,7 @@ router.post("/dispatch-order", requireSellerOrAdminAuth, dispatchOrder);
 router.post("/reverse-pickup", requireSellerOrAdminAuth, bookReversePickup);
 router.post("/ndr-action", requireSellerOrAdminAuth, resolveNdr);
 router.get("/dashboard-stats", requireSellerOrAdminAuth, getShipwayDashboardStats);
-router.get("/label/:id/print", requireSellerOrAdminAuth, printShippingLabel);
+router.get("/label/:id/print", printShippingLabel);
 router.get("/label/:id", requireSellerOrAdminAuth, getShippingLabel);
 
 // Push Order Data to Shipway

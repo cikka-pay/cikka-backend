@@ -3,6 +3,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { SETTLEMENT_CYCLE_MAP } from "../utils/enumMaps";
 import { generateApplicationId } from "../services/auth.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 
 export const getProfile = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -298,6 +299,12 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
       ...onboardingUpdateData,
     },
   });
+
+  if (businessAddr !== undefined) {
+    ensureSellerShipwayWarehouse(sellerId).catch((err) => {
+      console.warn(`[Shipway Warehouse Sync Notice] Seller #${sellerId}:`, err?.message || err);
+    });
+  }
 
   const updatedSeller = await prisma.seller.findUnique({
     where: { id: sellerId },
