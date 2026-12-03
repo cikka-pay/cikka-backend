@@ -3,7 +3,13 @@ import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
-import { shipwayService } from "../services/shipway.service";
+import {
+  inferIndianStateFromPincode,
+  isGenericCarrierDisplayLabel,
+  resolveOrderExpressMode,
+  shipwayService,
+} from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { config } from "../config/env";
 
@@ -158,6 +164,7 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
     include: {
       items: { include: { product: true } },
       seller: { include: { onboarding: true } },
+      settlements: { select: { ledgerBreakdown: true }, take: 1 },
     },
   });
 
@@ -213,15 +220,22 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
     }
 
     // Step 1: Request Carrier Booking & AWB from Shipway
+    const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
     const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-    const fromPincode = pickupAddress?.pincode || pickupAddress?.pin || "122008";
+    const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "122008";
     const toPincode = order.pincode || "400001";
     const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity}, Pincode: ${toPincode}` : "Delivery Address");
     const toPhone = order.customerPhone || "9876549812";
     const toEmail = order.customerEmail || "customer@cikka.club";
+    const isExpressOrder = resolveOrderExpressMode(order);
+    const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
     let assignedAwb = order.trackingNumber;
-    let assignedCourier = order.courier || "Delhivery (0.5kg)";
+    let assignedCourier = isGenericCarrierDisplayLabel(order.courier)
+      ? isExpressOrder
+        ? "Delhivery Express Air (24-48h)"
+        : "Delhivery (0.5kg)"
+      : order.courier || "Delhivery (0.5kg)";
     let labelUrl: string | null = null;
 
     try {
@@ -232,10 +246,14 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
         customer_phone: toPhone,
         delivery_address: toAddress,
         city: order.customerCity || "Mumbai",
+        state: toState,
         pincode: toPincode,
         pickup_pincode: fromPincode,
+        warehouse_id: sellerWh?.warehouseId,
+        return_warehouse_id: sellerWh?.warehouseId,
+        shipping_mode: isExpressOrder ? "express_24_48h" : "standard",
         total_amount: Number(order.totalAmount),
-        carrier_name: assignedCourier,
+        carrier_name: isGenericCarrierDisplayLabel(order.courier) ? undefined : assignedCourier,
         products: order.items?.map((it) => ({
           product: it.product?.name || "Catalog Product",
           price: Number(it.unitPrice),

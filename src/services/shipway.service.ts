@@ -130,6 +130,37 @@ export const SHIPWAY_STATUS_MAP: Record<string, { description: string; category:
   SHNDR20: { description: "Delivery Not Attempted", category: "Pending" },
 };
 
+export function isGenericCarrierDisplayLabel(carrier?: string | null): boolean {
+  const normalized = (carrier || "").trim();
+  if (!normalized) return true;
+  return /^(36-?hr\s*priority\s*air\s*express|standard\s*express\s*delivery|standard\s*delivery|express\s*delivery)$/i.test(
+    normalized
+  );
+}
+
+/**
+ * Determines whether an order was placed with Express (24-48h / 36h) delivery,
+ * checking explicit request mode, Settlement ledgerBreakdown, and courier label.
+ */
+export function resolveOrderExpressMode(
+  order: { courier?: string | null; settlements?: Array<{ ledgerBreakdown?: unknown }> },
+  explicitShippingMode?: string | null
+): boolean {
+  if (explicitShippingMode === "express_24_48h") return true;
+  if (
+    order.settlements?.some((s) => {
+      const lb = s.ledgerBreakdown as Record<string, unknown> | null | undefined;
+      return lb?.isExpress === true || Number(lb?.expressDeliveryFee || 0) > 0;
+    })
+  ) {
+    return true;
+  }
+  const courier = (order.courier || "").trim();
+  if (!courier) return false;
+  if (/24-48|48h|36-?hr|priority\s*air/i.test(courier)) return true;
+  return !/standard/i.test(courier) && /express/i.test(courier);
+}
+
 export function inferIndianStateFromPincode(pincode?: string | null, city?: string | null): string {
   const pin = String(pincode || "").replace(/\D/g, "");
   if (pin.length >= 2) {
@@ -376,18 +407,31 @@ export const shipwayService = {
       const carriersRes = await this.getCarriers().catch(() => ({ status: "failed", carriers: [] }));
       const activeCarriers = carriersRes.carriers || [];
       if (activeCarriers.length > 0) {
-        const hint = (data.carrier_name || "").toLowerCase().replace(/\s*\([^)]*\)/g, "").trim();
+        const hint = isGenericCarrierDisplayLabel(data.carrier_name)
+          ? ""
+          : (data.carrier_name || "").toLowerCase().replace(/\s*\([^)]*\)/g, "").trim();
+        const expressCarrier =
+          data.shipping_mode === "express_24_48h"
+            ? activeCarriers.find((c: any) =>
+                /\b(air|express|priority)\b/i.test(String(c.name || c.courier_name || ""))
+              )
+            : undefined;
         const matched =
           (hint &&
             activeCarriers.find((c: any) =>
               String(c.name || c.courier_name || "").toLowerCase().includes(hint.split(" ")[0])
             )) ||
+          expressCarrier ||
           activeCarriers[0];
         if (matched) {
           selectedCarrierInfo = {
             carrier_id: matched.id || matched.carrier_id,
             courier_name: matched.name || matched.courier_name || data.carrier_name,
-            selection_reason: hint ? "Matched Active Shipway Carrier" : "Default Active Shipway Carrier",
+            selection_reason: hint
+              ? "Matched Active Shipway Carrier"
+              : expressCarrier
+                ? "Default Express Active Shipway Carrier"
+                : "Default Active Shipway Carrier",
           };
           console.log(`[Carrier Fallback -> /getcarrier] Order #${data.order_id}: ${selectedCarrierInfo.courier_name} (ID: ${selectedCarrierInfo.carrier_id})`);
         }

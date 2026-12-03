@@ -12,7 +12,7 @@ import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { awardReferralBonusIfEligible } from "../services/referral.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
-import { shipwayService } from "../services/shipway.service";
+import { shipwayService, isGenericCarrierDisplayLabel } from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse, resolveUserDeliveryAddress } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -794,8 +794,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     const itemPickupPincode = sellerWh?.pickupPincode || fallbackPincode;
     const itemWarehouseId = sellerWh?.warehouseId;
 
-    // Select optimal carrier at order creation time
-    let itemCarrier = item.carrier || carrier_name || "";
+    // Select optimal carrier at order creation time (ignore generic UI labels like "36-Hr Priority Air Express")
+    const rawCarrierHint = item.carrier || carrier_name || "";
+    let itemCarrier = isGenericCarrierDisplayLabel(rawCarrierHint) ? "" : rawCarrierHint;
     let itemCarrierId: string | undefined;
     if (!itemCarrier && itemPickupPincode && destPincode) {
       const optimal = await shipwayService

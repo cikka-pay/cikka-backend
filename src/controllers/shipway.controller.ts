@@ -1,5 +1,11 @@
 import { Request, Response } from "express";
-import { shipwayService, SHIPWAY_STATUS_MAP, inferIndianStateFromPincode } from "../services/shipway.service";
+import {
+  shipwayService,
+  SHIPWAY_STATUS_MAP,
+  inferIndianStateFromPincode,
+  isGenericCarrierDisplayLabel,
+  resolveOrderExpressMode,
+} from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
@@ -32,7 +38,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
-  const { orderId, carrierId, carrierName, shippingMode = "standard" } = req.body;
+  const { orderId, carrierId, carrierName, shippingMode } = req.body;
 
   if (!orderId) {
     res.status(400).json({ success: false, error: "orderId is required" });
@@ -52,6 +58,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     include: {
       items: { include: { product: true } },
       seller: { include: { onboarding: true } },
+      settlements: { select: { ledgerBreakdown: true }, take: 1 },
     },
   });
 
@@ -69,15 +76,19 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
   const toPhone = order.customerPhone || "";
   const toEmail = order.customerEmail || "customer@cikka.club";
 
-  // Use seller-requested carrier, order's pre-selected carrier, or optimal carrier
+  const isExpressOrder = resolveOrderExpressMode(order, shippingMode);
+  const resolvedShippingMode: "standard" | "express_24_48h" = isExpressOrder ? "express_24_48h" : "standard";
+  const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
+
+  // Use seller-requested carrier, order's pre-selected carrier (excluding generic UI labels), or optimal carrier
   let selectedCarrier: any = null;
-  if (carrierName) {
+  if (carrierName && !isGenericCarrierDisplayLabel(carrierName)) {
     selectedCarrier = {
       courier_name: carrierName,
       carrier_id: carrierId || undefined,
       selection_reason: "Seller Selected",
     };
-  } else if (order.courier) {
+  } else if (order.courier && !isGenericCarrierDisplayLabel(order.courier)) {
     selectedCarrier = {
       courier_name: order.courier,
       carrier_id: carrierId || undefined,
@@ -89,7 +100,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
       toPincode,
       "prepaid",
       0.5,
-      shippingMode as any
+      resolvedShippingMode
     );
   }
 
@@ -100,11 +111,13 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     carrier_id: selectedCarrier?.carrier_id,
     warehouse_id: sellerWh?.warehouseId,
     return_warehouse_id: sellerWh?.warehouseId,
+    shipping_mode: resolvedShippingMode,
     customer_name: order.customerName,
     customer_email: toEmail,
     customer_phone: toPhone,
     delivery_address: toAddress,
     city: order.customerCity || "",
+    state: toState,
     pincode: toPincode,
     pickup_pincode: fromPincode,
     total_amount: Number(order.totalAmount),
@@ -645,7 +658,20 @@ export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
-  const { order_id, carrier_name, awb_number, customer_name, customer_email, customer_phone, delivery_address, city, state, pincode, total_amount } = req.body;
+  const {
+    order_id,
+    carrier_name,
+    awb_number,
+    customer_name,
+    customer_email,
+    customer_phone,
+    delivery_address,
+    city,
+    state,
+    pincode,
+    total_amount,
+    shipping_mode,
+  } = req.body;
 
   if (!order_id) {
     res.status(400).json({ success: false, error: "order_id is required" });
@@ -664,6 +690,7 @@ export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
     state,
     pincode,
     total_amount,
+    shipping_mode,
   });
 
   res.status(200).json({

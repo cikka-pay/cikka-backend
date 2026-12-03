@@ -3,7 +3,12 @@ import { prisma } from "../config/prisma";
 import { OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { orderSlaService } from "../services/order-sla.service";
-import { inferIndianStateFromPincode, shipwayService } from "../services/shipway.service";
+import {
+  inferIndianStateFromPincode,
+  isGenericCarrierDisplayLabel,
+  resolveOrderExpressMode,
+  shipwayService,
+} from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -245,6 +250,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     include: {
       items: { include: { product: true } },
       seller: { include: { onboarding: true } },
+      settlements: { select: { ledgerBreakdown: true }, take: 1 },
     },
   });
 
@@ -268,10 +274,9 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     const toEmail = order.customerEmail || "customer@cikka.club";
     const toPhone = order.customerPhone || "";
 
-    // Preserve Express 24-48h mode if requested or pre-selected on the order
-    const isExpressOrder =
-      req.body.shippingMode === "express_24_48h" ||
-      /24-48|48h/i.test(order.courier || "");
+    // Preserve Express 24-48h mode from settlement/order/request and avoid passing generic UI labels as courier
+    const isExpressOrder = resolveOrderExpressMode(order, req.body.shippingMode);
+    const carrierHint = isGenericCarrierDisplayLabel(assignedCourier) ? undefined : assignedCourier || undefined;
 
     const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
@@ -289,7 +294,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       return_warehouse_id: sellerWh?.warehouseId,
       shipping_mode: isExpressOrder ? "express_24_48h" : "standard",
       total_amount: Number(order.totalAmount),
-      carrier_name: assignedCourier || undefined,
+      carrier_name: carrierHint,
       products: order.items?.map((it) => ({
         product: it.product?.name || "Catalog Product",
         price: Number(it.unitPrice),
