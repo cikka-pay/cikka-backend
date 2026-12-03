@@ -80,6 +80,7 @@ export const CIKKA_PAY_SLABS: CikkaPayRewardSlab[] = [
  * (Electricity, Water, Gas, Landline, Broadband) from CIKKA_FINANCIAL_LOGIC_SPEC Section 6.2.
  */
 export const CIKKA_UTILITY_SLABS: CikkaPayRewardSlab[] = [
+  { id: "U0",  minAmount: 1,     maxAmount: 49.999,   cashbackMin: 0,  cashbackMax: 0,  ciPointsMin: 15,  ciPointsMax: 15,  hasCashback: false, tier: "STANDARD" },
   { id: "U1",  minAmount: 50,    maxAmount: 200,      cashbackMin: 3,  cashbackMax: 4,  ciPointsMin: 15,  ciPointsMax: 20,  hasCashback: true, tier: "STANDARD" },
   { id: "U2",  minAmount: 201,   maxAmount: 500,      cashbackMin: 4,  cashbackMax: 5,  ciPointsMin: 30,  ciPointsMax: 35,  hasCashback: true, tier: "STANDARD" },
   { id: "U3",  minAmount: 501,   maxAmount: 800,      cashbackMin: 5,  cashbackMax: 6,  ciPointsMin: 38,  ciPointsMax: 42,  hasCashback: true, tier: "STANDARD" },

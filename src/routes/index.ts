@@ -28,6 +28,8 @@ import whatsappRoutes from "./whatsapp.routes";
 import userAddressRoutes from "./user-address.routes";
 import userNotificationRoutes from "./user-notification.routes";
 import userOrdersRoutes from "./user-orders.routes";
+import supportRoutes from "./support.routes";
+import supportAdminRoutes from "./supportAdmin.routes";
 import userVoucherRoutes from "./user-voucher.routes";
 import walletRoutes from "./wallet.routes";
 
@@ -115,6 +117,10 @@ router.post("/mall/quote", optionalUserAuth, getMallQuote);
 router.post("/orders/create", optionalUserAuth, createOrder);
 
 
+
+// Support CRM & Mobile User Support Routes
+router.use("/support", supportRoutes);
+router.use("/support-admin", supportAdminRoutes);
 
 // Onboarding Routes (has internal requireAuth for protected routes, plus open /validate-domain utility)
 router.use("/onboarding", onboardingRoutes);

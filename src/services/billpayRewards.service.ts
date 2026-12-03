@@ -104,6 +104,31 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
 
   const label = txn.billerName ? ` to ${txn.billerName}` : "";
 
+  // Utility Bills below ₹50: 15 CI Points (0 cashback), max 2 transactions per user
+  if (isUtility && amountNum < 50 && rolled.ciPointsEarned > 0) {
+    const priorBelow50 = await prisma.bbpsTransaction.findMany({
+      where: {
+        userId: txn.userId,
+        status: BbpsTxnStatus.SUCCESS,
+        amountPaid: { lt: 50 },
+      },
+      select: { id: true, category: true, billerName: true, setuOrderId: true, bbpsTxnId: true, refId: true },
+    });
+    const priorUtilityBelow50Count = priorBelow50.filter((row) => {
+      const rowKeys = getCandidateKeys(row);
+      if (rowKeys.some((k) => candidates.includes(k))) return false;
+      return isUtilityBillCategory(row.category, row.billerName);
+    }).length;
+    if (priorUtilityBelow50Count >= 2) {
+      return {
+        cashbackEarned: 0,
+        ciPointsEarned: 0,
+        slabId: "U0_LIMIT_REACHED",
+        hasCashback: false,
+      };
+    }
+  }
+
   if (rolled.ciPointsEarned > 0) {
     await walletService.creditPoints(txn.userId, rolled.ciPointsEarned, WalletTxType.EARN_BBPS, {
       idempotencyKey: `EARN_BBPS:${canonicalKey}`,

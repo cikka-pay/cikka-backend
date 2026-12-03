@@ -656,6 +656,8 @@ model User {
   pushTokens    UserPushToken[]
   reviews       ProductReview[]
   bbpsTransactions BbpsTransaction[]
+  supportTickets   SupportTicket[]
+  activityEvents   UserActivityEvent[]
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -1252,4 +1254,83 @@ model LoyaltyLedger {
   @@index([orderId])
   @@index([redemptionId])
   @@map("loyalty_ledger")
+}
+
+// ============================================================
+// SUPPORT CRM — Tickets, Replies, Templates & User Movements
+// ============================================================
+
+model SupportTicket {
+  id           String                 @id @default(uuid())
+  ticketNumber String                 @unique
+  userId       String
+  user         User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject      String
+  category     String                 @default("OTHER") // MALL_ORDER | BBPS_PAYMENT | CI_POINTS | CARD_LINKING | KYC_PAN | REFUND | OTHER
+  priority     String                 @default("MEDIUM") // LOW | MEDIUM | HIGH | URGENT
+  status       String                 @default("OPEN") // OPEN | IN_PROGRESS | RESOLVED | CLOSED
+  description  String                 @db.Text
+  contactEmail String?
+  attachments  Json?
+  orderId      String?
+  bbpsTxnId    String?
+  assignedToId String?
+  resolvedBy   String?
+  resolvedAt   DateTime?
+  messages     SupportTicketMessage[]
+
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("support_tickets")
+}
+
+model SupportTicketMessage {
+  id           String        @id @default(uuid())
+  ticketId     String
+  ticket       SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  senderType   String        // USER | AGENT
+  senderId     String
+  senderName   String?
+  body         String        @db.Text
+  templateId   String?
+  sentViaEmail Boolean       @default(false)
+
+  createdAt    DateTime      @default(now())
+
+  @@index([ticketId, createdAt])
+  @@map("support_ticket_messages")
+}
+
+model SupportReplyTemplate {
+  id        String   @id @default(uuid())
+  title     String
+  category  String   @default("GENERAL")
+  subject   String
+  body      String   @db.Text
+  isActive  Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("support_reply_templates")
+}
+
+model UserActivityEvent {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  screen     String
+  action     String
+  metadata   Json?
+  deviceOs   String?
+  appVersion String?
+
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([screen, createdAt])
+  @@map("user_activity_events")
 }
