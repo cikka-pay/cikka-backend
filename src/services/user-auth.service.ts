@@ -125,7 +125,11 @@ export async function resendUserOtpService(phoneRaw: string, retryType: "text" |
 
 
 
-export async function verifyUserOtpService(phoneRaw: string, otp: string) {
+export async function verifyUserOtpService(
+  phoneRaw: string,
+  otp: string,
+  referralCodeRaw?: string
+) {
   const { phone } = normalizePhone(phoneRaw);
   const pending = pendingOtps.get(phone);
 
@@ -160,6 +164,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
 
   let isExistingUser = false;
   let isVerified = false;
+  let referralApplied = false;
   let updatedUser = {
     id: `user_${Date.now()}`,
     phone,
@@ -168,6 +173,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
     panVerified: false,
     panNumber: null as string | null,
     profilePic: null as string | null,
+    referralCode: null as string | null,
   };
 
   try {
@@ -176,11 +182,72 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
       isExistingUser = true;
     }
 
-    const dbUser = await prisma.user.upsert({
+    const isBypass = isDevBypassPhone(phone);
+    let dbUser = await prisma.user.upsert({
       where: { phone },
-      update: { phoneVerified: true },
-      create: { phone, phoneVerified: true },
+      update: {
+        phoneVerified: true,
+        ...(isBypass ? { ciPoints: 100000, cashbackBalance: 10000.00 } : {}),
+      },
+      create: {
+        phone,
+        phoneVerified: true,
+        ciPoints: isBypass ? 100000 : 0,
+        cashbackBalance: isBypass ? 10000.00 : 0.00,
+      },
     });
+
+    // Ensure user has a unique referralCode
+    if (!dbUser.referralCode) {
+      const generatedCode = `CI${dbUser.id.slice(-6).toUpperCase()}`;
+      dbUser = await prisma.user.update({
+        where: { id: dbUser.id },
+        data: { referralCode: generatedCode },
+      }).catch(() => dbUser);
+    }
+
+    // Apply referral attribution ONLY for brand-new users who have not registered/completed onboarding before
+    const cleanRef = String(referralCodeRaw || '').trim().toUpperCase();
+    if (!isExistingUser && !dbUser.referredById && cleanRef && cleanRef !== dbUser.referralCode) {
+      const referrer = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { referralCode: cleanRef },
+            ...(cleanRef.startsWith('CI') && cleanRef.length >= 6
+              ? [{ id: { endsWith: cleanRef.slice(2).toLowerCase() } }]
+              : []),
+          ],
+        },
+        select: { id: true },
+      });
+
+      if (referrer && referrer.id !== dbUser.id) {
+        dbUser = await prisma.user.update({
+          where: { id: dbUser.id },
+          data: { referredById: referrer.id },
+        });
+        referralApplied = true;
+      }
+    }
+
+    if (isBypass) {
+      await prisma.userWallet.upsert({
+        where: { userId: dbUser.id },
+        update: {
+          ciPoints: 100000,
+          cashPaise: 1000000, // ₹10,000 in paise
+          lifetimeEarnedPoints: 100000,
+          lifetimeEarnedPaise: 1000000,
+        },
+        create: {
+          userId: dbUser.id,
+          ciPoints: 100000,
+          cashPaise: 1000000, // ₹10,000 in paise
+          lifetimeEarnedPoints: 100000,
+          lifetimeEarnedPaise: 1000000,
+        },
+      }).catch((e) => console.warn('[user-auth] Bypass wallet seeding error:', e.message));
+    }
 
     isVerified = Boolean(dbUser.panVerified && dbUser.name && dbUser.name !== 'DEV BYPASS USER');
     updatedUser = {
@@ -191,6 +258,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
       panVerified: dbUser.panVerified,
       panNumber: dbUser.panNumber,
       profilePic: dbUser.profilePic,
+      referralCode: dbUser.referralCode,
     };
   } catch (err: any) {
     if (config.isProduction) throw err;
@@ -205,89 +273,211 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
     user: updatedUser,
     isExistingUser,
     isVerified,
+    referralApplied,
   };
 }
 
 export async function getUserProfileService(userId: string) {
-  let user = null;
-  try {
-    user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        phone: true,
-        name: true,
-        email: true,
-        phoneVerified: true,
-        panVerified: true,
-        panNumber: true,
-        profilePic: true,
-        createdAt: true,
-      },
-    });
-  } catch (_e) {}
-
-  if (!user) {
-    // In development mode, fallback to dev user profile
-    return {
-      id: userId,
-      phone: "+911111111111",
-      name: "Cikka Member",
-      email: null,
+  let user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      phone: true,
+      name: true,
+      email: true,
       phoneVerified: true,
       panVerified: true,
-      panNumber: "AAAAA1111A",
-      profilePic: null,
-      createdAt: new Date(),
-    };
+      panNumber: true,
+      profilePic: true,
+      ciPoints: true,
+      cashbackBalance: true,
+      wallet: {
+        select: {
+          ciPoints: true,
+          cashPaise: true,
+        },
+      },
+      createdAt: true,
+    },
+  });
+
+  if (!user) {
+    // Auto-heal missing user records (e.g. dev-bypass-1 or stale session token)
+    const isDev = userId === "dev-bypass-1" || userId === "dev-bypass-user-id" || userId.startsWith("user_") || userId.startsWith("dev-");
+    const fallbackPhone = (userId === "dev-bypass-1" || userId === "dev-bypass-user-id")
+      ? "+911111111111"
+      : `+91${userId.replace(/\D/g, "").padEnd(10, "0").slice(0, 10)}`;
+
+    try {
+      user = await prisma.user.upsert({
+        where: { id: userId },
+        update: {},
+        create: {
+          id: userId,
+          phone: fallbackPhone,
+          phoneVerified: true,
+          name: isDev ? "DEV BYPASS USER" : null,
+        },
+        select: {
+          id: true,
+          phone: true,
+          name: true,
+          email: true,
+          phoneVerified: true,
+          panVerified: true,
+          panNumber: true,
+          profilePic: true,
+          ciPoints: true,
+          cashbackBalance: true,
+          wallet: {
+            select: {
+              ciPoints: true,
+              cashPaise: true,
+            },
+          },
+          createdAt: true,
+        },
+      });
+    } catch (_upsertErr) {
+      user = await prisma.user.findFirst({
+        where: { phone: fallbackPhone },
+        select: {
+          id: true,
+          phone: true,
+          name: true,
+          email: true,
+          phoneVerified: true,
+          panVerified: true,
+          panNumber: true,
+          profilePic: true,
+          ciPoints: true,
+          cashbackBalance: true,
+          wallet: {
+            select: {
+              ciPoints: true,
+              cashPaise: true,
+            },
+          },
+          createdAt: true,
+        },
+      });
+    }
+
+    if (!user) {
+      throw new Error(AUTH_ERRORS.USER_NOT_FOUND);
+    }
   }
 
-  return user;
+  // Authoritative balance from double-entry UserWallet takes precedence
+  const isBypass = isDevBypassPhone(user.phone) || user.id === "dev-bypass-1" || user.id === "dev-bypass-user-id";
+  if (isBypass) {
+    if (!user.wallet || user.wallet.ciPoints < 100000 || user.wallet.cashPaise < 1000000) {
+      await prisma.userWallet.upsert({
+        where: { userId: user.id },
+        update: {
+          ciPoints: Math.max(user.wallet?.ciPoints ?? 0, 100000),
+          cashPaise: Math.max(user.wallet?.cashPaise ?? 0, 1000000),
+          lifetimeEarnedPoints: Math.max(user.wallet?.ciPoints ?? 0, 100000),
+          lifetimeEarnedPaise: Math.max(user.wallet?.cashPaise ?? 0, 1000000),
+        },
+        create: {
+          userId: user.id,
+          ciPoints: 100000,
+          cashPaise: 1000000,
+          lifetimeEarnedPoints: 100000,
+          lifetimeEarnedPaise: 1000000,
+        },
+      }).catch(() => {});
+    }
+  }
+
+  const effectiveCiPoints = isBypass
+    ? Math.max(user.wallet?.ciPoints ?? 0, 100000)
+    : (user.wallet ? user.wallet.ciPoints : 0);
+  const effectiveCashback = isBypass
+    ? Math.max(user.wallet ? user.wallet.cashPaise / 100 : 0, 10000)
+    : (user.wallet ? user.wallet.cashPaise / 100 : Number(user.cashbackBalance || 0));
+
+  return {
+    ...user,
+    ciPoints: effectiveCiPoints,
+    cashbackBalance: effectiveCashback,
+  };
 }
 
 export async function updateUserProfileService(
   userId: string,
   data: { name?: string; email?: string; profilePic?: string | null }
 ) {
-  try {
-    const user = await prisma.user.upsert({
-      where: { id: userId },
-      update: data,
-      create: {
-        id: userId,
-        phone: "+911111111111",
-        name: data.name || "Cikka Member",
-        email: data.email || null,
-        phoneVerified: true,
-        panVerified: true,
-        profilePic: data.profilePic || null,
-      },
-      select: {
-        id: true,
-        phone: true,
-        name: true,
-        email: true,
-        phoneVerified: true,
-        panVerified: true,
-        panNumber: true,
-        profilePic: true,
-        createdAt: true,
-      },
+  // Check if the user exists by id
+  let existing = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, phone: true },
+  });
+
+  if (!existing) {
+    const isDev = userId === "dev-bypass-1" || userId === "dev-bypass-user-id" || userId.startsWith("user_") || userId.startsWith("dev-");
+    const fallbackPhone = (userId === "dev-bypass-1" || userId === "dev-bypass-user-id")
+      ? "+911111111111"
+      : `+91${userId.replace(/\D/g, "").padEnd(10, "0").slice(0, 10)}`;
+
+    // Try to find user by fallback phone
+    existing = await prisma.user.findFirst({
+      where: { phone: fallbackPhone },
+      select: { id: true, phone: true },
     });
 
-    return user;
-  } catch (err: any) {
-    // Graceful fallback for mock sessions
-    return {
-      id: userId,
-      phone: "+911111111111",
-      name: data.name || "Cikka Member",
-      email: data.email || null,
+    if (!existing) {
+      // Create the missing user record
+      try {
+        return await prisma.user.create({
+          data: {
+            id: userId,
+            phone: fallbackPhone,
+            phoneVerified: true,
+            name: isDev ? (data.name || "DEV BYPASS USER") : data.name,
+            ...data,
+          },
+          select: {
+            id: true,
+            phone: true,
+            name: true,
+            email: true,
+            phoneVerified: true,
+            panVerified: true,
+            panNumber: true,
+            profilePic: true,
+            createdAt: true,
+          },
+        });
+      } catch (_createErr) {
+        // If creation raced or failed on phone constraint, find the user who holds that phone
+        existing = await prisma.user.findFirst({
+          where: { phone: fallbackPhone },
+          select: { id: true, phone: true },
+        });
+        if (!existing) {
+          throw new Error(AUTH_ERRORS.USER_NOT_FOUND);
+        }
+      }
+    }
+  }
+
+  const user = await prisma.user.update({
+    where: { id: existing.id },
+    data,
+    select: {
+      id: true,
+      phone: true,
+      name: true,
+      email: true,
       phoneVerified: true,
       panVerified: true,
-      panNumber: null,
-      profilePic: data.profilePic || null,
-      createdAt: new Date(),
-    };
-  }
+      panNumber: true,
+      profilePic: true,
+      createdAt: true,
+    },
+  });
+
+  return user;
 }

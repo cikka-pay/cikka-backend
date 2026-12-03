@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
+import { inferIndianStateFromPincode } from "../services/shipway.service";
 
 /**
  * Helper to format full address string
@@ -24,12 +25,28 @@ function formatFullAddress(addr: any): string {
  * Fetch all saved delivery addresses for the user
  */
 export const getUserAddress = asyncHandler(async (req: Request, res: Response) => {
-  const phone = (req.query.phone as string) || (req.query.userPhone as string) || (req as any).user?.phone;
-  const userId = (req.query.userId as string) || (req as any).user?.id;
+  const authUserId = (req as any).user?.id;
+  const authUserPhone = (req as any).user?.phone;
+  const queryPhone = (req.query.phone as string) || (req.query.userPhone as string);
+  const queryUserId = (req.query.userId as string);
 
-  const whereClause: any = userId
-    ? (phone ? { OR: [{ userId }, { phone }] } : { userId })
-    : (phone ? { phone } : {});
+  const targetUserId = authUserId || queryUserId;
+  const targetPhone = authUserPhone || queryPhone;
+
+  // Security guard: If neither authenticated user ID nor target phone is available,
+  // do NOT query with an empty where clause (which dumps the entire table).
+  if (!targetUserId && !targetPhone) {
+    res.status(200).json({
+      success: true,
+      addresses: [],
+      address: null,
+    });
+    return;
+  }
+
+  const whereClause = targetUserId
+    ? { userId: targetUserId }
+    : { phone: targetPhone };
 
   const rawAddresses = await prisma.userAddress.findMany({
     where: whereClause,
@@ -65,18 +82,29 @@ export const getUserAddress = asyncHandler(async (req: Request, res: Response) =
  * Create or update a saved delivery address
  */
 export const saveUserAddress = asyncHandler(async (req: Request, res: Response) => {
+  const authUserId = (req as any).user?.id;
+  const authUserPhone = (req as any).user?.phone;
+
   const {
     id,
     name,
-    phone = (req as any).user?.phone || "",
+    phone = authUserPhone || "",
     houseNo,
     street,
     landmark,
-    city = "Mumbai",
-    state = "Maharashtra",
+    city = "",
+    state: rawState,
     pincode,
     isDefault = true,
   } = req.body;
+
+  const state =
+    typeof rawState === "string" && rawState.trim()
+      ? rawState.trim()
+      : inferIndianStateFromPincode(pincode, city);
+
+  const effectivePhone = authUserPhone || phone;
+  const effectiveUserId = authUserId || (req.body.userId as string);
 
   if (!name || !pincode) {
     res.status(400).json({
@@ -88,33 +116,66 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
 
   // If setting this address as default, unset previous defaults
   if (isDefault) {
-    await prisma.userAddress.updateMany({
-      where: { phone },
-      data: { isDefault: false },
-    });
+    const defaultWhere: any = {};
+    if (effectiveUserId) defaultWhere.userId = effectiveUserId;
+    else if (effectivePhone) defaultWhere.phone = effectivePhone;
+
+    if (Object.keys(defaultWhere).length > 0) {
+      await prisma.userAddress.updateMany({
+        where: defaultWhere,
+        data: { isDefault: false },
+      });
+    }
   }
 
   let record: any;
   if (id && !id.startsWith("addr_local_")) {
-    record = await prisma.userAddress.update({
-      where: { id },
-      data: {
-        name,
-        phone,
-        houseNo: houseNo || "",
-        street: street || "",
-        landmark: landmark || "",
-        city,
-        state,
-        pincode,
-        isDefault: Boolean(isDefault),
-      },
-    });
+    const existing = await prisma.userAddress.findUnique({ where: { id } });
+    if (existing) {
+      // Check ownership
+      if (authUserId && existing.userId && existing.userId !== authUserId) {
+        res.status(403).json({ success: false, error: "Unauthorized address modification" });
+        return;
+      }
+
+      record = await prisma.userAddress.update({
+        where: { id },
+        data: {
+          name,
+          phone: effectivePhone,
+          userId: existing.userId || effectiveUserId,
+          houseNo: houseNo || "",
+          street: street || "",
+          landmark: landmark || "",
+          city,
+          state,
+          pincode,
+          isDefault: Boolean(isDefault),
+        },
+      });
+    } else {
+      record = await prisma.userAddress.create({
+        data: {
+          id,
+          userId: effectiveUserId,
+          name,
+          phone: effectivePhone,
+          houseNo: houseNo || "",
+          street: street || "",
+          landmark: landmark || "",
+          city,
+          state,
+          pincode,
+          isDefault: Boolean(isDefault),
+        },
+      });
+    }
   } else {
     record = await prisma.userAddress.create({
       data: {
+        userId: effectiveUserId,
         name,
-        phone,
+        phone: effectivePhone,
         houseNo: houseNo || "",
         street: street || "",
         landmark: landmark || "",
@@ -153,6 +214,23 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
  */
 export const deleteUserAddress = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const authUserId = (req as any).user?.id;
+  const authUserPhone = (req as any).user?.phone;
+
+  const existing = await prisma.userAddress.findUnique({ where: { id } });
+  if (!existing) {
+    res.status(404).json({ success: false, error: "Address not found" });
+    return;
+  }
+
+  if (authUserId && existing.userId && existing.userId !== authUserId) {
+    res.status(403).json({ success: false, error: "Unauthorized address deletion" });
+    return;
+  }
+  if (authUserPhone && existing.phone && existing.phone !== authUserPhone && (!existing.userId || existing.userId !== authUserId)) {
+    res.status(403).json({ success: false, error: "Unauthorized address deletion" });
+    return;
+  }
 
   await prisma.userAddress.delete({
     where: { id },

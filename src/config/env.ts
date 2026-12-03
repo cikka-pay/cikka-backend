@@ -27,11 +27,25 @@ export const config = {
 
   // Setu BillPay pre-built screens (spec 002). Hosts: sandbox https://sandbox-coudc.setu.co,
   // QA https://qa-coudc.setu.co, prod https://coudc.setu.co.
-  setuBillpayBaseUrl: (process.env.SETU_BILLPAY_BASE_URL || "https://sandbox-coudc.setu.co").replace(/\/+$/, ""),
-  setuBillpayClientId: process.env.SETU_BILLPAY_CLIENT_ID,
-  setuBillpaySecret: process.env.SETU_BILLPAY_SECRET,
-  setuBillpayPartnerId: process.env.SETU_BILLPAY_PARTNER_ID,
-  setuBillpayOrgId: process.env.SETU_BILLPAY_ORG_ID,
+  setuBillpayBaseUrl: (
+    process.env.SETU_BILLPAY_BASE_URL ||
+    process.env.SETU_PROD_BASE_URL ||
+    (process.env.SETU_ENVIRONMENT === "production" ? "https://coudc.setu.co" : "https://sandbox-coudc.setu.co")
+  ).replace(/\/+$/, ""),
+  setuBillpayClientId:
+    process.env.SETU_BILLPAY_CLIENT_ID ||
+    process.env.SETU_PROD_CLIENT_ID ||
+    process.env.SETU_UAT_CLIENT_ID,
+  setuBillpaySecret:
+    process.env.SETU_BILLPAY_SECRET ||
+    process.env.SETU_PROD_CLIENT_SECRET ||
+    process.env.SETU_UAT_CLIENT_SECRET,
+  setuBillpayPartnerId:
+    process.env.SETU_BILLPAY_PARTNER_ID ||
+    process.env.SETU_PROD_PARTNER_ID,
+  setuBillpayOrgId:
+    process.env.SETU_BILLPAY_ORG_ID ||
+    process.env.SETU_PROD_ORG_ID,
   setuBillpayWebhookApiKey: process.env.SETU_BILLPAY_WEBHOOK_API_KEY,
 
   // InstantPay Identity & Verification Config
@@ -42,9 +56,18 @@ export const config = {
   instantpayEndpointIp: process.env.INSTANTPAY_ENDPOINT_IP || "127.0.0.1",
   instantpayEncryptionKey: process.env.INSTANTPAY_ENCRYPTION_KEY,
 
-  // MSG91 OTP credentials
+  // MSG91 SMS OTP credentials
   msg91AuthKey: process.env.MSG91_AUTH_KEY,
   msg91TemplateId: process.env.MSG91_TEMPLATE_ID,
+
+  // Meta WhatsApp Cloud API (Graph API v21.0)
+  metaWhatsappToken: process.env.META_WHATSAPP_TOKEN || process.env.WHATSAPP_TOKEN || "",
+  metaWhatsappPhoneNumberId: process.env.META_WHATSAPP_PHONE_NUMBER_ID || process.env.WHATSAPP_PHONE_NUMBER_ID || "",
+  metaWhatsappWabaId: process.env.META_WHATSAPP_WABA_ID || process.env.WHATSAPP_WABA_ID || "",
+  metaWhatsappVerifyToken: process.env.META_WHATSAPP_VERIFY_TOKEN || process.env.WHATSAPP_VERIFY_TOKEN || "",
+  // Meta App Secret — used to verify the X-Hub-Signature-256 header on inbound webhooks
+  metaWhatsappAppSecret: process.env.META_WHATSAPP_APP_SECRET || process.env.WHATSAPP_APP_SECRET || "",
+  metaWhatsappTemplateOrder: process.env.META_WHATSAPP_TEMPLATE_ORDER || "cikka_seller_new_order_alert",
 
   // Razorpay Gateway & Route Config
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,
@@ -54,6 +77,9 @@ export const config = {
   // Shipway Experience API Config
   shipwayUsername: process.env.SHIPWAY_USERNAME,
   shipwayLicenseKey: process.env.SHIPWAY_LICENSE_KEY,
+  shipwayMockMode:
+    process.env.SHIPWAY_MOCK_MODE === "true" ||
+    (process.env.SHIPWAY_MOCK_MODE !== "false" && (process.env.EXTERNAL_SERVICES_MODE === "stub" || process.env.SHIPWAY_MOCK === "true")),
 
   // Google Cloud Storage
   gcsProjectId: process.env.GCS_PROJECT_ID,

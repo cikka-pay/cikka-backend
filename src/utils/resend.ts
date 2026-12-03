@@ -576,6 +576,92 @@ export function buildTeamInviteHtml(inviteeName: string, businessName: string, r
  * Flow #1: Email sent when seller completes onboarding form / waitlist signup
  * Trigger: Seller completes Step 6 on Onboarding page
  */
+function formatEmailParagraphs(text: string): string {
+  const escaped = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return escaped
+    .split(/\n{2,}/)
+    .map((para) => {
+      const htmlLines = para.trim().replace(/\n/g, "<br/>");
+      return `<p style="margin:0 0 14px 0;color:#1e293b;font-size:14px;line-height:1.65;">${htmlLines}</p>`;
+    })
+    .join("");
+}
+
+export async function sendSupportReplyEmail(payload: {
+  to: string;
+  userName?: string;
+  ticketNumber: string;
+  subject: string;
+  body: string;
+}) {
+  const safeName = (payload.userName || "Cikka Member").replace(/[<>&"]/g, "");
+  const trimmedBody = payload.body.trim();
+  const startsWithGreeting = /^hi\b/i.test(trimmedBody);
+  const formattedBody = formatEmailParagraphs(trimmedBody);
+
+  const html = renderCikkaMailLayout({
+    subject: payload.subject,
+    badge: { text: `SUPPORT · ${payload.ticketNumber}`, type: "blue" },
+    headline: payload.subject,
+    bodyHtml: `
+      ${startsWithGreeting ? "" : `<p style="margin:0 0 12px 0;">Hi <strong style="color:#0f172a;">${safeName}</strong>,</p>`}
+      <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:20px 22px;margin:14px 0;">
+        ${formattedBody}
+      </div>
+      <p style="font-size:12px;color:#64748b;margin:12px 0 0 0;">Ticket Reference: <strong style="color:#0f172a;">${payload.ticketNumber}</strong> · Reply to this email or view updates in the Cikka app.</p>
+    `,
+  });
+
+  return sendResendMail({
+    to: payload.to,
+    subject: payload.subject,
+    html,
+    templateName: "support_reply",
+  });
+}
+
+export async function sendSupportAutoAckEmail(payload: {
+  to: string;
+  userName?: string;
+  ticketNumber: string;
+  topicTitle: string;
+  subject: string;
+  body: string;
+}) {
+  const safeTopic = payload.topicTitle.replace(/[<>&"]/g, "");
+  const formattedBody = formatEmailParagraphs(payload.body.trim());
+
+  const html = renderCikkaMailLayout({
+    subject: payload.subject,
+    badge: { text: `TICKET RECEIVED · ${payload.ticketNumber}`, type: "blue" },
+    headline: `We've received your support request`,
+    bodyHtml: `
+      <div style="margin:0 0 16px 0;padding:12px 16px;background:#f1f5f9;border-radius:10px;border:1px solid #e2e8f0;">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:12.5px;color:#475569;">
+          <tr>
+            <td style="padding:2px 0;"><strong>Ticket ID:</strong> <span style="color:#0f172a;font-family:monospace;">${payload.ticketNumber}</span></td>
+            <td align="right" style="padding:2px 0;"><strong>Topic:</strong> <span style="color:#0f172a;">${safeTopic}</span></td>
+          </tr>
+        </table>
+      </div>
+      <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px 22px;margin:12px 0;">
+        ${formattedBody}
+      </div>
+      <p style="font-size:12px;color:#64748b;margin:14px 0 0 0;">Our support team is reviewing your request and will update you within 24 hours.</p>
+    `,
+  });
+
+  return sendResendMail({
+    to: payload.to,
+    subject: payload.subject,
+    html,
+    templateName: "support_auto_ack",
+  });
+}
+
 export async function sendSellerWaitlistEmail(payload: SendEmailPayload) {
   const sellerName = payload.sellerName?.trim() || "Partner";
   const subject = "We've received your seller application";

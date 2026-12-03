@@ -23,10 +23,10 @@
  */
 
 import crypto from "crypto";
-import { Prisma, BbpsTxnStatus, WalletTxType } from "../generated/prisma/client";
+import { Prisma, BbpsTxnStatus } from "../generated/prisma/client";
 import type { BbpsTransaction } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
-import { walletService } from "./wallet.service";
+import { creditBbpsSlabRewards, reverseBbpsSlabRewards } from "./billpayRewards.service";
 
 // ── Config (read lazily from env; wired into src/config/env.ts separately) ────────────
 
@@ -285,6 +285,96 @@ function extractFields(p: Record<string, unknown>): Record<keyof TxnFields, unkn
 
 const MAX_WRITE_ATTEMPTS = 3;
 
+async function emitBbpsStatusNotification(params: {
+  userId: string;
+  target: BbpsTxnStatus;
+  billerName: string;
+  amount: number;
+  bbpsTxnId: string;
+  errorMessage?: string | null;
+}) {
+  const { userId, target, billerName, amount, bbpsTxnId, errorMessage } = params;
+  if (!userId) return;
+  const { createUserNotificationSafely } = await import("../utils/userNotifications");
+
+  if (target === BbpsTxnStatus.FAILED) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `${billerName} Payment Failed`,
+      body:
+        errorMessage ||
+        `Payment of ₹${amount.toLocaleString("en-IN")} could not be completed. Tap to inspect.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "failed" },
+      actionLabel: "View Failed Bill",
+      metadata: {
+        type: "BILL_FAILED",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "FAILED",
+      },
+    });
+    return;
+  }
+
+  if (target === BbpsTxnStatus.SUCCESS) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `Bill Paid: ${billerName}`,
+      body: `₹${amount.toLocaleString("en-IN")} payment settled successfully via BBPS.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "utilities" },
+      actionLabel: "View Receipt",
+      metadata: {
+        type: "BILL_PAID",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "SUCCESS",
+      },
+    });
+
+    // Mark matching unread BILL_DUE reminders for this biller as read
+    const token = billerName.toLowerCase().split(/\s+/)[0];
+    if (token && token.length >= 3 && prisma.userNotification) {
+      await prisma.userNotification
+        .updateMany({
+          where: {
+            userId,
+            category: "bills",
+            read: false,
+            title: { contains: token, mode: "insensitive" },
+          },
+          data: { read: true },
+        })
+        .catch(() => { });
+    }
+    return;
+  }
+
+  if (target === BbpsTxnStatus.REFUNDED) {
+    await createUserNotificationSafely({
+      userId,
+      category: "bills",
+      title: `Bill Refunded: ${billerName}`,
+      body: `₹${amount.toLocaleString("en-IN")} for ${billerName} has been refunded.`,
+      screen: "payment-history",
+      params: { highlightTxId: bbpsTxnId, initialFilter: "utilities" },
+      actionLabel: "View Receipt",
+      metadata: {
+        type: "BILL_REFUNDED",
+        bbpsTxnId,
+        billerName,
+        amount,
+        status: "REFUNDED",
+      },
+    });
+  }
+}
+
 async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record<string, unknown>): Promise<void> {
   const orderId = str(p.orderId);
   const refId = str(p.refId);
@@ -318,6 +408,16 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
           },
         });
         await applyRewards(event, created);
+        if (userId) {
+          await emitBbpsStatusNotification({
+            userId,
+            target,
+            billerName: created.billerName || "Bill",
+            amount: Number(created.amountPaid ?? created.billAmount ?? 0),
+            bbpsTxnId: created.bbpsTxnId || created.refId || created.setuOrderId || created.id,
+            errorMessage: err.message,
+          });
+        }
         return;
       } catch (e) {
         if (isUniqueViolation(e)) continue; // a concurrent delivery created it — re-read
@@ -353,6 +453,26 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
     }
 
     await applyRewards(event, { ...existing, ...(data as Partial<BbpsTransaction>) });
+    if (
+      transition &&
+      (target === BbpsTxnStatus.FAILED ||
+        target === BbpsTxnStatus.SUCCESS ||
+        target === BbpsTxnStatus.REFUNDED) &&
+      (userId || existing.userId)
+    ) {
+      const targetUserId = (userId || existing.userId) as string;
+      const amtNum = Number(fields.amountPaid ?? fields.billAmount ?? existing.amountPaid ?? existing.billAmount ?? 0);
+      const billerNameStr = (typeof fields.billerName === "string" && fields.billerName) || existing.billerName || "Bill";
+      const bbpsTxnIdStr = (typeof fields.bbpsTxnId === "string" && fields.bbpsTxnId) || existing.bbpsTxnId || existing.refId || existing.id;
+      await emitBbpsStatusNotification({
+        userId: targetUserId,
+        target,
+        billerName: billerNameStr,
+        amount: amtNum,
+        bbpsTxnId: bbpsTxnIdStr,
+        errorMessage: err.message,
+      });
+    }
     return;
   }
 
@@ -370,41 +490,22 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
  *     credited, if anything (independent of the flag, so turning the flag off later
  *     doesn't leave earned points on a refunded bill).
  */
-async function applyRewards(event: string, txn: Pick<BbpsTransaction, "status" | "userId" | "setuOrderId" | "amountPaid" | "billAmount" | "billerName">): Promise<void> {
-  if (!txn.userId || !txn.setuOrderId) return;
+async function applyRewards(
+  event: string,
+  txn: Pick<
+    BbpsTransaction,
+    "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
+  >
+): Promise<void> {
+  if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return;
 
   if (event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
-    const { enabled, pointsPer100 } = getBbpsRewardsConfig();
-    if (!enabled || pointsPer100 <= 0) return;
-    const amount = txn.amountPaid ?? txn.billAmount;
-    if (!amount) return;
-    const points = new Prisma.Decimal(amount.toString()).mul(pointsPer100).div(100).floor().toNumber();
-    if (points <= 0) return;
-    await walletService.creditPoints(txn.userId, points, WalletTxType.EARN_BBPS, {
-      idempotencyKey: `EARN_BBPS:${txn.setuOrderId}`,
-      description: `CI Points for bill payment${txn.billerName ? ` to ${txn.billerName}` : ""} (order ${txn.setuOrderId})`,
-    });
+    await creditBbpsSlabRewards(txn);
     return;
   }
 
   if (event === "bill_payment_refunded" && txn.status === BbpsTxnStatus.REFUNDED) {
-    const earned = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS:${txn.setuOrderId}` },
-    });
-    if (!earned || earned.pointsDelta <= 0) return;
-    try {
-      await walletService.debitPoints(earned.userId, earned.pointsDelta, WalletTxType.DEBIT_BBPS, {
-        idempotencyKey: `DEBIT_BBPS:${txn.setuOrderId}`,
-        description: `CI Points reversed: bill payment refunded (order ${txn.setuOrderId})`,
-      });
-    } catch (e) {
-      // The user already spent the points: retrying won't help, so don't fail the webhook.
-      if (/Insufficient CI Points/i.test(errorText(e))) {
-        console.warn(`[BillPay webhook] Could not reverse BBPS points for order ${txn.setuOrderId}: ${errorText(e)}`);
-        return;
-      }
-      throw e;
-    }
+    await reverseBbpsSlabRewards(txn);
   }
 }
 

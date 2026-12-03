@@ -197,6 +197,75 @@ export const signinSendOtp = asyncHandler(async (req: Request, res: Response) =>
   const { phone: phoneRaw } = req.body;
   const { phone, countryCode, phoneNumber } = normalizePhone(phoneRaw);
 
+  // Local/dev test seller shortcut for 1111111111 (zero SMS / zero InstantPay calls)
+  if (process.env.NODE_ENV !== "production" && phoneNumber === "1111111111") {
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const existing = await prisma.seller.findUnique({
+      where: { phone },
+      include: { onboarding: true },
+    });
+
+    const testSeller = await prisma.seller.upsert({
+      where: { phone },
+      update: {
+        countryCode,
+        phoneNumber,
+        phoneVerified: true,
+        emailVerified: true,
+        phoneOtpCode: "111111",
+        phoneOtpExpiresAt: expiresAt,
+        onboardingStatus: OnboardingStatus.VERIFIED,
+        kycVerified: true,
+      },
+      create: {
+        phone,
+        countryCode,
+        phoneNumber,
+        phoneVerified: true,
+        emailVerified: true,
+        email: "test-seller@cikka.club",
+        businessName: "Cikka Test Seller",
+        onboardingStatus: OnboardingStatus.VERIFIED,
+        kycVerified: true,
+        phoneOtpCode: "111111",
+        phoneOtpExpiresAt: expiresAt,
+      },
+    });
+
+    const eligibleMetroPickup = {
+      line1: "Block B, Connaught Place",
+      city: "New Delhi",
+      state: "Delhi",
+      pincode: "110001",
+    };
+
+    await prisma.sellerOnboarding.upsert({
+      where: { sellerId: testSeller.id },
+      update: {
+        merchantAgreementAccepted: true,
+        digitalSignature: existing?.onboarding?.digitalSignature || "Test Seller",
+        agreementAcceptedAt: existing?.onboarding?.agreementAcceptedAt || new Date(),
+        pickupAddress: eligibleMetroPickup,
+        completedSteps: 5,
+      },
+      create: {
+        sellerId: testSeller.id,
+        businessName: testSeller.businessName || "Cikka Test Seller",
+        signatoryName: "Test Seller",
+        signatoryMobile: "1111111111",
+        signatoryEmail: "test-seller@cikka.club",
+        merchantAgreementAccepted: true,
+        digitalSignature: "Test Seller",
+        agreementAcceptedAt: new Date(),
+        pickupAddress: eligibleMetroPickup,
+        completedSteps: 5,
+      },
+    });
+
+    res.json({ success: true, message: "OTP sent" });
+    return;
+  }
+
   const seller = await prisma.seller.findUnique({ where: { phone } });
   const teamMembers = await prisma.teamMember.findMany({ where: { phone, status: "ACTIVE" } });
 
@@ -247,7 +316,7 @@ export const signinSendOtp = asyncHandler(async (req: Request, res: Response) =>
 
 export const signinVerifyOtp = asyncHandler(async (req: Request, res: Response) => {
   const { phone: phoneRaw, otp } = req.body;
-  const { phone } = normalizePhone(phoneRaw);
+  const { phone, phoneNumber } = normalizePhone(phoneRaw);
 
   const seller = await prisma.seller.findUnique({
     where: { phone },
@@ -267,8 +336,16 @@ export const signinVerifyOtp = asyncHandler(async (req: Request, res: Response) 
     return;
   }
 
+  const isDevTestSeller = process.env.NODE_ENV !== "production" && phoneNumber === "1111111111";
+
   // Check if OTP matches either owned seller or team member OTP state
-  const isSellerOtpValid = seller && isOtpValid(seller.phoneOtpCode || null, otp, seller.phoneOtpExpiresAt || null);
+  const isSellerOtpValid =
+    seller &&
+    isOtpValid(
+      seller.phoneOtpCode || (isDevTestSeller ? "111111" : null),
+      otp,
+      seller.phoneOtpExpiresAt || (isDevTestSeller ? new Date(Date.now() + 60_000) : null)
+    );
   const firstMatchingTm = teamMembers.find((tm) =>
     isOtpValid(tm.phoneOtpCode || null, otp, tm.phoneOtpExpiresAt || null)
   );
