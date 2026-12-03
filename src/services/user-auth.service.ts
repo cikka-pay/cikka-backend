@@ -125,7 +125,11 @@ export async function resendUserOtpService(phoneRaw: string, retryType: "text" |
 
 
 
-export async function verifyUserOtpService(phoneRaw: string, otp: string) {
+export async function verifyUserOtpService(
+  phoneRaw: string,
+  otp: string,
+  referralCodeRaw?: string
+) {
   const { phone } = normalizePhone(phoneRaw);
   const pending = pendingOtps.get(phone);
 
@@ -160,6 +164,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
 
   let isExistingUser = false;
   let isVerified = false;
+  let referralApplied = false;
   let updatedUser = {
     id: `user_${Date.now()}`,
     phone,
@@ -168,6 +173,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
     panVerified: false,
     panNumber: null as string | null,
     profilePic: null as string | null,
+    referralCode: null as string | null,
   };
 
   try {
@@ -177,7 +183,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
     }
 
     const isBypass = isDevBypassPhone(phone);
-    const dbUser = await prisma.user.upsert({
+    let dbUser = await prisma.user.upsert({
       where: { phone },
       update: {
         phoneVerified: true,
@@ -190,6 +196,39 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
         cashbackBalance: isBypass ? 10000.00 : 0.00,
       },
     });
+
+    // Ensure user has a unique referralCode
+    if (!dbUser.referralCode) {
+      const generatedCode = `CI${dbUser.id.slice(-6).toUpperCase()}`;
+      dbUser = await prisma.user.update({
+        where: { id: dbUser.id },
+        data: { referralCode: generatedCode },
+      }).catch(() => dbUser);
+    }
+
+    // Apply referral attribution ONLY for brand-new users who have not registered/completed onboarding before
+    const cleanRef = String(referralCodeRaw || '').trim().toUpperCase();
+    if (!isExistingUser && !dbUser.referredById && cleanRef && cleanRef !== dbUser.referralCode) {
+      const referrer = await prisma.user.findFirst({
+        where: {
+          OR: [
+            { referralCode: cleanRef },
+            ...(cleanRef.startsWith('CI') && cleanRef.length >= 6
+              ? [{ id: { endsWith: cleanRef.slice(2).toLowerCase() } }]
+              : []),
+          ],
+        },
+        select: { id: true },
+      });
+
+      if (referrer && referrer.id !== dbUser.id) {
+        dbUser = await prisma.user.update({
+          where: { id: dbUser.id },
+          data: { referredById: referrer.id },
+        });
+        referralApplied = true;
+      }
+    }
 
     if (isBypass) {
       await prisma.userWallet.upsert({
@@ -219,6 +258,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
       panVerified: dbUser.panVerified,
       panNumber: dbUser.panNumber,
       profilePic: dbUser.profilePic,
+      referralCode: dbUser.referralCode,
     };
   } catch (err: any) {
     if (config.isProduction) throw err;
@@ -233,6 +273,7 @@ export async function verifyUserOtpService(phoneRaw: string, otp: string) {
     user: updatedUser,
     isExistingUser,
     isVerified,
+    referralApplied,
   };
 }
 

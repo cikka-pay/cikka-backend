@@ -1,6 +1,7 @@
 import { BbpsTxnStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
+import { awardReferralBonusIfEligible } from "./referral.service";
 import { walletService } from "./wallet.service";
 
 export interface BbpsRewardSummary {
@@ -117,6 +118,8 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
       description: `Cashback for bill payment${label} (${canonicalKey})`,
     });
   }
+
+  await awardReferralBonusIfEligible(txn.userId).catch(() => {});
 
   return {
     cashbackEarned: rolled.cashbackEarned,

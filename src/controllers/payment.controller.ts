@@ -9,6 +9,7 @@ import { orderSlaService } from "../services/order-sla.service";
 import { razorpayService } from "../services/razorpay.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
+import { awardReferralBonusIfEligible } from "../services/referral.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
@@ -552,6 +553,7 @@ async function settleVerificationRewards(
           })
           .catch((err) => console.warn(`[Wallet Credit Cash] ${err.message}`));
       }
+      await awardReferralBonusIfEligible(targetUserId).catch(() => {});
     }
 
     return {
@@ -880,6 +882,10 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         },
         include: { items: true },
       });
+
+      if (resolvedUserId) {
+        await awardReferralBonusIfEligible(resolvedUserId).catch(() => {});
+      }
 
       // Atomically decrement product inventory (flooring at 0)
       try {

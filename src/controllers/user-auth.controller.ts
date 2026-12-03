@@ -41,16 +41,17 @@ export const userResendOtp = asyncHandler(async (req: Request, res: Response) =>
  * Mobile App Auth: Verify OTP & issue User JWT
  */
 export const userVerifyOtp = asyncHandler(async (req: Request, res: Response) => {
-  const { phone: phoneRaw, otp } = req.body;
+  const { phone: phoneRaw, otp, referralCode } = req.body;
 
   try {
-    const result = await verifyUserOtpService(phoneRaw, otp);
+    const result = await verifyUserOtpService(phoneRaw, otp, referralCode);
     res.status(200).json({
       message: "Mobile App login successful",
       token: result.token,
       user: result.user,
       isExistingUser: result.isExistingUser,
       isVerified: result.isVerified,
+      referralApplied: result.referralApplied,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || AUTH_ERRORS.INVALID_OTP });

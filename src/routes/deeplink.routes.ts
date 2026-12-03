@@ -106,6 +106,7 @@ router.get("/.well-known/apple-app-site-association", (_req: Request, res: Respo
           appID: `${teamId}.com.cikka.app`,
           paths: [
             "/invite/*",
+            "/invite-*",
             "/mall/*",
             "/cikkamall/*",
             "/rewards/*",
@@ -138,18 +139,21 @@ router.get("/.well-known/assetlinks.json", (_req: Request, res: Response) => {
   ]);
 });
 
-router.get("/invite/:code", (req: Request, res: Response) => {
+function handleInviteLanding(req: Request, res: Response) {
   const code = String(req.params.code || "").trim();
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(
     renderDeepLinkLandingHtml({
       badge: "CIKKA INVITE",
       title: `You're invited with ${code || "Cikka"}`,
-      subtitle: "Pay bills via BBPS, shop Cikka Mall, and earn up to 6,000 CI Points.",
-      appUrl: `cikkaapp://invite/${encodeURIComponent(code)}`,
+      subtitle: "Earn 300 CI Points on your first bill pay or shop on Cikka.",
+      appUrl: `cikkaapp://invite-${encodeURIComponent(code)}`,
     })
   );
-});
+}
+
+router.get("/invite-:code", handleInviteLanding);
+router.get("/invite/:code", handleInviteLanding);
 
 function getFirstImageUrl(imageUrls: unknown): string | undefined {
   if (Array.isArray(imageUrls) && typeof imageUrls[0] === "string") {

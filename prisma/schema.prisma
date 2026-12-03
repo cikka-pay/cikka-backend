@@ -641,6 +641,11 @@ model User {
   ciPoints        Int      @default(0)
   cashbackBalance Decimal  @default(0.00) @db.Decimal(10, 2)
 
+  // Referral Attribution (only applied for brand-new users)
+  referralCode     String?  @unique
+  referredById     String?
+  referralRewarded Boolean  @default(false)
+
   addresses     UserAddress[]
   savedCards    UserSavedCard[]
   wallet        UserWallet?
