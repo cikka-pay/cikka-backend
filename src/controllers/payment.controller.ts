@@ -62,6 +62,18 @@ async function enforceAuthoritativeOrderPaise(
 }
 
 /**
+ * GET /api/payment/config
+ * Returns public Razorpay Key ID for initializing Custom Checkout (`razorpay.js`).
+ */
+export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response) => {
+  const key_id = (process.env.RAZORPAY_KEY_ID || config.razorpayKeyId || "").trim();
+  res.status(200).json({
+    success: Boolean(key_id),
+    key_id,
+  });
+});
+
+/**
  * POST /api/payment/create-order
  * POST /api/create-order
  * Create a new Razorpay order for Cikka Mall purchases.
@@ -1217,28 +1229,43 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   const bankName = savedCard?.bankName || req.body.bank_name || "Card";
   const cardNetwork = savedCard?.cardNetwork || req.body.card_network || "VISA";
   const cardLast4 = savedCard?.last4 || req.body.last4 || "4242";
+  const resolvedTokenId =
+    savedCard?.razorpayTokenId && String(savedCard.razorpayTokenId).startsWith("token_")
+      ? savedCard.razorpayTokenId
+      : req.body.token_id && String(req.body.token_id).startsWith("token_")
+        ? req.body.token_id
+        : null;
 
-  // Razorpay checkout bypassed as requested: use in-app 3DS OTP flow
-  const orderId = incomingOrderId || `order_dev_${crypto.randomBytes(7).toString("hex")}`;
-  const paymentId = `pay_dev_${crypto.randomBytes(7).toString("hex")}`;
+  const orderResult = await razorpayService.createOrder({
+    amount: amountInPaise,
+    currency: "INR",
+    receipt: `cikka_card_${Date.now()}`,
+    notes: {
+      payment_mode: "custom_checkout_card",
+      bank_name: bankName,
+      card_last4: cardLast4,
+      ...(customerId ? { customer_id: customerId } : {}),
+    },
+  });
 
   res.status(200).json({
     success: true,
-    requires_checkout: false,
-    requires_otp: true,
-    order_id: orderId,
-    payment_id: paymentId,
-    currency: "INR",
+    requires_checkout: true,
+    requires_otp: false,
+    order_id: orderResult.order_id,
+    payment_id: null,
+    key_id: orderResult.key_id,
+    currency: orderResult.currency,
     customer_id: customerId || null,
-    token_id: null,
+    token_id: resolvedTokenId,
     bank_name: bankName,
     card_network: cardNetwork,
     card_type: savedCard?.cardType || "credit",
     card_last4: cardLast4,
     phone_last4: phoneLast4 || "9812",
-    amount: amountInPaise / 100,
-    amount_in_paise: amountInPaise,
-    message: `3D Secure OTP dispatched by ${bankName} to mobile ending with ${phoneLast4 || "9812"}`,
+    amount: orderResult.amount / 100,
+    amount_in_paise: orderResult.amount,
+    message: "Razorpay Custom Checkout order created",
   });
 });
 
