@@ -43,6 +43,15 @@ jobs:
 
       - name: Deploy new revision
         run: |
-          gcloud run deploy "$SERVICE" \
-            --project "$PROJECT_ID" --region "$REGION" \
-            --image "$IMAGE:$GITHUB_SHA" --quiet
+          deploy_args=(
+            --project "$PROJECT_ID"
+            --region "$REGION"
+            --image "$IMAGE:$GITHUB_SHA"
+            --quiet
+          )
+          if ! gcloud secrets describe SETU_BILLPAY_WEBHOOK_API_KEY \
+            --project "$PROJECT_ID" >/dev/null 2>&1; then
+            echo "Optional SETU_BILLPAY_WEBHOOK_API_KEY secret is missing; removing its stale Cloud Run reference."
+            deploy_args+=(--remove-secrets=SETU_BILLPAY_WEBHOOK_API_KEY)
+          fi
+          gcloud run deploy "$SERVICE" "${deploy_args[@]}"

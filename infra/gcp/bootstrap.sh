@@ -94,7 +94,7 @@ for role in roles/cloudsql.client roles/secretmanager.secretAccessor; do
   gc projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$RUNTIME_SA_EMAIL" \
     --role="$role" --condition=None >/dev/null
 done
-for role in roles/run.admin roles/artifactregistry.writer; do
+for role in roles/run.admin roles/artifactregistry.writer roles/secretmanager.viewer; do
   gc projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$DEPLOY_SA_EMAIL" \
     --role="$role" --condition=None >/dev/null
 done
