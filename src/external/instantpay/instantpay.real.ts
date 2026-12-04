@@ -101,7 +101,10 @@ export const instantpayReal: InstantPayClient = {
       console.log(`🛡️ [InstantPay Real Guard] Blocking outbound InstantPay API request for bypass PAN: ${pan}`);
       return instantpayStub.verifyPan(panOrOptions);
     }
-    const externalRef = options.externalRef || `ref_${Date.now()}`;
+    const externalRef =
+      options.externalRef && /^[a-zA-Z0-9]+$/.test(options.externalRef)
+        ? options.externalRef
+        : `REF${Date.now()}${Math.floor(Math.random() * 1000)}`;
     const latitude = options.latitude || "23.0000";
     const longitude = options.longitude || "45.0000";
 
@@ -168,6 +171,32 @@ export const instantpayReal: InstantPayClient = {
           } catch {
             data = { statuscode: "ERR", status: retryText, message: retryText };
           }
+        }
+      }
+
+      if (
+        String(data.status || "").toLowerCase().includes("unknown method") ||
+        String(data.message || "").toLowerCase().includes("unknown method")
+      ) {
+        const fallbackEndpoint = `${config.instantpayBaseUrl}/identity/verifyPan`;
+        console.warn(`[InstantPay Real Notice] verifyPanPlus returned Unknown Method. Retrying with ${fallbackEndpoint}`);
+        const fbRes = await fetch(fallbackEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Ipay-Client-Id": config.instantpayClientId,
+            "X-Ipay-Client-Secret": config.instantpayClientSecret,
+            "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+            "X-Ipay-Endpoint-Ip": config.instantpayEndpointIp || "2409:40c4:1161:bcab:ce9:f7f4:42e1:f933",
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(20000),
+        });
+        const fbText = await fbRes.text();
+        try {
+          data = JSON.parse(fbText);
+        } catch {
+          data = { statuscode: "ERR", status: fbText, message: fbText };
         }
       }
 
@@ -437,7 +466,10 @@ export const instantpayReal: InstantPayClient = {
       typeof cinOrOptions === "string" ? { cin: cinOrOptions } : cinOrOptions;
 
     const cin = options.cin.toUpperCase().trim();
-    const externalRef = options.externalRef || `ref_${Date.now()}`;
+    const externalRef =
+      options.externalRef && /^[a-zA-Z0-9]+$/.test(options.externalRef)
+        ? options.externalRef
+        : `REF${Date.now()}${Math.floor(Math.random() * 1000)}`;
     const latitude = options.latitude || "23.0000";
     const longitude = options.longitude || "45.0000";
 
