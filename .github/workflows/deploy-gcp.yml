@@ -49,9 +49,14 @@ jobs:
             --image "$IMAGE:$GITHUB_SHA"
             --quiet
           )
-          if ! gcloud secrets describe SETU_BILLPAY_WEBHOOK_API_KEY \
-            --project "$PROJECT_ID" >/dev/null 2>&1; then
+          if secret_check="$(gcloud secrets describe SETU_BILLPAY_WEBHOOK_API_KEY \
+            --project "$PROJECT_ID" --format='value(name)' 2>&1)"; then
+            :
+          elif [[ "$secret_check" == *"NOT_FOUND"* ]]; then
             echo "Optional SETU_BILLPAY_WEBHOOK_API_KEY secret is missing; removing its stale Cloud Run reference."
             deploy_args+=(--remove-secrets=SETU_BILLPAY_WEBHOOK_API_KEY)
+          else
+            printf '%s\n' "$secret_check" >&2
+            exit 1
           fi
           gcloud run deploy "$SERVICE" "${deploy_args[@]}"
