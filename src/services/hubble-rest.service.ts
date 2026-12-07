@@ -2141,17 +2141,50 @@ export class HubbleRestClient {
         });
 
         if (response.status === 201 || response.ok) {
-          const data = (await response.json()) as HubbleOrderResponse;
+          let data = (await response.json()) as HubbleOrderResponse;
+
+          // Poll GET /v1/partners/orders/:id when Hubble returns PROCESSING
+          if (data && data.status === 'PROCESSING' && data.id) {
+            for (let attempt = 0; attempt < 6; attempt++) {
+              await new Promise((r) => setTimeout(r, 2500));
+              const pollRes = await this.hubbleFetch(`/v1/partners/orders/${data.id}`, {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${token}` },
+                timeoutMs: 8000,
+              });
+              if (pollRes.ok) {
+                data = (await pollRes.json()) as HubbleOrderResponse;
+                if (data.status !== 'PROCESSING') break;
+              }
+            }
+          }
+
           if (data && data.status === 'SUCCESS' && Array.isArray(data.vouchers)) {
             return {
               ...data,
               source: 'hubble_api',
-              isLiveApi: true
+              isLiveApi: true,
+            };
+          }
+
+          if (data && (data.status === 'FAILED' || data.status === 'CANCELLED' || data.status === 'REVERSED')) {
+            throw new Error(data.failureReason || `Hubble order ${data.status.toLowerCase()}`);
+          }
+
+          if (data && data.status === 'PROCESSING') {
+            return {
+              ...data,
+              source: 'hubble_api',
+              isLiveApi: true,
             };
           }
         }
       }
     } catch (err: any) {
+      // Never fall back to mock vouchers when Hubble explicitly failed an order
+      if (err?.message && !err.message.includes('fetch') && !err.message.includes('timeout') && !err.message.includes('ECONN')) {
+        throw err;
+      }
       console.warn(`[HubbleRestClient] Remote placeOrder failed: ${err.message}.`);
     }
 

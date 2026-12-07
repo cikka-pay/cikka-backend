@@ -259,8 +259,45 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     RewardsCalcService.calculateRewardProductPointsRequired(numProductValue);
   const isExpress = Boolean(is_express || delivery_option === "express");
 
-  // Catalog Price & Points Integrity: Verify against authoritative database catalog if productId is provided
-  if (productId) {
+  // Catalog Price & Points Integrity: Verify against authoritative database catalog (single or multi-item)
+  const rawItems = Array.isArray(req.body.items) && req.body.items.length > 0 ? req.body.items : null;
+  if (rawItems) {
+    let totalAuthPrice = 0;
+    let totalAuthPoints = 0;
+    let resolvedAny = false;
+
+    for (const line of rawItems) {
+      const pid = line?.productId || line?.product_id;
+      const qty = Math.max(1, Math.round(Number(line?.qty || line?.quantity || 1)));
+      if (!pid) continue;
+      const pricing = await resolveCatalogRedemptionPricing(String(pid));
+      if (pricing) {
+        if (!pricing.inStock) {
+          res.status(400).json({
+            success: false,
+            error: `Reward item "${pricing.productName}" is currently out of stock.`,
+          });
+          return;
+        }
+        resolvedAny = true;
+        totalAuthPrice += pricing.authoritativePrice * qty;
+        totalAuthPoints += pricing.authoritativePoints * qty;
+      }
+    }
+
+    if (resolvedAny) {
+      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < totalAuthPoints) {
+        res.status(400).json({
+          success: false,
+          error: `Points required cannot be less than catalog value (${totalAuthPoints} CI Points)`,
+          authoritative_points: totalAuthPoints,
+        });
+        return;
+      }
+      numProductValue = totalAuthPrice;
+      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, totalAuthPoints);
+    }
+  } else if (productId) {
     const pricing = await resolveCatalogRedemptionPricing(productId);
     if (pricing) {
       if (clientPointsRequired !== undefined && Number(clientPointsRequired) < pricing.authoritativePoints) {
