@@ -1,12 +1,73 @@
-import { Request, Response } from "express";
+import { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { asyncHandler } from "../utils/asyncHandler";
 import { signAdminToken } from "../utils/jwt";
-import { sendSupportAutoAckEmail, sendSupportReplyEmail } from "../utils/resend";
-import { createUserNotificationSafely } from "../utils/userNotifications";
+import {
+  EMAIL_PREVIEW_CATALOG,
+  buildSupportAutoAckHtml,
+  buildSupportReplyHtml,
+  getTemplatePreview,
+  sendSupportAutoAckEmail,
+  sendSupportReplyEmail,
+  sendSupportTeamInviteEmail,
+} from "../utils/resend";
+
+/**
+ * In-app notifications for ticket replies/resolution. The UserNotification
+ * table is not on main yet, so this records the event in logs only; the
+ * customer is still informed by email. Swap for the real helper once the
+ * notifications module lands on main.
+ */
+async function createUserNotificationSafely(input: {
+  userId: string;
+  category: string;
+  title: string;
+  body: string;
+  actionLabel?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  console.log(`[support] notification (in-app pending) user=${input.userId} title="${input.title}"`);
+}
+
+/**
+ * Verify a Resend (Svix) webhook signature.
+ * Headers: svix-id, svix-timestamp, svix-signature ("v1,<base64> v1,<base64>").
+ * Secret: RESEND_INBOUND_WEBHOOK_SECRET ("whsec_<base64>").
+ */
+function verifyResendWebhook(req: Request): { ok: boolean; reason?: string } {
+  const secret = process.env.RESEND_INBOUND_WEBHOOK_SECRET || "";
+  if (!secret) {
+    return config.isProduction
+      ? { ok: false, reason: "Inbound webhook secret not configured" }
+      : { ok: true };
+  }
+  const id = String(req.headers["svix-id"] || "");
+  const timestamp = String(req.headers["svix-timestamp"] || "");
+  const signatureHeader = String(req.headers["svix-signature"] || "");
+  const rawBody: Buffer | undefined = (req as any).rawBody;
+  if (!id || !timestamp || !signatureHeader || !rawBody) {
+    return { ok: false, reason: "Missing signature headers" };
+  }
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > 5 * 60) {
+    return { ok: false, reason: "Stale webhook timestamp" };
+  }
+  const key = Buffer.from(secret.startsWith("whsec_") ? secret.slice(6) : secret, "base64");
+  const expected = crypto
+    .createHmac("sha256", key)
+    .update(`${id}.${timestamp}.${rawBody.toString("utf8")}`)
+    .digest();
+  const valid = signatureHeader.split(" ").some((part) => {
+    const [, sig] = part.split(",");
+    if (!sig) return false;
+    const given = Buffer.from(sig, "base64");
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+  });
+  return valid ? { ok: true } : { ok: false, reason: "Invalid signature" };
+}
 
 const DEFAULT_TEMPLATES = [
   // A. Existing Support Topics
@@ -187,6 +248,55 @@ async function generateDailyTicketNumber(): Promise<string> {
   return `${prefix}${String(nextSeq).padStart(4, "0")}`;
 }
 
+async function pickAutoAssigneeId(): Promise<string | null> {
+  let candidates = await prisma.adminUser.findMany({
+    where: { isActive: true, role: "SUPPORT_AGENT" },
+    select: { id: true },
+    orderBy: { createdAt: "asc" },
+  });
+
+  if (candidates.length === 0) {
+    candidates = await prisma.adminUser.findMany({
+      where: { isActive: true, role: { in: ["SUPPORT_LEAD", "SUPER_ADMIN"] } },
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0].id;
+
+  const [activeCounts, lastTicket] = await Promise.all([
+    prisma.supportTicket.groupBy({
+      by: ["assignedToId"],
+      where: {
+        assignedToId: { in: candidates.map((c) => c.id) },
+        status: { in: ["OPEN", "IN_PROGRESS"] },
+      },
+      _count: { id: true },
+    }),
+    prisma.supportTicket.findFirst({
+      where: { assignedToId: { in: candidates.map((c) => c.id) } },
+      orderBy: { createdAt: "desc" },
+      select: { assignedToId: true },
+    }),
+  ]);
+
+  const countMap = new Map(activeCounts.map((r) => [r.assignedToId, r._count.id]));
+  const lastId = lastTicket?.assignedToId;
+
+  // Sort by lowest active workload; break ties by avoiding the most recently assigned agent
+  const sorted = [...candidates].sort((a, b) => {
+    const diff = (countMap.get(a.id) || 0) - (countMap.get(b.id) || 0);
+    if (diff !== 0) return diff;
+    if (a.id === lastId) return 1;
+    if (b.id === lastId) return -1;
+    return 0;
+  });
+
+  return sorted[0].id;
+}
+
 // ── Mobile User Endpoints ─────────────────────────────────────────────────────
 
 export const createUserTicket = asyncHandler(async (req: Request, res: Response) => {
@@ -239,6 +349,8 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
     ? attachments.filter((a: any) => typeof a === "string" && a.trim()).slice(0, 4)
     : undefined;
 
+  const autoAssignedToId = await pickAutoAssigneeId().catch(() => null);
+
   const ticket = await prisma.supportTicket.create({
     data: {
       ticketNumber,
@@ -248,6 +360,7 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
       category: String(category || "OTHER").toUpperCase(),
       priority: String(priority || "MEDIUM").toUpperCase(),
       status: "OPEN",
+      assignedToId: autoAssignedToId,
       contactEmail: isValidTicketEmail ? cleanEmail : null,
       orderId: orderId ? String(orderId) : null,
       bbpsTxnId: bbpsTxnId ? String(bbpsTxnId) : null,
@@ -386,14 +499,14 @@ export const supportAdminLogin = asyncHandler(async (req: Request, res: Response
         email: "support@cikka.club",
         name: "Cikka Support Lead",
         passwordHash: hash,
-        role: "SUPPORT_AGENT",
+        role: "SUPER_ADMIN",
       },
     });
   }
 
-  const passwordOk =
-    !config.isProduction ||
-    (admin ? await bcrypt.compare(password, admin.passwordHash).catch(() => false) : false);
+  const passwordOk = admin
+    ? await bcrypt.compare(password, admin.passwordHash).catch(() => false)
+    : false;
 
   if (!admin || !admin.isActive || !passwordOk) {
     res.status(401).json({ error: "Invalid email or password" });
@@ -433,11 +546,14 @@ export const getSupportAdminMe = asyncHandler(async (req: Request, res: Response
 // ── Support Admin Tickets ─────────────────────────────────────────────────────
 
 export const listSupportTickets = asyncHandler(async (req: Request, res: Response) => {
-  const { status, category, search } = req.query as Record<string, string | undefined>;
+  const { status, category, search, assignedToMe } = req.query as Record<string, string | undefined>;
   const where: any = {};
 
   if (status && status !== "ALL") {
     where.status = status.toUpperCase();
+  }
+  if (assignedToMe === "true" && req.admin?.id) {
+    where.assignedToId = req.admin.id;
   }
   if (category && category !== "ALL") {
     where.category = category.toUpperCase();
@@ -456,7 +572,7 @@ export const listSupportTickets = asyncHandler(async (req: Request, res: Respons
     ];
   }
 
-  const [tickets, openCount, inProgressCount, resolvedCount] = await Promise.all([
+  const [tickets, openCount, inProgressCount, resolvedCount, assignedToMeCount] = await Promise.all([
     prisma.supportTicket.findMany({
       where,
       include: {
@@ -480,6 +596,11 @@ export const listSupportTickets = asyncHandler(async (req: Request, res: Respons
     prisma.supportTicket.count({ where: { status: "OPEN" } }),
     prisma.supportTicket.count({ where: { status: "IN_PROGRESS" } }),
     prisma.supportTicket.count({ where: { status: "RESOLVED" } }),
+    req.admin?.id
+      ? prisma.supportTicket.count({
+          where: { assignedToId: req.admin.id, status: { in: ["OPEN", "IN_PROGRESS"] } },
+        })
+      : Promise.resolve(0),
   ]);
 
   res.json({
@@ -489,6 +610,7 @@ export const listSupportTickets = asyncHandler(async (req: Request, res: Respons
       open: openCount,
       inProgress: inProgressCount,
       resolved: resolvedCount,
+      assignedToMe: assignedToMeCount,
       total: openCount + inProgressCount + resolvedCount,
     },
   });
@@ -513,19 +635,6 @@ async function buildUserCrmPayload(userId: string) {
           last4: true,
           status: true,
         },
-        take: 10,
-      },
-      orders: {
-        select: {
-          id: true,
-          orderNumber: true,
-          status: true,
-          totalAmount: true,
-          courier: true,
-          trackingNumber: true,
-          createdAt: true,
-        },
-        orderBy: { createdAt: "desc" },
         take: 10,
       },
       bbpsTransactions: {
@@ -553,7 +662,8 @@ async function buildUserCrmPayload(userId: string) {
   });
 
   return {
-    user,
+    // Mall orders are not linked to customer accounts on main yet.
+    user: { ...user, orders: [] as unknown[] },
     movements,
   };
 }
@@ -736,14 +846,17 @@ export const listSupportUsers = asyncHandler(async (req: Request, res: Response)
       email: true,
       createdAt: true,
       _count: {
-        select: { supportTickets: true, orders: true, bbpsTransactions: true },
+        select: { supportTickets: true, bbpsTransactions: true },
       },
     },
     orderBy: { createdAt: "desc" },
     take: 150,
   });
 
-  res.json({ success: true, users });
+  res.json({
+    success: true,
+    users: users.map((u) => ({ ...u, _count: { ...u._count, orders: 0 } })),
+  });
 });
 
 export const getSupportUserDetail = asyncHandler(async (req: Request, res: Response) => {
@@ -835,5 +948,488 @@ export const deleteReplyTemplate = asyncHandler(async (req: Request, res: Respon
   const { id } = req.params;
   await prisma.supportReplyTemplate.delete({ where: { id } });
   res.json({ success: true });
+});
+
+// ── Support RBAC & Team Credentials ──────────────────────────────────────────
+
+const ALLOWED_SUPPORT_ROLES = new Set([
+  "SUPER_ADMIN",
+  "SUPPORT_LEAD",
+  "SUPPORT_AGENT",
+  "SUPPORT_VIEWER",
+]);
+
+export function requireSupportRole(allowedRoles: string[]) {
+  const allowed = new Set(allowedRoles.map((r) => r.toUpperCase()));
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const adminId = req.admin?.id;
+    if (!adminId) {
+      res.status(401).json({ success: false, error: "Unauthorized" });
+      return;
+    }
+    const admin = await prisma.adminUser.findUnique({
+      where: { id: adminId },
+      select: { id: true, role: true, isActive: true },
+    });
+    if (!admin || !admin.isActive) {
+      res.status(403).json({ success: false, error: "Account is inactive or revoked" });
+      return;
+    }
+    const role = (admin.role || "").toUpperCase();
+    if (!allowed.has(role)) {
+      res.status(403).json({
+        success: false,
+        error: `Insufficient permissions (${role}). Required: ${allowedRoles.join(", ")}`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function generateReadablePassword(): string {
+  return `Cikka@${crypto.randomBytes(4).toString("hex")}`;
+}
+
+export const listSupportTeam = asyncHandler(async (_req: Request, res: Response) => {
+  const members = await prisma.adminUser.findMany({
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+      updatedAt: true,
+    },
+    orderBy: { createdAt: "asc" },
+  });
+  res.json({ success: true, members });
+});
+
+export const inviteSupportMember = asyncHandler(async (req: Request, res: Response) => {
+  const { name, email, role, password, sendEmail = true, loginUrl } = req.body || {};
+  const cleanName = String(name || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const cleanRole = String(role || "SUPPORT_AGENT").trim().toUpperCase();
+
+  if (!cleanName || !cleanEmail || !cleanEmail.includes("@")) {
+    res.status(400).json({ success: false, error: "Valid name and email are required" });
+    return;
+  }
+  if (!ALLOWED_SUPPORT_ROLES.has(cleanRole)) {
+    res.status(400).json({ success: false, error: "Invalid support role" });
+    return;
+  }
+
+  const existing = await prisma.adminUser.findUnique({ where: { email: cleanEmail } });
+  if (existing) {
+    res.status(409).json({ success: false, error: "An account with this email already exists" });
+    return;
+  }
+
+  const plainPassword = String(password || "").trim() || generateReadablePassword();
+  const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+  const member = await prisma.adminUser.create({
+    data: {
+      name: cleanName,
+      email: cleanEmail,
+      role: cleanRole,
+      passwordHash,
+      isActive: true,
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+    },
+  });
+
+  let sentViaEmail = false;
+  let emailError: string | null = null;
+  if (sendEmail) {
+    const resolvedLoginUrl =
+      (typeof loginUrl === "string" && loginUrl.trim()) ||
+      (req.headers.origin ? `${req.headers.origin}/login` : undefined);
+    const emailRes = await sendSupportTeamInviteEmail({
+      to: cleanEmail,
+      name: cleanName,
+      role: cleanRole,
+      password: plainPassword,
+      loginUrl: resolvedLoginUrl,
+      isReset: false,
+    }).catch((err: any) => ({ success: false, error: err?.message || "Resend error" }));
+    sentViaEmail = Boolean((emailRes as any)?.success);
+    emailError = (emailRes as any)?.error || null;
+  }
+
+  res.status(201).json({
+    success: true,
+    member,
+    tempPassword: plainPassword,
+    sentViaEmail,
+    emailError,
+  });
+});
+
+export const updateSupportMember = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { role, isActive, name } = req.body || {};
+
+  if (id === req.admin?.id && isActive === false) {
+    res.status(400).json({ success: false, error: "You cannot deactivate your own account" });
+    return;
+  }
+
+  const data: any = {};
+  if (name !== undefined && String(name).trim()) {
+    data.name = String(name).trim();
+  }
+  if (role !== undefined) {
+    const cleanRole = String(role).trim().toUpperCase();
+    if (!ALLOWED_SUPPORT_ROLES.has(cleanRole)) {
+      res.status(400).json({ success: false, error: "Invalid support role" });
+      return;
+    }
+    if (id === req.admin?.id && cleanRole !== "SUPER_ADMIN" && cleanRole !== "SUPPORT_LEAD") {
+      res.status(400).json({ success: false, error: "You cannot remove your own admin privileges" });
+      return;
+    }
+    data.role = cleanRole;
+  }
+  if (isActive !== undefined) {
+    data.isActive = Boolean(isActive);
+  }
+
+  const member = await prisma.adminUser.update({
+    where: { id },
+    data,
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      isActive: true,
+      createdAt: true,
+    },
+  });
+
+  res.json({ success: true, member });
+});
+
+export const resetSupportMemberPassword = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { password, sendEmail = true, loginUrl } = req.body || {};
+
+  const target = await prisma.adminUser.findUnique({ where: { id } });
+  if (!target) {
+    res.status(404).json({ success: false, error: "Team member not found" });
+    return;
+  }
+
+  const plainPassword = String(password || "").trim() || generateReadablePassword();
+  const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+  await prisma.adminUser.update({
+    where: { id },
+    data: { passwordHash },
+  });
+
+  let sentViaEmail = false;
+  let emailError: string | null = null;
+  if (sendEmail) {
+    const resolvedLoginUrl =
+      (typeof loginUrl === "string" && loginUrl.trim()) ||
+      (req.headers.origin ? `${req.headers.origin}/login` : undefined);
+    const emailRes = await sendSupportTeamInviteEmail({
+      to: target.email,
+      name: target.name,
+      role: target.role,
+      password: plainPassword,
+      loginUrl: resolvedLoginUrl,
+      isReset: true,
+    }).catch((err: any) => ({ success: false, error: err?.message || "Resend error" }));
+    sentViaEmail = Boolean((emailRes as any)?.success);
+    emailError = (emailRes as any)?.error || null;
+  }
+
+  res.json({
+    success: true,
+    email: target.email,
+    tempPassword: plainPassword,
+    sentViaEmail,
+    emailError,
+  });
+});
+
+export const deleteSupportMember = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  if (id === req.admin?.id) {
+    res.status(400).json({ success: false, error: "You cannot delete your own account" });
+    return;
+  }
+  await prisma.adminUser.delete({ where: { id } });
+  res.json({ success: true });
+});
+
+// ── Master Admin Overview & Ticket Assignment ────────────────────────────────
+
+export const getMasterOverview = asyncHandler(async (_req: Request, res: Response) => {
+  const [
+    totalTickets,
+    openTickets,
+    inProgressTickets,
+    resolvedTickets,
+    totalUsers,
+    team,
+    allTickets,
+    recentReplies,
+  ] = await Promise.all([
+    prisma.supportTicket.count(),
+    prisma.supportTicket.count({ where: { status: "OPEN" } }),
+    prisma.supportTicket.count({ where: { status: "IN_PROGRESS" } }),
+    prisma.supportTicket.count({ where: { status: { in: ["RESOLVED", "CLOSED"] } } }),
+    prisma.user.count(),
+    prisma.adminUser.findMany({
+      select: { id: true, name: true, email: true, role: true, isActive: true, createdAt: true },
+      orderBy: { createdAt: "asc" },
+    }),
+    prisma.supportTicket.findMany({
+      select: {
+        id: true,
+        ticketNumber: true,
+        subject: true,
+        category: true,
+        status: true,
+        assignedToId: true,
+        resolvedBy: true,
+        createdAt: true,
+        user: { select: { name: true, phone: true } },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+    }),
+    prisma.supportTicketMessage.findMany({
+      where: { senderType: "AGENT" },
+      select: {
+        id: true,
+        senderId: true,
+        senderName: true,
+        sentViaEmail: true,
+        createdAt: true,
+        ticket: { select: { id: true, ticketNumber: true, subject: true } },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 10,
+    }),
+  ]);
+
+  const replyCounts = await prisma.supportTicketMessage.groupBy({
+    by: ["senderId"],
+    where: { senderType: "AGENT" },
+    _count: { id: true },
+  });
+  const replyMap = new Map(replyCounts.map((r) => [r.senderId, r._count.id]));
+
+  const agentWorkload = team.map((m) => ({
+    ...m,
+    assignedCount: allTickets.filter((t) => t.assignedToId === m.id && t.status !== "RESOLVED" && t.status !== "CLOSED").length,
+    resolvedCount: allTickets.filter((t) => t.resolvedBy === m.id).length,
+    repliesCount: replyMap.get(m.id) || 0,
+  }));
+
+  const catMap = new Map<string, number>();
+  for (const t of allTickets) {
+    catMap.set(t.category, (catMap.get(t.category) || 0) + 1);
+  }
+  const categoryBreakdown = Array.from(catMap.entries())
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  const activeQueue = allTickets
+    .filter((t) => t.status === "OPEN" || t.status === "IN_PROGRESS")
+    .slice(0, 25);
+
+  const resolutionRate = totalTickets > 0 ? Math.round((resolvedTickets / totalTickets) * 100) : 0;
+
+  res.json({
+    success: true,
+    metrics: {
+      totalTickets,
+      openTickets,
+      inProgressTickets,
+      resolvedTickets,
+      resolutionRate,
+      totalUsers,
+      activeAgents: team.filter((m) => m.isActive).length,
+      totalTeam: team.length,
+    },
+    agentWorkload,
+    activeQueue,
+    categoryBreakdown,
+    recentReplies,
+  });
+});
+
+export const assignSupportTicket = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { assignedToId } = req.body || {};
+
+  if (assignedToId) {
+    const member = await prisma.adminUser.findUnique({
+      where: { id: String(assignedToId) },
+      select: { id: true, isActive: true },
+    });
+    if (!member || !member.isActive) {
+      res.status(400).json({ success: false, error: "Selected support member is invalid or inactive" });
+      return;
+    }
+  }
+
+  const ticket = await prisma.supportTicket.update({
+    where: { id },
+    data: { assignedToId: assignedToId ? String(assignedToId) : null },
+    select: { id: true, ticketNumber: true, assignedToId: true, status: true },
+  });
+
+  res.json({ success: true, ticket });
+});
+
+// ── Email Previews & Inbound Reply Webhook ───────────────────────────────────
+
+export const listEmailPreviews = asyncHandler(async (_req: Request, res: Response) => {
+  await ensureDefaultTemplates();
+  const dbTemplates = await prisma.supportReplyTemplate.findMany({
+    where: { isActive: true },
+    orderBy: { createdAt: "asc" },
+  });
+
+  const systemPreviews = EMAIL_PREVIEW_CATALOG.map((item) => {
+    const rendered = getTemplatePreview(item.key);
+    return {
+      key: item.key,
+      label: item.label,
+      group: item.key.startsWith("support_") ? "support" : "seller",
+      subject: rendered.subject,
+      html: rendered.html,
+    };
+  });
+
+  const sampleVars = {
+    firstName: "Aarav",
+    fullName: "Aarav Sharma",
+    ticketNumber: "#SPT-0412260001",
+  };
+
+  const autoReplyPreviews = dbTemplates.map((tpl) => {
+    const resolvedSubject = interpolateTemplate(tpl.subject, sampleVars);
+    const resolvedBody = interpolateTemplate(tpl.body, sampleVars);
+    const isStatus = tpl.category.startsWith("STATUS_");
+    return {
+      key: `tpl_${tpl.id}`,
+      label: tpl.title,
+      group: "auto_reply",
+      subject: resolvedSubject,
+      html: isStatus
+        ? buildSupportReplyHtml({
+            userName: sampleVars.firstName,
+            ticketNumber: sampleVars.ticketNumber,
+            subject: resolvedSubject,
+            body: resolvedBody,
+          })
+        : buildSupportAutoAckHtml({
+            ticketNumber: sampleVars.ticketNumber,
+            topicTitle: tpl.title,
+            subject: resolvedSubject,
+            body: resolvedBody,
+          }),
+    };
+  });
+
+  res.json({ success: true, previews: [...systemPreviews, ...autoReplyPreviews] });
+});
+
+export const renderSupportTemplatePreview = asyncHandler(async (req: Request, res: Response) => {
+  const { subject, body, ticketNumber, userName } = req.body || {};
+  const vars = {
+    firstName: String(userName || "Aarav").trim(),
+    fullName: String(userName || "Aarav Sharma").trim(),
+    ticketNumber: String(ticketNumber || "#SPT-0412260001").trim(),
+  };
+  const resolvedSubject = interpolateTemplate(String(subject || "Support Update ({{ticketNumber}})"), vars);
+  const resolvedBody = interpolateTemplate(String(body || ""), vars);
+  const html = buildSupportReplyHtml({
+    userName: vars.firstName,
+    ticketNumber: vars.ticketNumber,
+    subject: resolvedSubject,
+    body: resolvedBody,
+  });
+  res.json({ success: true, subject: resolvedSubject, html });
+});
+
+function stripQuotedEmailReply(raw: string): string {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const clean: string[] = [];
+  for (const line of lines) {
+    if (/^on .+wrote:\s*$/i.test(line.trim())) break;
+    if (/^from:\s*/i.test(line.trim())) break;
+    if (line.trim().startsWith(">")) break;
+    clean.push(line);
+  }
+  return clean.join("\n").trim() || raw.trim();
+}
+
+export const handleInboundSupportEmail = asyncHandler(async (req: Request, res: Response) => {
+  const verification = verifyResendWebhook(req);
+  if (!verification.ok) {
+    res.status(401).json({ success: false, error: verification.reason });
+    return;
+  }
+  const payload = req.body?.data || req.body || {};
+  const subject = String(payload.subject || "");
+  const rawText = String(payload.text || payload.plain || "");
+  const fromRaw = String(payload.from || payload.sender || "");
+
+  const match = `${subject} ${rawText}`.match(/#SPT-\d{10}/i);
+  if (!match) {
+    res.status(200).json({ success: true, ignored: true, reason: "No ticket number found" });
+    return;
+  }
+
+  const ticketNumber = match[0].toUpperCase();
+  const ticket = await prisma.supportTicket.findUnique({
+    where: { ticketNumber },
+    include: { user: { select: { id: true, name: true } } },
+  });
+
+  if (!ticket) {
+    res.status(200).json({ success: true, ignored: true, reason: "Ticket not found" });
+    return;
+  }
+
+  const cleanBody = stripQuotedEmailReply(rawText) || "(Empty email reply)";
+  const [message] = await prisma.$transaction([
+    prisma.supportTicketMessage.create({
+      data: {
+        ticketId: ticket.id,
+        senderType: "USER",
+        senderId: ticket.userId,
+        senderName: ticket.user?.name || fromRaw || "Customer (Email)",
+        body: cleanBody,
+        sentViaEmail: true,
+      },
+    }),
+    prisma.supportTicket.update({
+      where: { id: ticket.id },
+      data: { status: "OPEN" },
+    }),
+  ]);
+
+  res.status(200).json({ success: true, ticketNumber, messageId: message.id });
 });
 

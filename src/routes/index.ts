@@ -37,6 +37,8 @@ import hubbleRoutes from "./hubble.routes";
 import razorpayRouteRoutes from "./razorpay-route.routes";
 
 import emailRoutes from "./email.routes";
+import supportRoutes from "./support.routes";
+import supportAdminRoutes from "./supportAdmin.routes";
 import { filesRouter, uploadsRouter } from "./files.routes";
 
 
@@ -51,6 +53,10 @@ router.use("/email", emailRoutes);
 
 // Admin Routes (Confidential Seller Dashboard Admin)
 router.use("/admin", adminRoutes);
+
+// Support CRM & Mobile User Support Routes
+router.use("/support", supportRoutes);
+router.use("/support-admin", supportAdminRoutes);
 
 
 // Public / Non-Seller Auth Routes

@@ -3,6 +3,7 @@ import { requireAdminAuth } from "../middleware/auth.middleware";
 import {
   supportAdminLogin,
   getSupportAdminMe,
+  requireSupportRole,
   listSupportTickets,
   getSupportTicketDetail,
   replyToSupportTicket,
@@ -14,28 +15,52 @@ import {
   createReplyTemplate,
   updateReplyTemplate,
   deleteReplyTemplate,
+  listSupportTeam,
+  inviteSupportMember,
+  updateSupportMember,
+  resetSupportMemberPassword,
+  deleteSupportMember,
+  getMasterOverview,
+  assignSupportTicket,
+  listEmailPreviews,
+  renderSupportTemplatePreview,
 } from "../controllers/support.controller";
 
 const router = Router();
+
+const ALL_SUPPORT_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD", "SUPPORT_AGENT", "SUPPORT_VIEWER"];
+const AGENT_AND_LEAD_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD", "SUPPORT_AGENT"];
+const ADMIN_ONLY_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD"];
 
 router.post("/login", supportAdminLogin);
 
 router.use(requireAdminAuth);
 
 router.get("/me", getSupportAdminMe);
-router.get("/tickets", listSupportTickets);
-router.get("/tickets/:id", getSupportTicketDetail);
-router.post("/tickets/:id/reply", replyToSupportTicket);
-router.patch("/tickets/:id/resolve", resolveSupportTicket);
+router.get("/tickets", requireSupportRole(ALL_SUPPORT_ROLES), listSupportTickets);
+router.get("/tickets/:id", requireSupportRole(ALL_SUPPORT_ROLES), getSupportTicketDetail);
+router.post("/tickets/:id/reply", requireSupportRole(AGENT_AND_LEAD_ROLES), replyToSupportTicket);
+router.patch("/tickets/:id/resolve", requireSupportRole(AGENT_AND_LEAD_ROLES), resolveSupportTicket);
 
-router.get("/users", listSupportUsers);
-router.get("/users/:userId", getSupportUserDetail);
-router.get("/activity", listUserMovements);
+router.get("/users", requireSupportRole(ALL_SUPPORT_ROLES), listSupportUsers);
+router.get("/users/:userId", requireSupportRole(ALL_SUPPORT_ROLES), getSupportUserDetail);
+router.get("/activity", requireSupportRole(ALL_SUPPORT_ROLES), listUserMovements);
 
-router.get("/templates", listReplyTemplates);
-router.post("/templates", createReplyTemplate);
-router.patch("/templates/:id", updateReplyTemplate);
-router.delete("/templates/:id", deleteReplyTemplate);
+router.get("/templates", requireSupportRole(ALL_SUPPORT_ROLES), listReplyTemplates);
+router.post("/templates", requireSupportRole(ADMIN_ONLY_ROLES), createReplyTemplate);
+router.patch("/templates/:id", requireSupportRole(ADMIN_ONLY_ROLES), updateReplyTemplate);
+router.delete("/templates/:id", requireSupportRole(ADMIN_ONLY_ROLES), deleteReplyTemplate);
+
+router.get("/team", requireSupportRole(ADMIN_ONLY_ROLES), listSupportTeam);
+router.post("/team", requireSupportRole(ADMIN_ONLY_ROLES), inviteSupportMember);
+router.patch("/team/:id", requireSupportRole(ADMIN_ONLY_ROLES), updateSupportMember);
+router.post("/team/:id/reset-password", requireSupportRole(ADMIN_ONLY_ROLES), resetSupportMemberPassword);
+router.delete("/team/:id", requireSupportRole(ADMIN_ONLY_ROLES), deleteSupportMember);
+
+router.get("/master/overview", requireSupportRole(ADMIN_ONLY_ROLES), getMasterOverview);
+router.patch("/tickets/:id/assign", requireSupportRole(ADMIN_ONLY_ROLES), assignSupportTicket);
+router.get("/email-previews", requireSupportRole(ALL_SUPPORT_ROLES), listEmailPreviews);
+router.post("/email-previews/render", requireSupportRole(ALL_SUPPORT_ROLES), renderSupportTemplatePreview);
 
 export default router;
 
