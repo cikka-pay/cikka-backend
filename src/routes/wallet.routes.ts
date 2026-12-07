@@ -3,10 +3,7 @@ import { requireUserAuth } from "../middleware/auth.middleware";
 import {
   getWalletBalance,
   getWalletLedger,
-  earnPoints,
-  earnCashback,
   withdrawFunds,
-  rateAppReward,
 } from "../controllers/wallet.controller";
 
 const router = Router();
@@ -20,10 +17,11 @@ router.get("/balance", getWalletBalance);
 // GET  /api/wallet/ledger        — paginated transaction history
 router.get("/ledger", getWalletLedger);
 
+// NOTE: earn-points / earn-cashback were removed from the user API — a client must never
+// choose how many points/cash it is credited. Credits come only from server-side events
+// (Setu BBPS webhook, verified Razorpay purchases via the reward.credit job).
+
 // POST /api/wallet/withdraw      — withdraw cashback or CI points atomically
 router.post("/withdraw", withdrawFunds);
-
-// POST /api/wallet/rate-app-reward — credit 150 CI Points once per user for rating Cikka
-router.post("/rate-app-reward", rateAppReward);
 
 export default router;

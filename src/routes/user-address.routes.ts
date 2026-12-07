@@ -4,11 +4,12 @@ import {
   saveUserAddress,
   deleteUserAddress,
 } from "../controllers/user-address.controller";
-import { optionalUserAuth } from "../middleware/auth.middleware";
+import { requireUserAuth } from "../middleware/auth.middleware";
 
 const router = Router();
 
-router.use(optionalUserAuth);
+// Every address route requires the user's JWT; queries are scoped to that user.
+router.use(requireUserAuth);
 
 // GET all addresses / default address
 router.get("/", getUserAddress);

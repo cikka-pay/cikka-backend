@@ -16,45 +16,67 @@ import {
   checkPincodeServiceable,
   getOptimalCarrier,
 } from "../controllers/shipway.controller";
-
-import { requireSellerOrAdminAuth } from "../middleware/auth.middleware";
+import crypto from "crypto";
+import type { Request, Response, NextFunction } from "express";
+import { requireAdminAuth, requireAnyAuth, requireSellerAuth } from "../middleware/auth.middleware";
 
 const router = Router();
 
-// Seller Operations Endpoints (Protected: Requires Seller or Admin authentication)
-router.post("/dispatch-order", requireSellerOrAdminAuth, dispatchOrder);
-router.post("/reverse-pickup", requireSellerOrAdminAuth, bookReversePickup);
-router.post("/ndr-action", requireSellerOrAdminAuth, resolveNdr);
-router.get("/dashboard-stats", requireSellerOrAdminAuth, getShipwayDashboardStats);
-router.get("/label/:id/print", printShippingLabel);
-router.get("/label/:id", requireSellerOrAdminAuth, getShippingLabel);
+/**
+ * Shipway webhook auth: shared secret configured on the webhook URL
+ * (…/shipway/webhook?token=XXX) or sent as the x-shipway-token header.
+ * Rejects everything when SHIPWAY_WEBHOOK_TOKEN is not configured.
+ */
+function requireShipwayWebhookToken(req: Request, res: Response, next: NextFunction): void {
+  const expected = process.env.SHIPWAY_WEBHOOK_TOKEN || "";
+  const got = String((req.headers["x-shipway-token"] as string) || (req.query.token as string) || "");
+  if (!expected) {
+    res.status(503).json({ success: false, error: "Webhook not configured" });
+    return;
+  }
+  const a = crypto.createHash("sha256").update(got).digest();
+  const b = crypto.createHash("sha256").update(expected).digest();
+  if (!got || !crypto.timingSafeEqual(a, b)) {
+    res.status(401).json({ success: false, error: "Unauthorized" });
+    return;
+  }
+  next();
+}
 
-// Push Order Data to Shipway
-router.post("/push-order", requireSellerOrAdminAuth, pushOrder);
-router.post("/pushOrderData", requireSellerOrAdminAuth, pushOrder);
+// Seller Operations Endpoints (seller JWT)
+router.post("/dispatch-order", requireSellerAuth, dispatchOrder);
+router.post("/reverse-pickup", requireSellerAuth, bookReversePickup);
+router.post("/ndr-action", requireSellerAuth, resolveNdr);
+router.get("/dashboard-stats", requireSellerAuth, getShipwayDashboardStats);
+router.get("/label/:id/print", requireSellerAuth, printShippingLabel);
+router.get("/label/:id", requireSellerAuth, getShippingLabel);
 
-// Get Order Shipment Tracking Details (Forward and Reverse - Public for Customers/Sellers)
-router.get("/tracking/:orderId", getShipmentDetails);
-router.get("/tracking", getShipmentDetails);
-router.post("/tracking", getShipmentDetails);
-router.post("/getOrderShipmentDetails", getShipmentDetails);
+// Push Order Data to Shipway (seller JWT)
+router.post("/push-order", requireSellerAuth, pushOrder);
+router.post("/pushOrderData", requireSellerAuth, pushOrder);
 
-// Rate Comparison & Carrier Selection APIs (Public Calculation Helpers)
-router.get("/rates", getCarrierRates);
-router.get("/getshipwaycarrierrates", getCarrierRates);
-router.get("/carriers", getCarriers);
-router.get("/getcarrier", getCarriers);
-router.get("/pincode-serviceable", checkPincodeServiceable);
-router.get("/pincodeserviceable", checkPincodeServiceable);
-router.get("/optimal-carrier", getOptimalCarrier);
+// Get Order Shipment Tracking Details (Forward and Reverse)
+router.get("/tracking/:orderId", requireAnyAuth, getShipmentDetails);
+router.get("/tracking", requireAnyAuth, getShipmentDetails);
+router.post("/tracking", requireAnyAuth, getShipmentDetails);
+router.post("/getOrderShipmentDetails", requireAnyAuth, getShipmentDetails);
 
-// Webhook Configuration (Protected: Admin or Seller configuration)
-router.post("/webhooks/add", requireSellerOrAdminAuth, addWebhooks);
-router.post("/addwebhooks", requireSellerOrAdminAuth, addWebhooks);
-router.post("/webhooks/delete", requireSellerOrAdminAuth, deleteWebhooks);
-router.post("/delete_webhooks", requireSellerOrAdminAuth, deleteWebhooks);
+// Rate Comparison & Carrier Selection APIs
+router.get("/rates", requireAnyAuth, getCarrierRates);
+router.get("/getshipwaycarrierrates", requireAnyAuth, getCarrierRates);
+router.get("/carriers", requireAnyAuth, getCarriers);
+router.get("/getcarrier", requireAnyAuth, getCarriers);
+router.get("/pincode-serviceable", requireAnyAuth, checkPincodeServiceable);
+router.get("/pincodeserviceable", requireAnyAuth, checkPincodeServiceable);
+router.get("/optimal-carrier", requireAnyAuth, getOptimalCarrier);
 
-// Webhook Receiver Callback (Public for Shipway webhook engine)
-router.post("/webhook", handleWebhook);
+// Webhook Configuration
+router.post("/webhooks/add", requireAdminAuth, addWebhooks);
+router.post("/addwebhooks", requireAdminAuth, addWebhooks);
+router.post("/webhooks/delete", requireAdminAuth, deleteWebhooks);
+router.post("/delete_webhooks", requireAdminAuth, deleteWebhooks);
+
+// Webhook Receiver Callback (Shipway engine) — shared-token authenticated
+router.post("/webhook", requireShipwayWebhookToken, handleWebhook);
 
 export default router;

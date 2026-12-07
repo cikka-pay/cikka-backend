@@ -7,12 +7,12 @@ import {
   getUserRewardBalance,
   getCikkaPayRewardEstimate,
 } from "../controllers/rewards.controller";
-import { optionalUserAuth } from "../middleware/auth.middleware";
+import { requireUserAuth } from "../middleware/auth.middleware";
 
 const router = Router();
 
-// Allow authenticated users or guests with points session
-router.use(optionalUserAuth);
+// Rewards touch the user's CI Points wallet: always require the user JWT.
+router.use(requireUserAuth);
 
 // Cikka Pay Real-Time Rewards Estimation
 router.get("/estimate", getCikkaPayRewardEstimate);

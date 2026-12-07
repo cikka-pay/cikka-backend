@@ -926,4 +926,149 @@ export const instantpayReal: InstantPayClient = {
       return instantpayStub.verifyBankAccount(options);
     }
   },
+
+  async verifyDigiLockerAccount(options) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.verifyDigiLockerAccount(options);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/verifyAccount`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+          "X-Ipay-Client-Id": config.instantpayClientId,
+          "X-Ipay-Client-Secret": config.instantpayClientSecret,
+          "X-Ipay-Endpoint-Ip": endpointIp,
+        },
+        body: JSON.stringify({
+          ...(options.mobileNumber ? { mobileNumber: options.mobileNumber } : {}),
+          ...(options.aadhaarNumber ? { aadhaarNumber: options.aadhaarNumber } : {}),
+          externalRef: options.externalRef || `dl_chk_${Date.now()}`,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data: any = await response.json().catch(() => ({}));
+      const isSuccess = data.statuscode === "TXN" || data.status === "Success";
+      const registered = Boolean(
+        data?.data?.isAccountExists ??
+        data?.data?.accountExists ??
+        data?.data?.registered ??
+        isSuccess
+      );
+      return {
+        registered,
+        userFlow: registered ? "SIGNIN" : "SIGNUP",
+        rawResponse: data,
+      };
+    } catch (err: any) {
+      console.error(`[InstantPay Real Error] verifyDigiLockerAccount failed: ${err.message}`);
+      return { registered: false, userFlow: "SIGNUP", rawResponse: { error: err.message } };
+    }
+  },
+
+  async createDigiLockerUrl(options) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.createDigiLockerUrl(options);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({
+        externalRef: options.externalRef,
+        redirectionUrl: options.redirectionUrl,
+        userFlow: options.userFlow,
+        latitude: options.latitude,
+        longitude: options.longitude,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    if (!response.ok || (data.statuscode && data.statuscode !== "TXN")) {
+      console.error("[InstantPay DigiLocker Create URL Error]", response.status, data);
+      const err: any = new Error(data.status || data.message || `DigiLocker Create URL failed (${response.status})`);
+      err.statusCode = 400;
+      throw err;
+    }
+    return {
+      referenceId: data?.data?.referenceId || "",
+      url: data?.data?.url || "",
+      status: data?.data?.status || "PENDING",
+      rawResponse: data,
+    };
+  },
+
+  async getDigiLockerStatus(referenceId: string) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.getDigiLockerStatus(referenceId);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/status`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({ referenceId }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    return {
+      referenceId: data?.data?.referenceId || referenceId,
+      status: data?.data?.status || "PENDING",
+      rawResponse: data,
+    };
+  },
+
+  async fetchDigiLockerDocument(referenceId: string, documentType = "PANCR") {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.fetchDigiLockerDocument(referenceId, documentType);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/document`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({ referenceId, documentType }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    const payload = data?.data || {};
+    const panNumber = payload.panNumber || payload.pan || payload.idNumber || payload.documentNumber || undefined;
+    const name = payload.name || payload.fullName || payload.holderName || undefined;
+    const dob = payload.dob || payload.dateOfBirth || undefined;
+    const valid = Boolean((data.statuscode === "TXN" || data.status === "Success") && panNumber);
+    return {
+      valid,
+      panNumber: panNumber ? String(panNumber).toUpperCase() : undefined,
+      name,
+      dob,
+      documentType,
+      rawResponse: data,
+    };
+  },
 };

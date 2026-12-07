@@ -21,7 +21,7 @@ export const IMAGE_MIMES = [
   "image/png",
   "image/webp",
   "image/gif",
-  "image/svg+xml",
+  // SVG intentionally excluded: it can carry script (stored XSS on the API origin).
 ];
 
 export const DOC_MIMES = [

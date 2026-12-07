@@ -72,7 +72,9 @@ export const config = {
   // Razorpay Gateway & Route Config
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,
   razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET,
-  razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "cikka_route_prod_secret_2026",
+  // No fallback: webhooks are rejected when unset. The old hard-coded default is in git
+  // history and must be treated as compromised — rotate it in the Razorpay dashboard.
+  razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "",
 
   // Shipway Experience API Config
   shipwayUsername: process.env.SHIPWAY_USERNAME,
