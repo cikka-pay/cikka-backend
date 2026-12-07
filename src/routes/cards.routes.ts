@@ -15,9 +15,8 @@ router.use(requireUserAuth);
 router.get("/saved", getSavedCardsHandler);
 router.get("/", getSavedCardsHandler);
 
-// POST tokenize & save card
+// POST save card
 router.post("/save", saveCardTokenHandler);
-router.post("/tokenize", saveCardTokenHandler);
 
 // DELETE revoke token
 router.delete("/:id", deleteCardTokenHandler);

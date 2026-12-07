@@ -307,4 +307,62 @@ export const instantpayStub: InstantPayClient = {
       },
     };
   },
+
+  async verifyDigiLockerAccount(options) {
+    const userFlow = options.mobileNumber?.endsWith("0") ? "SIGNUP" : "SIGNIN";
+    return {
+      registered: userFlow === "SIGNIN",
+      userFlow,
+      rawResponse: {
+        statuscode: "TXN",
+        status: "Success",
+        data: { isAccountExists: userFlow === "SIGNIN", userFlow },
+        environment: "SANDBOX",
+      },
+    };
+  },
+
+  async createDigiLockerUrl(options) {
+    const referenceId = `dl_ref_${Date.now()}`;
+    return {
+      referenceId,
+      url: `${options.redirectionUrl}${options.redirectionUrl.includes("?") ? "&" : "?"}referenceId=${referenceId}&status=AUTHORIZED`,
+      status: "PENDING",
+      rawResponse: {
+        statuscode: "TXN",
+        status: "Success",
+        data: { referenceId, url: options.redirectionUrl, status: "PENDING" },
+        environment: "SANDBOX",
+      },
+    };
+  },
+
+  async getDigiLockerStatus(referenceId: string) {
+    return {
+      referenceId,
+      status: "AUTHORIZED",
+      rawResponse: {
+        statuscode: "TXN",
+        status: "Success",
+        data: { referenceId, status: "AUTHORIZED" },
+        environment: "SANDBOX",
+      },
+    };
+  },
+
+  async fetchDigiLockerDocument(referenceId: string, documentType = "PANCR") {
+    return {
+      valid: true,
+      panNumber: "AAACB1234C",
+      name: "CIKKA VERIFIED SELLER",
+      dob: "1995-01-01",
+      documentType,
+      rawResponse: {
+        statuscode: "TXN",
+        status: "Success",
+        data: { referenceId, panNumber: "AAACB1234C", name: "CIKKA VERIFIED SELLER", documentType },
+        environment: "SANDBOX",
+      },
+    };
+  },
 };

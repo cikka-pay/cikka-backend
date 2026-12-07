@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  getPaymentConfig,
   createOrder,
   verifyPayment,
   processCustomPayment,
@@ -12,6 +13,9 @@ const router = Router();
 
 // Allow seamless checkout for both authenticated users and guest checkouts
 router.use(optionalUserAuth);
+
+// Public Razorpay key config for Custom Checkout
+router.get("/config", getPaymentConfig);
 
 // Create Razorpay payment order
 router.post("/create-order", createOrder);

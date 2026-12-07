@@ -31,7 +31,7 @@ export async function getSummary(sellerId: string, role: string = "ADMIN") {
   const lastWeekStart = new Date(weekStart);
   lastWeekStart.setDate(lastWeekStart.getDate() - 7);
 
-  const [netPayoutAgg, ordersCountThisWeek, grossSalesThisWeek, grossSalesLastWeek, activeOrdersToPack, products, nextSettlement, commissionConfig, onboarding] =
+  const [netPayoutAgg, ordersCountThisWeek, grossSalesThisWeek, grossSalesLastWeek, activeOrdersToPack, products, nextSettlement, commissionConfig, onboarding, seller] =
     await Promise.all([
       prisma.settlement.aggregate({
         where: { sellerId, status: "PENDING" },
@@ -48,6 +48,7 @@ export async function getSummary(sellerId: string, role: string = "ADMIN") {
       }),
       prisma.sellerCommissionConfig.findUnique({ where: { sellerId } }),
       prisma.sellerOnboarding.findUnique({ where: { sellerId } }),
+      prisma.seller.findUnique({ where: { id: sellerId }, select: { isSpecialSeller: true } }),
     ]);
 
   const lowStockCount = products.filter((p) => p.stockQty <= p.lowStockThreshold).length;
@@ -66,11 +67,13 @@ export async function getSummary(sellerId: string, role: string = "ADMIN") {
       activeCategory = onboarding.productCategories[0] as string;
     }
   }
-  let commRate = 22.0;
+  const isSpecialSeller = Boolean(seller?.isSpecialSeller);
+  let commRate = isSpecialSeller ? 42.0 : 22.0;
   if (activeCategory && commissionConfig?.categoryCommissions) {
     const ratesMap = commissionConfig.categoryCommissions as Record<string, number>;
     if (ratesMap[activeCategory] !== undefined) {
-      commRate = Number(ratesMap[activeCategory]);
+      const configured = Number(ratesMap[activeCategory]);
+      commRate = isSpecialSeller && configured === 22.0 ? 42.0 : configured;
     }
   }
 
@@ -137,7 +140,7 @@ export async function getSettlementBreakdown(
         ],
       };
 
-  const [settlementResult, ordersGrossResult, ordersCount, orderItemsQuantityResult, latest, commissionConfig, onboarding] = await Promise.all([
+  const [settlementResult, ordersGrossResult, ordersCount, orderItemsQuantityResult, latest, commissionConfig, onboarding, seller] = await Promise.all([
     prisma.settlement.aggregate({
       where: settlementWhere,
       _sum: {
@@ -164,6 +167,7 @@ export async function getSettlementBreakdown(
     }),
     prisma.sellerCommissionConfig.findUnique({ where: { sellerId } }),
     prisma.sellerOnboarding.findUnique({ where: { sellerId } }),
+    prisma.seller.findUnique({ where: { id: sellerId }, select: { isSpecialSeller: true } }),
   ]);
 
   // Extract seller's active onboarding category
@@ -184,15 +188,20 @@ export async function getSettlementBreakdown(
   }
   if (!activeCategory) activeCategory = "Fashion";
 
-  // Determine dynamic commission rate
-  let defaultRate = 22.0;
+  // Determine dynamic commission rate (42% default for Special Sellers, 22% for Normal Sellers)
+  const isSpecialSeller = Boolean(seller?.isSpecialSeller);
+  let defaultRate = isSpecialSeller ? 42.0 : 22.0;
   if (commissionConfig?.categoryCommissions && typeof commissionConfig.categoryCommissions === "object") {
     const ratesMap = commissionConfig.categoryCommissions as Record<string, number>;
+    let configured: number | undefined;
     if (ratesMap[activeCategory] !== undefined) {
-      defaultRate = Number(ratesMap[activeCategory]);
+      configured = Number(ratesMap[activeCategory]);
     } else {
       const firstVal = Object.values(ratesMap)[0];
-      if (firstVal !== undefined) defaultRate = Number(firstVal);
+      if (firstVal !== undefined) configured = Number(firstVal);
+    }
+    if (configured !== undefined) {
+      defaultRate = isSpecialSeller && configured === 22.0 ? 42.0 : configured;
     }
   }
 

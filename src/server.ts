@@ -1,7 +1,9 @@
 import "dotenv/config";
 import app from "./app";
-import { initSettlementCron } from "./cron/settlement.cron";
+import { config } from "./config/env";
+import { initOrderSLACron } from "./cron/order-sla.cron";
 import { initReturnSLACron } from "./cron/return-sla.cron";
+import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
 
 const port = parseInt(process.env.PORT as string, 10) || 4000;
@@ -13,6 +15,10 @@ const server = app.listen(port, "0.0.0.0", () => {
   console.log(`   Local URL:    http://localhost:${port}`);
   console.log(`   Network URL:  http://192.168.31.141:${port}`);
   console.log(`   Health Check: http://localhost:${port}/health`);
+  console.log(
+    `   Shipway Mode: ${config.shipwayMockMode ? "MOCK" : "LIVE"} (creds=${config.shipwayUsername && config.shipwayLicenseKey ? "configured" : "MISSING"
+    })`
+  );
   console.log(`==================================================`);
   console.log(`ℹ️  Backend is ready and waiting for frontend requests.`);
   console.log(`📱 To start the mobile app, open another terminal and run:\n   npm start\n`);
@@ -20,6 +26,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   // Start background cron jobs
   initSettlementCron();
   initReturnSLACron();
+  initOrderSLACron();
 
   // Start async job queue + workers (pg-boss)
   startJobs().catch((err) => console.error("❌ [jobs] failed to start:", err));

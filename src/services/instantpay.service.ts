@@ -37,12 +37,11 @@ export async function verifyPanService(dto: VerifyPanDTO) {
 
   const formattedPan = pan.toUpperCase().trim();
 
-  // 1. Mobile App / Dev bypass: If request is from mobile app (no sellerId) OR bypass PAN format
-  // ZERO calls made to InstantPay API. Paid credits are never consumed for mobile app users.
-  if (!sellerId || formattedPan === "AAAAA1111A" || formattedPan.startsWith("AAAAA")) {
+  // 1. Explicit dev bypass PAN (AAAAA1111A) — zero InstantPay API calls
+  if (formattedPan === "AAAAA1111A") {
     console.log("==================================================");
     console.log(`🔍 [InstantPay PAN Bypass Active]`);
-    console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App User (Development Phase)"}`);
+    console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App Dev Bypass"}`);
     console.log(`PAN: ${formattedPan} -> ZERO HTTP requests to InstantPay API`);
     console.log("==================================================");
     return {

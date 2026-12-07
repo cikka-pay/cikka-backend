@@ -52,11 +52,13 @@ export const getSellerCommissionConfig = asyncHandler(async (req: Request, res: 
     ((agreement?.status === "ACCEPTED" || agreement?.status === "ACTIVE") && agreement?.signedAt)
   );
 
+  const defaultRate = seller.isSpecialSeller ? 42.0 : 22.0;
+
   if (!config) {
-    // POLICY: 22% default across every segment!
+    // POLICY: 42% default for Special Sellers, 22% default for Normal Sellers
     const categoryCommissionsObj: Record<string, number> = {};
     categories.forEach((cat) => {
-      categoryCommissionsObj[cat] = 22.0;
+      categoryCommissionsObj[cat] = defaultRate;
     });
 
     const rawCycle = seller.onboarding?.settlementCycle || "T_PLUS_7";
@@ -68,7 +70,7 @@ export const getSellerCommissionConfig = asyncHandler(async (req: Request, res: 
         flatOrderFee: 15.00,
         categoryCommissions: categoryCommissionsObj,
         settlementCycle: initialCycle as any,
-        notes: `Standard 22% commission structure for ${seller.businessName || 'Seller'} (${applicationId})`,
+        notes: `Standard ${defaultRate}% commission structure for ${seller.businessName || 'Seller'} (${applicationId})`,
       },
     });
   } else if (config.categoryCommissions && typeof config.categoryCommissions === "object") {
@@ -76,7 +78,7 @@ export const getSellerCommissionConfig = asyncHandler(async (req: Request, res: 
     let missingFound = false;
     categories.forEach((cat) => {
       if (existing[cat] === undefined) {
-        existing[cat] = 22.0; // Enforce 22.0% default
+        existing[cat] = defaultRate;
         missingFound = true;
       }
     });
@@ -95,14 +97,15 @@ export const getSellerCommissionConfig = asyncHandler(async (req: Request, res: 
     isLocked,
     applicationId,
     brandName: seller.businessName || seller.onboarding?.businessName,
-    defaultRate: 22.0,
+    defaultRate,
     allowedCycles: ["T_PLUS_7", "T_PLUS_14"],
+    isSpecialSeller: Boolean(seller.isSpecialSeller),
   });
 });
 
 export const updateSellerCommissionConfig = asyncHandler(async (req: Request, res: Response) => {
   const { sellerId } = req.params;
-  const { flatOrderFee, categoryCommissions, settlementCycle, notes } = req.body;
+  const { flatOrderFee, categoryCommissions, settlementCycle, notes, isSpecialSeller } = req.body;
 
   // Strict Policy: Only T_PLUS_7 and T_PLUS_14 allowed
   let cycleEnum: string | undefined = undefined;
@@ -117,6 +120,24 @@ export const updateSellerCommissionConfig = asyncHandler(async (req: Request, re
     prisma.seller.findUnique({ where: { id: sellerId } }),
   ]);
 
+  const effectiveIsSpecial =
+    isSpecialSeller !== undefined ? Boolean(isSpecialSeller) : Boolean(seller?.isSpecialSeller);
+  const defaultRate = effectiveIsSpecial ? 42.0 : 22.0;
+
+  // Persist Special Seller flag first so subsequent settlement calculations stay consistent
+  if (isSpecialSeller !== undefined) {
+    try {
+      await prisma.seller.update({
+        where: { id: sellerId },
+        data: {
+          isSpecialSeller: effectiveIsSpecial,
+        },
+      });
+    } catch (sellerErr) {
+      console.warn("Failed to update seller isSpecialSeller flag:", sellerErr);
+    }
+  }
+
   const applicationId = onboarding?.applicationId || `CKA-${sellerId.slice(0, 6).toUpperCase()}`;
   const isLocked = Boolean(
     onboarding?.commissionAcknowledged ||
@@ -124,13 +145,34 @@ export const updateSellerCommissionConfig = asyncHandler(async (req: Request, re
     ((agreement?.status === "ACCEPTED" || agreement?.status === "ACTIVE") && agreement?.signedAt)
   );
 
-  const fallbackCategories = { Fashion: 22.0, Cosmetics: 22.0, Electronics: 22.0 };
+  const fallbackCategories = { Fashion: defaultRate, Cosmetics: defaultRate, Electronics: defaultRate };
+
+  let effectiveCategoryCommissions = categoryCommissions;
+  if (effectiveCategoryCommissions === undefined && isSpecialSeller !== undefined) {
+    const existingCfg = await prisma.sellerCommissionConfig.findUnique({ where: { sellerId } });
+    if (existingCfg?.categoryCommissions && typeof existingCfg.categoryCommissions === "object") {
+      const updatedMap: Record<string, number> = { ...(existingCfg.categoryCommissions as Record<string, number>) };
+      let changed = false;
+      for (const [k, v] of Object.entries(updatedMap)) {
+        if (effectiveIsSpecial && Number(v) === 22.0) {
+          updatedMap[k] = 42.0;
+          changed = true;
+        } else if (!effectiveIsSpecial && Number(v) === 42.0) {
+          updatedMap[k] = 22.0;
+          changed = true;
+        }
+      }
+      if (changed) {
+        effectiveCategoryCommissions = updatedMap;
+      }
+    }
+  }
 
   const config = await prisma.sellerCommissionConfig.upsert({
     where: { sellerId },
     update: {
       flatOrderFee: flatOrderFee !== undefined ? flatOrderFee : undefined,
-      categoryCommissions: categoryCommissions !== undefined ? categoryCommissions : undefined,
+      categoryCommissions: effectiveCategoryCommissions !== undefined ? effectiveCategoryCommissions : undefined,
       settlementCycle: (cycleEnum as any) || undefined,
       notes: notes !== undefined ? notes : (isLocked ? `Locked under signed Merchant Agreement (${applicationId})` : undefined),
       effectiveFrom: new Date(),
@@ -138,7 +180,7 @@ export const updateSellerCommissionConfig = asyncHandler(async (req: Request, re
     create: {
       sellerId,
       flatOrderFee: flatOrderFee ?? 15.00,
-      categoryCommissions: categoryCommissions ?? fallbackCategories,
+      categoryCommissions: effectiveCategoryCommissions ?? fallbackCategories,
       settlementCycle: (cycleEnum as any) || "T_PLUS_7",
       notes: notes || (isLocked ? `Locked under signed Merchant Agreement (${applicationId})` : "Configured via Seller Dashboard Admin"),
     },
@@ -172,15 +214,16 @@ export const updateSellerCommissionConfig = asyncHandler(async (req: Request, re
       },
     });
 
+    const ratesForRecalc = (effectiveCategoryCommissions ?? config.categoryCommissions) as Record<string, number> | null;
     for (const st of untransferredSettlements) {
       if (Number(st.grossSales) > 0) {
         const cat = st.category || undefined;
-        let commRate = 22.0;
-        if (categoryCommissions && typeof categoryCommissions === "object") {
-          if (cat && categoryCommissions[cat] !== undefined) {
-            commRate = Number(categoryCommissions[cat]);
+        let commRate = defaultRate;
+        if (ratesForRecalc && typeof ratesForRecalc === "object") {
+          if (cat && ratesForRecalc[cat] !== undefined) {
+            commRate = Number(ratesForRecalc[cat]);
           } else {
-            const firstVal = Object.values(categoryCommissions)[0];
+            const firstVal = Object.values(ratesForRecalc)[0];
             if (firstVal !== undefined) commRate = Number(firstVal);
           }
         }
@@ -231,7 +274,11 @@ export const updateSellerCommissionConfig = asyncHandler(async (req: Request, re
     },
   });
 
-  res.json({ message: "Commission configuration saved successfully", commissionConfig: config });
+  res.json({
+    message: "Commission configuration saved successfully",
+    commissionConfig: config,
+    isSpecialSeller: effectiveIsSpecial,
+  });
 });
 
 export const getSellerAgreementConfig = asyncHandler(async (req: Request, res: Response) => {

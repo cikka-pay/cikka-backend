@@ -2,6 +2,7 @@ import axios from "axios";
 import crypto from "crypto";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
+import { inferIndianStateFromPincode } from "./shipway.service";
 
 export interface CreateLinkedAccountDTO {
   sellerId: string;
@@ -120,8 +121,8 @@ export const razorpayRouteService = {
           registered: {
             street1: data.address?.line1 || "Shop 12",
             street2: "Main Market Road",
-            city: data.address?.city || "Mumbai",
-            state: data.address?.state || "MAHARASHTRA",
+            city: data.address?.city || "",
+            state: (data.address?.state || inferIndianStateFromPincode(data.address?.pincode, data.address?.city)).toUpperCase(),
             postal_code: data.address?.pincode || "400001",
             country: "IN",
           },
