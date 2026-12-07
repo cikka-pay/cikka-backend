@@ -174,6 +174,8 @@ async function resolveCatalogRedemptionPricing(productId: string): Promise<{
   isSpecialSeller: boolean;
   commRate: number;
   inStock: boolean;
+  stockQty: number;
+  isActive: boolean;
   productName: string;
 } | null> {
   const catalogItem = await prisma.product.findUnique({
@@ -226,8 +228,106 @@ async function resolveCatalogRedemptionPricing(productId: string): Promise<{
     isSpecialSeller,
     commRate,
     inStock: catalogItem.stockQty >= 1 && catalogItem.status === "ACTIVE",
+    stockQty: catalogItem.stockQty,
+    isActive: catalogItem.status === "ACTIVE",
     productName: catalogItem.name,
   };
+}
+
+interface RedemptionLineInput {
+  productId?: string;
+  product_id?: string;
+  variantId?: string;
+  variant_id?: string;
+  qty?: number;
+  quantity?: number;
+}
+
+/**
+ * Resolves authoritative price, CI points required, and stock availability
+ * across either `items[]` (multi-product cart redemption) or a single `productId`.
+ */
+async function resolveRedemptionCatalogTotals(opts: {
+  productId?: string;
+  items?: RedemptionLineInput[];
+  clientPoints?: number | string;
+  checkStock?: boolean;
+  defaultValue: number;
+  defaultPoints: number;
+}): Promise<
+  | { ok: true; productValue: number; pointsRequired: number }
+  | { ok: false; status: number; error: string; authoritative_points?: number }
+> {
+  const { productId, items, clientPoints, checkStock = false, defaultValue, defaultPoints } = opts;
+  const hasClientPts = clientPoints !== undefined && clientPoints !== null;
+  const numClientPts = hasClientPts ? Number(clientPoints) : 0;
+
+  if (Array.isArray(items) && items.length > 0) {
+    let totalAuthPrice = 0;
+    let totalAuthPoints = 0;
+    let resolvedAny = false;
+
+    for (const line of items) {
+      const pid = line?.productId || line?.product_id;
+      const qty = Math.max(1, Math.round(Number(line?.qty || line?.quantity || 1)));
+      if (!pid) continue;
+      const pricing = await resolveCatalogRedemptionPricing(String(pid));
+      if (pricing) {
+        if (checkStock && (!pricing.isActive || pricing.stockQty < qty)) {
+          return {
+            ok: false,
+            status: 400,
+            error: `Reward item "${pricing.productName}" is currently out of stock.`,
+          };
+        }
+        resolvedAny = true;
+        totalAuthPrice += pricing.authoritativePrice * qty;
+        totalAuthPoints += pricing.authoritativePoints * qty;
+      }
+    }
+
+    if (resolvedAny) {
+      if (hasClientPts && numClientPts < totalAuthPoints) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Points required cannot be less than catalog value (${totalAuthPoints} CI Points)`,
+          authoritative_points: totalAuthPoints,
+        };
+      }
+      return {
+        ok: true,
+        productValue: totalAuthPrice,
+        pointsRequired: Math.max(numClientPts || 0, totalAuthPoints),
+      };
+    }
+  } else if (productId) {
+    const pricing = await resolveCatalogRedemptionPricing(productId);
+    if (pricing) {
+      if (hasClientPts && numClientPts < pricing.authoritativePoints) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Points required cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
+          authoritative_points: pricing.authoritativePoints,
+        };
+      }
+      if (checkStock && !pricing.inStock) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Reward item "${pricing.productName}" is currently out of stock.`,
+        };
+      }
+      return {
+        ok: true,
+        productValue: pricing.authoritativePrice,
+        pointsRequired: Math.max(numClientPts || 0, pricing.authoritativePoints),
+      };
+    }
+  }
+
+  return { ok: true, productValue: defaultValue, pointsRequired: defaultPoints };
 }
 
 /**
@@ -260,67 +360,26 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
   const isExpress = Boolean(is_express || delivery_option === "express");
 
   // Catalog Price & Points Integrity: Verify against authoritative database catalog (single or multi-item)
-  const rawItems = Array.isArray(req.body.items) && req.body.items.length > 0 ? req.body.items : null;
-  if (rawItems) {
-    let totalAuthPrice = 0;
-    let totalAuthPoints = 0;
-    let resolvedAny = false;
-
-    for (const line of rawItems) {
-      const pid = line?.productId || line?.product_id;
-      const qty = Math.max(1, Math.round(Number(line?.qty || line?.quantity || 1)));
-      if (!pid) continue;
-      const pricing = await resolveCatalogRedemptionPricing(String(pid));
-      if (pricing) {
-        if (!pricing.inStock) {
-          res.status(400).json({
-            success: false,
-            error: `Reward item "${pricing.productName}" is currently out of stock.`,
-          });
-          return;
-        }
-        resolvedAny = true;
-        totalAuthPrice += pricing.authoritativePrice * qty;
-        totalAuthPoints += pricing.authoritativePoints * qty;
-      }
-    }
-
-    if (resolvedAny) {
-      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < totalAuthPoints) {
-        res.status(400).json({
-          success: false,
-          error: `Points required cannot be less than catalog value (${totalAuthPoints} CI Points)`,
-          authoritative_points: totalAuthPoints,
-        });
-        return;
-      }
-      numProductValue = totalAuthPrice;
-      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, totalAuthPoints);
-    }
-  } else if (productId) {
-    const pricing = await resolveCatalogRedemptionPricing(productId);
-    if (pricing) {
-      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < pricing.authoritativePoints) {
-        res.status(400).json({
-          success: false,
-          error: `Points required cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
-          authoritative_points: pricing.authoritativePoints,
-        });
-        return;
-      }
-
-      if (!pricing.inStock) {
-        res.status(400).json({
-          success: false,
-          error: `Reward item "${pricing.productName}" is currently out of stock.`,
-        });
-        return;
-      }
-
-      numProductValue = pricing.authoritativePrice;
-      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, pricing.authoritativePoints);
-    }
+  const pricingCheck = await resolveRedemptionCatalogTotals({
+    productId,
+    items: req.body.items,
+    clientPoints: clientPointsRequired,
+    checkStock: true,
+    defaultValue: numProductValue,
+    defaultPoints: numPointsRequired,
+  });
+  if (!pricingCheck.ok) {
+    res.status(pricingCheck.status).json({
+      success: false,
+      error: pricingCheck.error,
+      ...(pricingCheck.authoritative_points !== undefined
+        ? { authoritative_points: pricingCheck.authoritative_points }
+        : {}),
+    });
+    return;
   }
+  numProductValue = pricingCheck.productValue;
+  numPointsRequired = pricingCheck.pointsRequired;
 
   // Validate CI Points Balance against authenticated user wallet only
   const authUserId = (req as any).user?.id;
@@ -400,6 +459,9 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
 async function executeRedemptionFulfillment(params: {
   order_id: string;
   payment_id: string;
+  productId?: string;
+  variantId?: string;
+  items?: RedemptionLineInput[];
   product_name: string;
   product_value: number;
   points_burned: number;
@@ -418,6 +480,9 @@ async function executeRedemptionFulfillment(params: {
   const {
     order_id,
     payment_id,
+    productId: requestedProductIdParam,
+    variantId: requestedVariantIdParam,
+    items: requestedItemsParam,
     product_name = "Cikka Rewards Store Product",
     product_value = 1000,
     points_burned = 1000,
@@ -463,7 +528,6 @@ async function executeRedemptionFulfillment(params: {
   const randSuffix = Math.floor(100000 + Math.random() * 900000);
   const finalOrderId = `ORD-RW-${randSuffix}`;
   const redemptionId = `RDM-${randSuffix}`;
-  const generatedAwb = `AWB-${Math.floor(10000000 + Math.random() * 90000000)}`;
 
   // 2. Atomically Validate & Debit exact Y CI Points from UserWallet FIRST (Double-Entry Guard)
   let walletDebitResult: Awaited<ReturnType<typeof walletService.debitPoints>> | null = null;
@@ -484,65 +548,7 @@ async function executeRedemptionFulfillment(params: {
     );
   }
 
-  // 3. Resolve Seller & Product (use real Product.seller first, then seller's Shipway warehouse)
-  let seller: any = null;
-  let productId = "";
-  const requestedProductId = (params as any).productId ? String((params as any).productId) : "";
-  if (requestedProductId && !requestedProductId.startsWith("PRD-")) {
-    const dbProd = await prisma.product.findUnique({
-      where: { id: requestedProductId },
-      include: { seller: { include: { onboarding: true, commissionConfig: true } } },
-    });
-    if (dbProd?.seller) {
-      seller = dbProd.seller;
-      productId = dbProd.id;
-    }
-  }
-  if (!seller) {
-    seller = await findOrCreateSeller(pickup_pincode || "122008", "Rewards");
-  }
-  if (!seller) {
-    throw new Error("Failed to resolve seller for redemption pickup");
-  }
-  if (!productId) {
-    productId = await getOrCreateProductForSeller(seller.id, product_name, numProductValue, "Rewards");
-  }
-
-  // Ensure seller's real pickup address is registered in Shipway & resolve user's real delivery address
-  const [sellerWh, resolvedDelivery] = await Promise.all([
-    ensureSellerShipwayWarehouse(seller.id).catch(() => null),
-    resolveUserDeliveryAddress(resolvedUserId, params),
-  ]);
-  const effectivePickupPincode = sellerWh?.pickupPincode || pickup_pincode || "122008";
-  const effectiveWarehouseId = sellerWh?.warehouseId;
-  const effectiveDestPincode = resolvedDelivery.pincode || pincode;
-  const effectiveCity = resolvedDelivery.city || city;
-  const effectiveState = resolvedDelivery.state;
-  const effectiveDeliveryAddr = resolvedDelivery.deliveryAddress || delivery_address;
-  const effectiveCustomerName = resolvedDelivery.customerName || customer_name;
-  const effectiveCustomerPhone = resolvedDelivery.customerPhone || customer_phone;
-  const effectiveCustomerEmail = resolvedDelivery.customerEmail || customer_email;
-
-  // Select optimal carrier at order creation time
-  let selectedCarrierName = carrier_name || "";
-  let selectedCarrierId: string | undefined;
-  if (!selectedCarrierName && effectivePickupPincode && effectiveDestPincode) {
-    const optimal = await shipwayService
-      .selectOptimalCarrier(effectivePickupPincode, effectiveDestPincode, "prepaid", 0.5, is_express ? "express_24_48h" : "standard")
-      .catch(() => null);
-    if (optimal) {
-      selectedCarrierName = optimal.courier_name;
-      selectedCarrierId = String(optimal.carrier_id);
-    }
-  }
-  if (!selectedCarrierName) {
-    selectedCarrierName = is_express ? "Delhivery Express Air (24-48h)" : "Standard Express Delivery";
-  }
-
-  // Inventory Check & Atomic Decrement
-  const product = await prisma.product.findUnique({ where: { id: productId } });
-  if (!product || product.stockQty < 1 || product.status !== "ACTIVE") {
-    // Automatic Rollback of debited points if product went out of stock
+  const rollbackDebitedPoints = async () => {
     if (numPointsBurned > 0) {
       await walletService.creditPoints(
         resolvedUserId,
@@ -555,302 +561,494 @@ async function executeRedemptionFulfillment(params: {
         }
       ).catch(() => {});
     }
-    throw new Error(`Reward item "${product_name}" is currently out of stock.`);
+  };
+
+  // 3. Resolve all line items (single or multi-item) & their real sellers/products
+  const rawLineInputs: Array<{ productId: string; variantId: string | null; qty: number }> =
+    Array.isArray(requestedItemsParam) && requestedItemsParam.length > 0
+      ? requestedItemsParam
+          .map((l) => ({
+            productId: String(l?.productId || l?.product_id || "").trim(),
+            variantId: l?.variantId || l?.variant_id ? String(l.variantId || l.variant_id) : null,
+            qty: Math.max(1, Math.round(Number(l?.qty || l?.quantity || 1))),
+          }))
+          .filter((l) => Boolean(l.productId))
+      : requestedProductIdParam && !String(requestedProductIdParam).startsWith("PRD-")
+        ? [
+            {
+              productId: String(requestedProductIdParam).trim(),
+              variantId: requestedVariantIdParam ? String(requestedVariantIdParam) : null,
+              qty: 1,
+            },
+          ]
+        : [];
+
+  type ResolvedFulfillmentLine = {
+    productId: string;
+    variantId: string | null;
+    productName: string;
+    unitPrice: number;
+    qty: number;
+    lineTotal: number;
+    category: string;
+    isSpecial: boolean;
+    seller: any;
+  };
+
+  const resolvedLines: ResolvedFulfillmentLine[] = [];
+  for (const inputLine of rawLineInputs) {
+    const dbProd = await prisma.product.findUnique({
+      where: { id: inputLine.productId },
+      include: { seller: { include: { onboarding: true, commissionConfig: true } } },
+    });
+    if (dbProd) {
+      const resolvedSeller = dbProd.seller || (await findOrCreateSeller(pickup_pincode || "122008", "Rewards"));
+      if (!resolvedSeller) {
+        await rollbackDebitedPoints();
+        throw new Error("Failed to resolve seller for redemption pickup");
+      }
+      const uPrice = Number(dbProd.price) > 0 ? Number(dbProd.price) : numProductValue;
+      const pName = dbProd.name || product_name;
+      const bLower = String(dbProd.brandName || resolvedSeller.businessName || "").toLowerCase();
+      const nLower = String(pName || "").toLowerCase();
+      const isSpecial = Boolean(
+        resolvedSeller.isSpecialSeller ||
+          bLower.includes("aeraa") ||
+          bLower.includes("zara") ||
+          nLower.includes("aeraa") ||
+          nLower.includes("zara")
+      );
+      resolvedLines.push({
+        productId: dbProd.id,
+        variantId: inputLine.variantId,
+        productName: pName,
+        unitPrice: uPrice,
+        qty: inputLine.qty,
+        lineTotal: uPrice * inputLine.qty,
+        category: dbProd.category || category,
+        isSpecial,
+        seller: resolvedSeller,
+      });
+    }
   }
 
-  // Atomically decrement stock
-  await prisma.product.update({
-    where: { id: productId },
-    data: { stockQty: { decrement: 1 } },
-  });
+  // Fallback when no DB productId was passed (legacy / test-only calls)
+  if (resolvedLines.length === 0) {
+    const fallbackSeller = await findOrCreateSeller(pickup_pincode || "122008", "Rewards");
+    if (!fallbackSeller) {
+      await rollbackDebitedPoints();
+      throw new Error("Failed to resolve seller for redemption pickup");
+    }
+    const fallbackProdId = await getOrCreateProductForSeller(fallbackSeller.id, product_name, numProductValue, "Rewards");
+    resolvedLines.push({
+      productId: fallbackProdId,
+      variantId: requestedVariantIdParam || null,
+      productName: product_name,
+      unitPrice: numProductValue,
+      qty: 1,
+      lineTotal: numProductValue,
+      category,
+      isSpecial: isSpecialSellerOrder,
+      seller: fallbackSeller,
+    });
+  }
 
-  // 4. Calculate SLA & Create Order in Prisma DB (Linked to userId and redemptionId, PENDING packing)
+  // Verify stock for every product before decrementing, then decrement atomically
+  for (const line of resolvedLines) {
+    const prod = await prisma.product.findUnique({ where: { id: line.productId } });
+    if (!prod || prod.stockQty < line.qty || prod.status !== "ACTIVE") {
+      await rollbackDebitedPoints();
+      throw new Error(`Reward item "${line.productName}" is currently out of stock.`);
+    }
+  }
+
+  const decrementedLines: Array<{ productId: string; qty: number }> = [];
+  try {
+    for (const line of resolvedLines) {
+      await prisma.product.update({
+        where: { id: line.productId },
+        data: { stockQty: { decrement: line.qty } },
+      });
+      decrementedLines.push({ productId: line.productId, qty: line.qty });
+    }
+  } catch (stockErr) {
+    for (const d of decrementedLines) {
+      await prisma.product.update({
+        where: { id: d.productId },
+        data: { stockQty: { increment: d.qty } },
+      }).catch(() => {});
+    }
+    await rollbackDebitedPoints();
+    throw stockErr;
+  }
+
+  const resolvedDelivery = await resolveUserDeliveryAddress(resolvedUserId, params);
+  const effectiveDestPincode = resolvedDelivery.pincode || pincode;
+  const effectiveCity = resolvedDelivery.city || city;
+  const effectiveState = resolvedDelivery.state;
+  const effectiveDeliveryAddr = resolvedDelivery.deliveryAddress || delivery_address;
+  const effectiveCustomerName = resolvedDelivery.customerName || customer_name;
+  const effectiveCustomerPhone = resolvedDelivery.customerPhone || customer_phone;
+  const effectiveCustomerEmail = resolvedDelivery.customerEmail || customer_email;
+
   const rewardsSla = orderSlaService.calculateSlaDeadlines();
-  const dbOrder = await prisma.order.create({
-    data: {
-      sellerId: seller.id,
-      userId: resolvedUserId,
-      orderNumber: finalOrderId,
-      customerName: `${effectiveCustomerName} (${redemptionId})`,
-      customerEmail: effectiveCustomerEmail || null,
-      customerPhone: effectiveCustomerPhone || null,
-      customerCity: effectiveCity || null,
-      shippingAddress: effectiveDeliveryAddr || null,
-      pincode: effectiveDestPincode || null,
-      totalAmount: numProductValue,
-      status: OrderStatus.PENDING,
-      trackingNumber: null,
-      courier: selectedCarrierName,
-      packDeadline: rewardsSla.packDeadline,
-      cancellationDeadline: rewardsSla.cancellationDeadline,
-      items: {
-        create: [
+  const processedOrders: Array<{
+    order_number: string;
+    order_id: string;
+    seller_id: string;
+    product_id: string;
+    product_name: string;
+    quantity: number;
+    line_total: number;
+    net_seller_payout: number;
+    cikka_retained_earnings: number;
+    transfer_id?: string;
+    settlement_id: string;
+    hold_until: Date;
+    awb: string | null;
+    shipway_order_id: string;
+    shipway_shipment_id: string | null;
+    label_url: string | null;
+    courier: string;
+  }> = [];
+
+  for (let lineIdx = 0; lineIdx < resolvedLines.length; lineIdx++) {
+    const line = resolvedLines[lineIdx];
+    const seller = line.seller;
+    const itemOrderId = resolvedLines.length > 1 ? `${finalOrderId}-${lineIdx + 1}` : finalOrderId;
+
+    const sellerWh = await ensureSellerShipwayWarehouse(seller.id).catch(() => null);
+    const effectivePickupPincode = sellerWh?.pickupPincode || pickup_pincode || "122008";
+    const effectiveWarehouseId = sellerWh?.warehouseId;
+
+    let selectedCarrierName = carrier_name || "";
+    let selectedCarrierId: string | undefined;
+    if (!selectedCarrierName && effectivePickupPincode && effectiveDestPincode) {
+      const optimal = await shipwayService
+        .selectOptimalCarrier(
+          effectivePickupPincode,
+          effectiveDestPincode,
+          "prepaid",
+          0.5,
+          is_express ? "express_24_48h" : "standard"
+        )
+        .catch(() => null);
+      if (optimal) {
+        selectedCarrierName = optimal.courier_name;
+        selectedCarrierId = String(optimal.carrier_id);
+      }
+    }
+    if (!selectedCarrierName) {
+      selectedCarrierName = is_express ? "Delhivery Express Air (24-48h)" : "Standard Express Delivery";
+    }
+
+    const dbOrder = await prisma.order.create({
+      data: {
+        sellerId: seller.id,
+        userId: resolvedUserId,
+        orderNumber: itemOrderId,
+        customerName: `${effectiveCustomerName} (${redemptionId})`,
+        customerEmail: effectiveCustomerEmail || null,
+        customerPhone: effectiveCustomerPhone || null,
+        customerCity: effectiveCity || null,
+        shippingAddress: effectiveDeliveryAddr || null,
+        pincode: effectiveDestPincode || null,
+        totalAmount: line.lineTotal,
+        status: OrderStatus.PENDING,
+        trackingNumber: null,
+        courier: selectedCarrierName,
+        packDeadline: rewardsSla.packDeadline,
+        cancellationDeadline: rewardsSla.cancellationDeadline,
+        items: {
+          create: [
+            {
+              productId: line.productId,
+              quantity: line.qty,
+              unitPrice: line.unitPrice,
+              ...(line.variantId ? { variantId: line.variantId } : {}),
+            },
+          ],
+        },
+      },
+      include: { items: true },
+    });
+
+    console.log(
+      `[Rewards Store Order Created] #${itemOrderId} (${line.productName} × ${line.qty}) linked to Redemption #${redemptionId} -> Seller #${seller.id}`
+    );
+
+    const profile = await getSellerSettlementProfile(seller.id, line.category);
+    const resolvedIsSpecialSeller = Boolean(
+      line.isSpecial || seller.isSpecialSeller || profile.isSpecialSeller || profile.commissionRate >= 42
+    );
+    const resolvedCommRate = resolvedIsSpecialSeller
+      ? (profile.commissionRate >= 42 ? profile.commissionRate / 100 : RewardsCalcService.SPECIAL_SELLER_COMMISSION_RATE)
+      : profile.commissionRate / 100 || commRate;
+    const effectiveProfileConfig = {
+      ...profile.customConfig,
+      commissionRate: Number((resolvedCommRate * 100).toFixed(2)),
+    };
+    const breakdown = calculateSettlementBreakdown(
+      line.unitPrice,
+      effectiveProfileConfig,
+      line.qty,
+      {
+        isExpress: Boolean(is_express),
+        isSameBrandExpress: true,
+        isPrimarySubOrder: lineIdx === 0,
+      }
+    );
+    const netSellerPayout = breakdown.sellerNetSettlement;
+    const netPaise = Math.round(netSellerPayout * 100);
+
+    let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
+    if (!rzpAccountId) {
+      try {
+        const accRes = await razorpayRouteService.createLinkedAccount({
+          sellerId: seller.id,
+          businessName: seller.businessName || "Cikka Merchant Partner",
+          businessType: seller.onboarding?.businessType as any,
+          email: seller.email || "seller@cikka.club",
+          phone: seller.phone || "9876543210",
+          signatoryName: seller.onboarding?.signatoryName || undefined,
+          panNumber: seller.onboarding?.panNumber || undefined,
+          gstNumber: seller.onboarding?.gstNumber || undefined,
+          address: seller.onboarding?.pickupAddress as any,
+        });
+        if (accRes.accountId) {
+          rzpAccountId = accRes.accountId;
+        }
+      } catch (accErr: any) {
+        console.warn(`[Rewards Route Account Notice]: ${accErr.message}`);
+      }
+    }
+
+    let transferResult: any = null;
+    if (rzpAccountId && netPaise > 0) {
+      try {
+        transferResult = await razorpayRouteService.transferPaymentWithT7Hold({
+          paymentId: payment_id,
+          sellerAccountId: rzpAccountId,
+          amountInPaise: netPaise,
+          holdDays: profile.holdDays,
+          notes: {
+            orderNumber: itemOrderId,
+            redemptionNumber: redemptionId,
+            fundingSource: "CIKKA_REWARDS_TREASURY",
+            category: line.category,
+            productValue: String(line.lineTotal),
+            pointsBurned: String(numPointsBurned),
+            netPayable: String(netSellerPayout),
+            isExpress: String(is_express),
+          },
+        });
+      } catch (trfErr: any) {
+        console.warn(`[Rewards Route Transfer Warning]: ${trfErr.message}`);
+      }
+    }
+
+    const holdUntil = transferResult?.holdUntil || new Date(Date.now() + profile.holdDays * 86400000);
+    const settlement = await prisma.settlement.create({
+      data: {
+        sellerId: seller.id,
+        orderId: dbOrder.id,
+        orderNumber: itemOrderId,
+        periodStart: new Date(),
+        periodEnd: new Date(),
+        category: "Rewards Store Redemption",
+        grossSales: breakdown.grossProductValue,
+        basePrice: breakdown.baseProductValue,
+        gstOnSale: breakdown.productGst,
+        commissionRate: breakdown.commissionRate,
+        commissionAmount: breakdown.commission,
+        commissionTotal: breakdown.commissionTotal,
+        shippingFee: breakdown.shipping,
+        shippingTotal: breakdown.shippingTotal,
+        sellerPlatformFee: breakdown.sellerPlatformFee,
+        sellerPlatformTotal: breakdown.sellerPlatformTotal,
+        tdsAmount: breakdown.tds,
+        tcsAmount: breakdown.tcs,
+        statutoryTaxes: breakdown.tds + breakdown.tcs,
+        successFeeAmount: breakdown.successFee,
+        successFeeTotal: breakdown.successFeeTotal,
+        customerPlatformFee: breakdown.customerPlatformFee,
+        customerPlatformTotal: breakdown.customerPlatformTotal,
+        customerTotalPayment: lineIdx === 0 ? customerFeePaid : 0,
+        cikkaFeeRevenue: breakdown.cikkaFeeRevenue,
+        cikkaGstCollected: breakdown.cikkaGstCollected,
+        totalDeductions: breakdown.totalSellerDeductions,
+        netPayable: breakdown.sellerNetSettlement,
+        status: "PENDING",
+        transferStatus: transferResult?.onHold ? "ON_HOLD" : "SETTLED",
+        razorpayTransferId: transferResult?.transferId,
+        razorpayPaymentId: payment_id,
+        holdUntil,
+        payoutDate: holdUntil,
+        ledgerBreakdown: {
+          ...breakdown,
+          orderId: itemOrderId,
+          redemptionId,
+          customerPaymentId: payment_id,
+          fundingSource: "CIKKA_REWARDS_TREASURY",
+          pointsBurned: numPointsBurned,
+          customerFeePaid: lineIdx === 0 ? customerFeePaid : 0,
+          expressFee: lineIdx === 0 ? expressFee : 0,
+          isExpress: Boolean(is_express),
+          platformFeeDirectToCikka: lineIdx === 0 ? 11.79 : 0,
+          expressFeeDirectToCikka: lineIdx === 0 ? expressFee : 0,
+          redemptionSplit: RewardsCalcService.computeRedemptionSplit(line.lineTotal, resolvedCommRate),
+        } as any,
+      } as any,
+    });
+
+    await prisma.notification.create({
+      data: {
+        sellerId: seller.id,
+        type: NotificationType.ORDER,
+        title: `Rewards Store Order: #${itemOrderId}`,
+        body: `Prepaid by Cikka via CI Points Redemption (${redemptionId}) for ${line.productName} × ${line.qty}. Mode: ${
+          is_express ? "Express 2-Day" : "Standard"
+        }. Courier: ${selectedCarrierName}. Please pack order to generate shipping label.`,
+        metadata: {
+          orderNumber: itemOrderId,
+          redemptionNumber: redemptionId,
+          courier: selectedCarrierName,
+          isExpress: is_express,
+        },
+      },
+    }).catch(() => {});
+
+    const rewardsSellerPhone = seller.phone || (seller.onboarding as any)?.signatoryMobile;
+    const rewardsSellerBiz = seller.businessName || (seller.onboarding as any)?.businessName || "Seller Partner";
+    if (rewardsSellerPhone) {
+      metaWhatsAppService.sendNewOrderAlert({
+        sellerPhone: rewardsSellerPhone,
+        sellerName: rewardsSellerBiz,
+        orderNumber: itemOrderId,
+        quantity: line.qty,
+        productName: line.productName,
+        skuId: line.productId || "SKU-REWARDS",
+        packDeadlineFormatted: rewardsSla.packDeadlineFormatted,
+        cancellationDeadlineFormatted: rewardsSla.cancellationDeadlineFormatted,
+      }).then((waRes) => {
+        if (waRes.success && waRes.messageId) {
+          prisma.order.update({
+            where: { id: dbOrder.id },
+            data: {
+              whatsappNotifiedAt: new Date(),
+              whatsappMessageId: waRes.messageId,
+            },
+          }).catch(() => {});
+        }
+      }).catch((waErr: any) => {
+        console.warn(`[Meta WhatsApp Rewards Alert Warning]:`, waErr.message);
+      });
+    }
+
+    let rewardShipwayResult: Awaited<ReturnType<typeof shipwayService.pushOrderData>> | null = null;
+    try {
+      rewardShipwayResult = await shipwayService.pushOrderData({
+        order_id: itemOrderId,
+        order_status: "Pending",
+        shipment_status: "PLACED",
+        carrier_id: selectedCarrierId,
+        carrier_name: selectedCarrierName,
+        warehouse_id: effectiveWarehouseId,
+        return_warehouse_id: effectiveWarehouseId,
+        customer_name: effectiveCustomerName || "Cikka Rewards Member",
+        customer_email: effectiveCustomerEmail || "customer@cikka.club",
+        customer_phone: effectiveCustomerPhone || "",
+        delivery_address: effectiveDeliveryAddr || `${effectiveCity} ${effectiveDestPincode}`.trim(),
+        city: effectiveCity,
+        state: effectiveState,
+        pincode: effectiveDestPincode,
+        pickup_pincode: effectivePickupPincode,
+        shipping_mode: is_express ? "express_24_48h" : "standard",
+        total_amount: line.lineTotal,
+        products: [
           {
-            productId,
-            quantity: 1,
-            unitPrice: numProductValue,
+            product: line.productName || "Rewards Store Item",
+            price: line.unitPrice,
+            product_code: String(line.productId),
+            product_quantity: line.qty,
           },
         ],
-      },
-    },
-    include: { items: true },
-  });
-
-  console.log(
-    `[Rewards Store Order Created] #${finalOrderId} (${product_name}) linked to Redemption #${redemptionId} -> Seller #${seller.id}`
-  );
-
-  // 5. Calculate Deterministic Settlement Breakdown (Paid by Cikka Corporate Treasury)
-  const profile = await getSellerSettlementProfile(seller.id, category);
-  const resolvedIsSpecialSeller = Boolean(
-    isSpecialSellerOrder || seller.isSpecialSeller || profile.isSpecialSeller || profile.commissionRate >= 42
-  );
-  const resolvedCommRate = resolvedIsSpecialSeller
-    ? (profile.commissionRate >= 42 ? profile.commissionRate / 100 : RewardsCalcService.SPECIAL_SELLER_COMMISSION_RATE)
-    : profile.commissionRate / 100 || commRate;
-  const effectiveProfileConfig = {
-    ...profile.customConfig,
-    commissionRate: Number((resolvedCommRate * 100).toFixed(2)),
-  };
-  const breakdown = calculateSettlementBreakdown(
-    numProductValue,
-    effectiveProfileConfig,
-    1,
-    {
-      isExpress: Boolean(is_express),
-      isSameBrandExpress: true,
-      isPrimarySubOrder: true,
-    }
-  );
-  const netSellerPayout = breakdown.sellerNetSettlement;
-  const netPaise = Math.round(netSellerPayout * 100);
-
-  // 6. Resolve Seller Razorpay Linked Account
-  let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
-  if (!rzpAccountId) {
-    try {
-      const accRes = await razorpayRouteService.createLinkedAccount({
-        sellerId: seller.id,
-        businessName: seller.businessName || "Cikka Merchant Partner",
-        businessType: seller.onboarding?.businessType as any,
-        email: seller.email || "seller@cikka.club",
-        phone: seller.phone || "9876543210",
-        signatoryName: seller.onboarding?.signatoryName || undefined,
-        panNumber: seller.onboarding?.panNumber || undefined,
-        gstNumber: seller.onboarding?.gstNumber || undefined,
-        address: seller.onboarding?.pickupAddress as any,
       });
-      if (accRes.accountId) {
-        rzpAccountId = accRes.accountId;
+
+      if (
+        rewardShipwayResult &&
+        (rewardShipwayResult.awb_number ||
+          rewardShipwayResult.shipway_order_id ||
+          rewardShipwayResult.shipway_shipment_id ||
+          rewardShipwayResult.label_url ||
+          rewardShipwayResult.carrier_name)
+      ) {
+        await prisma.order.update({
+          where: { id: dbOrder.id },
+          data: {
+            ...(rewardShipwayResult.awb_number ? { trackingNumber: rewardShipwayResult.awb_number } : {}),
+            ...(rewardShipwayResult.carrier_name ? { courier: rewardShipwayResult.carrier_name } : {}),
+            ...(rewardShipwayResult.shipway_order_id ? { shipwayOrderId: rewardShipwayResult.shipway_order_id } : {}),
+            ...(rewardShipwayResult.shipway_shipment_id ? { shipwayShipmentId: rewardShipwayResult.shipway_shipment_id } : {}),
+            ...(rewardShipwayResult.label_url ? { shippingLabelUrl: rewardShipwayResult.label_url } : {}),
+          },
+        });
       }
-    } catch (accErr: any) {
-      console.warn(`[Rewards Route Account Notice]: ${accErr.message}`);
+    } catch (swErr: any) {
+      console.warn(`[Shipway Rewards Creation Notice] Order #${itemOrderId}: ${swErr.message}`);
     }
+
+    processedOrders.push({
+      order_number: itemOrderId,
+      order_id: dbOrder.id,
+      seller_id: seller.id,
+      product_id: line.productId,
+      product_name: line.productName,
+      quantity: line.qty,
+      line_total: line.lineTotal,
+      net_seller_payout: netSellerPayout,
+      cikka_retained_earnings: breakdown.cikkaFeeRevenue,
+      transfer_id: transferResult?.transferId,
+      settlement_id: settlement.id,
+      hold_until: holdUntil,
+      awb: rewardShipwayResult?.awb_number || null,
+      shipway_order_id: rewardShipwayResult?.shipway_order_id || itemOrderId,
+      shipway_shipment_id: rewardShipwayResult?.shipway_shipment_id || null,
+      label_url: rewardShipwayResult?.label_url || null,
+      courier: rewardShipwayResult?.carrier_name || selectedCarrierName,
+    });
   }
 
-  // 7. Cikka Corporate Funding Transfer via Razorpay Route with T+7 Hold
-  let transferResult: any = null;
-  if (rzpAccountId && netPaise > 0) {
-    try {
-      transferResult = await razorpayRouteService.transferPaymentWithT7Hold({
-        paymentId: payment_id,
-        sellerAccountId: rzpAccountId,
-        amountInPaise: netPaise,
-        holdDays: profile.holdDays,
-        notes: {
-          orderNumber: finalOrderId,
-          redemptionNumber: redemptionId,
-          fundingSource: "CIKKA_REWARDS_TREASURY",
-          category,
-          productValue: String(numProductValue),
-          pointsBurned: String(numPointsBurned),
-          netPayable: String(netSellerPayout),
-          isExpress: String(is_express),
-        },
-      });
-    } catch (trfErr: any) {
-      console.warn(`[Rewards Route Transfer Warning]: ${trfErr.message}`);
-    }
-  }
+  const primaryOrder = processedOrders[0];
+  const displayNotifTitle =
+    resolvedLines.length > 1
+      ? `${resolvedLines[0].productName} +${resolvedLines.length - 1} more`
+      : resolvedLines[0]?.productName || product_name;
 
-  // 8. Record Deterministic Settlement in Prisma (100% Cikka Retained Customer Fee Revenue)
-  const holdUntil = transferResult?.holdUntil || new Date(Date.now() + profile.holdDays * 86400000);
-
-  const settlement = await prisma.settlement.create({
-    data: {
-      sellerId: seller.id,
-      periodStart: new Date(),
-      periodEnd: new Date(),
-      category: "Rewards Store Redemption",
-      grossSales: breakdown.grossProductValue,
-      basePrice: breakdown.baseProductValue,
-      gstOnSale: breakdown.productGst,
-      commissionRate: breakdown.commissionRate,
-      commissionAmount: breakdown.commission,
-      commissionTotal: breakdown.commissionTotal,
-      shippingFee: breakdown.shipping,
-      shippingTotal: breakdown.shippingTotal,
-      sellerPlatformFee: breakdown.sellerPlatformFee,
-      sellerPlatformTotal: breakdown.sellerPlatformTotal,
-      tdsAmount: breakdown.tds,
-      tcsAmount: breakdown.tcs,
-      statutoryTaxes: breakdown.tds + breakdown.tcs,
-      successFeeAmount: breakdown.successFee,
-      successFeeTotal: breakdown.successFeeTotal,
-      customerPlatformFee: breakdown.customerPlatformFee,
-      customerPlatformTotal: breakdown.customerPlatformTotal,
-      customerTotalPayment: customerFeePaid,
-      cikkaFeeRevenue: breakdown.cikkaFeeRevenue,
-      cikkaGstCollected: breakdown.cikkaGstCollected,
-      totalDeductions: breakdown.totalSellerDeductions,
-      netPayable: breakdown.sellerNetSettlement,
-      status: "PENDING",
-      transferStatus: transferResult?.onHold ? "ON_HOLD" : "SETTLED",
-      razorpayTransferId: transferResult?.transferId,
-      razorpayPaymentId: payment_id,
-      holdUntil,
-      payoutDate: holdUntil,
-      ledgerBreakdown: {
-        ...breakdown,
-        orderId: finalOrderId,
-        redemptionId,
-        customerPaymentId: payment_id,
-        fundingSource: "CIKKA_REWARDS_TREASURY",
-        pointsBurned: numPointsBurned,
-        customerFeePaid,
-        expressFee,
-        isExpress: Boolean(is_express),
-        platformFeeDirectToCikka: 11.79,
-        expressFeeDirectToCikka: expressFee,
-        redemptionSplit: RewardsCalcService.computeRedemptionSplit(numProductValue, resolvedCommRate),
-      } as any,
-    } as any,
-  });
-
-  // 9. Emit Seller In-App Notifications
-  await prisma.notification.create({
-    data: {
-      sellerId: seller.id,
-      type: NotificationType.ORDER,
-      title: `Rewards Store Order: #${finalOrderId}`,
-      body: `Prepaid by Cikka via CI Points Redemption (${redemptionId}). Mode: ${
-        is_express ? "Express 2-Day" : "Standard"
-      }. Courier: ${carrier_name || "Shipway Partner"}. Please pack order to generate shipping label.`,
-      metadata: {
-        orderNumber: finalOrderId,
-        redemptionNumber: redemptionId,
-        courier: carrier_name,
-        isExpress: is_express,
-      },
-    },
-  }).catch(() => {});
-
-  if (resolvedUserId) {
+  if (resolvedUserId && primaryOrder) {
     await createUserNotificationSafely({
       userId: resolvedUserId,
       category: "orders",
-      title: product_name,
+      title: displayNotifTitle,
       body: `Reward order confirmed · ${numPointsBurned.toLocaleString("en-IN")} CI Points`,
       screen: "orders",
       params: {
-        highlightOrderId: dbOrder.id,
-        orderNumber: finalOrderId,
+        highlightOrderId: primaryOrder.order_id,
+        orderNumber: primaryOrder.order_number,
       },
       actionLabel: "Track Order",
       metadata: {
-        orderId: dbOrder.id,
-        orderNumber: finalOrderId,
-        productTitle: product_name,
+        orderId: primaryOrder.order_id,
+        orderNumber: primaryOrder.order_number,
+        productTitle: displayNotifTitle,
         redemptionId,
         pointsBurned: numPointsBurned,
       },
     });
   }
 
-  // 10. Automated Meta WhatsApp alert to seller
-  const rewardsSellerPhone = seller.phone || (seller.onboarding as any)?.signatoryMobile;
-  const rewardsSellerBiz = seller.businessName || (seller.onboarding as any)?.businessName || "Seller Partner";
-  if (rewardsSellerPhone) {
-    metaWhatsAppService.sendNewOrderAlert({
-      sellerPhone: rewardsSellerPhone,
-      sellerName: rewardsSellerBiz,
-      orderNumber: finalOrderId,
-      quantity: 1,
-      productName: product_name,
-      skuId: "SKU-REWARDS",
-      packDeadlineFormatted: rewardsSla.packDeadlineFormatted,
-      cancellationDeadlineFormatted: rewardsSla.cancellationDeadlineFormatted,
-    }).then((waRes) => {
-      if (waRes.success && waRes.messageId) {
-        prisma.order.update({
-          where: { id: dbOrder.id },
-          data: {
-            whatsappNotifiedAt: new Date(),
-            whatsappMessageId: waRes.messageId,
-          },
-        }).catch(() => {});
-      }
-    }).catch((waErr: any) => {
-      console.warn(`[Meta WhatsApp Rewards Alert Warning]:`, waErr.message);
-    });
-  }
-
-  // 10b. Push Rewards Store product order to Shipway LIVE API and persist Shipway IDs / AWB
-  let rewardShipwayResult: Awaited<ReturnType<typeof shipwayService.pushOrderData>> | null = null;
-  try {
-    rewardShipwayResult = await shipwayService.pushOrderData({
-      order_id: finalOrderId,
-      order_status: "Pending",
-      shipment_status: "PLACED",
-      carrier_id: selectedCarrierId,
-      carrier_name: selectedCarrierName,
-      warehouse_id: effectiveWarehouseId,
-      return_warehouse_id: effectiveWarehouseId,
-      customer_name: effectiveCustomerName || "Cikka Rewards Member",
-      customer_email: effectiveCustomerEmail || "customer@cikka.club",
-      customer_phone: effectiveCustomerPhone || "",
-      delivery_address: effectiveDeliveryAddr || `${effectiveCity} ${effectiveDestPincode}`.trim(),
-      city: effectiveCity,
-      state: effectiveState,
-      pincode: effectiveDestPincode,
-      pickup_pincode: effectivePickupPincode,
-      shipping_mode: is_express ? "express_24_48h" : "standard",
-      total_amount: numProductValue,
-      products: [
-        {
-          product: product_name || "Rewards Store Item",
-          price: numProductValue,
-          product_code: String(productId),
-          product_quantity: 1,
-        },
-      ],
-    });
-
-    if (
-      rewardShipwayResult &&
-      (rewardShipwayResult.awb_number ||
-        rewardShipwayResult.shipway_order_id ||
-        rewardShipwayResult.shipway_shipment_id ||
-        rewardShipwayResult.label_url ||
-        rewardShipwayResult.carrier_name)
-    ) {
-      await prisma.order.update({
-        where: { id: dbOrder.id },
-        data: {
-          ...(rewardShipwayResult.awb_number ? { trackingNumber: rewardShipwayResult.awb_number } : {}),
-          ...(rewardShipwayResult.carrier_name ? { courier: rewardShipwayResult.carrier_name } : {}),
-          ...(rewardShipwayResult.shipway_order_id ? { shipwayOrderId: rewardShipwayResult.shipway_order_id } : {}),
-          ...(rewardShipwayResult.shipway_shipment_id ? { shipwayShipmentId: rewardShipwayResult.shipway_shipment_id } : {}),
-          ...(rewardShipwayResult.label_url ? { shippingLabelUrl: rewardShipwayResult.label_url } : {}),
-        },
-      });
-    }
-  } catch (swErr: any) {
-    console.warn(`[Shipway Rewards Creation Notice] Order #${finalOrderId}: ${swErr.message}`);
-  }
-
   return {
-    order_id: finalOrderId,
+    order_id: primaryOrder.order_number,
     redemption_id: redemptionId,
     customer_payment_id: payment_id,
     customer_fee_paid: customerFeePaid,
@@ -859,17 +1057,18 @@ async function executeRedemptionFulfillment(params: {
     is_express: Boolean(is_express),
     cashback_earned: 0,
     points_earned: 0,
-    net_seller_payout: netSellerPayout,
-    cikka_retained_earnings: breakdown.cikkaFeeRevenue,
-    transfer_id: transferResult?.transferId,
-    settlement_id: settlement.id,
-    hold_until: holdUntil,
-    awb: rewardShipwayResult?.awb_number || null,
-    shipway_order_id: rewardShipwayResult?.shipway_order_id || finalOrderId,
-    shipway_shipment_id: rewardShipwayResult?.shipway_shipment_id || null,
-    label_url: rewardShipwayResult?.label_url || null,
-    courier: rewardShipwayResult?.carrier_name || carrier_name,
-    tracking_url: `/api/shipway/tracking/${finalOrderId}`,
+    net_seller_payout: processedOrders.reduce((s, o) => s + o.net_seller_payout, 0),
+    cikka_retained_earnings: processedOrders.reduce((s, o) => s + o.cikka_retained_earnings, 0),
+    transfer_id: primaryOrder.transfer_id,
+    settlement_id: primaryOrder.settlement_id,
+    hold_until: primaryOrder.hold_until,
+    awb: primaryOrder.awb,
+    shipway_order_id: primaryOrder.shipway_order_id,
+    shipway_shipment_id: primaryOrder.shipway_shipment_id,
+    label_url: primaryOrder.label_url,
+    courier: primaryOrder.courier,
+    tracking_url: `/api/shipway/tracking/${primaryOrder.order_number}`,
+    orders: processedOrders,
     wallet: walletDebitResult
       ? {
           balance_after_points: walletDebitResult.balanceAfterPoints,
@@ -890,6 +1089,8 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
     razorpay_payment_id,
     razorpay_signature,
     productId,
+    variantId,
+    items,
     product_name,
     product_value,
     points_burned,
@@ -930,35 +1131,38 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
     return;
   }
 
-  let finalProductValue = Number(product_value) || 1000;
-  let finalPointsBurned =
+  const defaultValue = Number(product_value) || 1000;
+  const defaultPoints =
     Number(points_burned) ||
-    RewardsCalcService.calculateRewardProductPointsRequired(finalProductValue);
+    RewardsCalcService.calculateRewardProductPointsRequired(defaultValue);
 
-  // Catalog validation
-  if (productId) {
-    const pricing = await resolveCatalogRedemptionPricing(productId);
-    if (pricing) {
-      if (points_burned !== undefined && Number(points_burned) < pricing.authoritativePoints) {
-        res.status(400).json({
-          success: false,
-          verified: false,
-          error: `Points burned cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
-        });
-        return;
-      }
-      finalProductValue = pricing.authoritativePrice;
-      finalPointsBurned = pricing.authoritativePoints;
-    }
+  const pricingCheck = await resolveRedemptionCatalogTotals({
+    productId,
+    items,
+    clientPoints: points_burned,
+    checkStock: false,
+    defaultValue,
+    defaultPoints,
+  });
+  if (!pricingCheck.ok) {
+    res.status(pricingCheck.status).json({
+      success: false,
+      verified: false,
+      error: pricingCheck.error,
+    });
+    return;
   }
 
   try {
     const result = await executeRedemptionFulfillment({
       order_id: razorpay_order_id,
       payment_id: razorpay_payment_id,
+      productId,
+      variantId,
+      items,
       product_name,
-      product_value: finalProductValue,
-      points_burned: finalPointsBurned,
+      product_value: pricingCheck.productValue,
+      points_burned: pricingCheck.pointsRequired,
       customer_name,
       customer_email,
       customer_phone,
@@ -1025,20 +1229,23 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
     RewardsCalcService.calculateRewardProductPointsRequired(numProductValue);
   const isExpress = Boolean(is_express || delivery_option === "express");
 
-  if (productId) {
-    const pricing = await resolveCatalogRedemptionPricing(productId);
-    if (pricing) {
-      if (clientPointsRequired !== undefined && Number(clientPointsRequired) < pricing.authoritativePoints) {
-        res.status(400).json({
-          success: false,
-          error: `Points required cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
-        });
-        return;
-      }
-      numProductValue = pricing.authoritativePrice;
-      numPointsRequired = Math.max(Number(clientPointsRequired) || 0, pricing.authoritativePoints);
-    }
+  const pricingCheck = await resolveRedemptionCatalogTotals({
+    productId,
+    items: req.body.items,
+    clientPoints: clientPointsRequired,
+    checkStock: false,
+    defaultValue: numProductValue,
+    defaultPoints: numPointsRequired,
+  });
+  if (!pricingCheck.ok) {
+    res.status(pricingCheck.status).json({
+      success: false,
+      error: pricingCheck.error,
+    });
+    return;
   }
+  numProductValue = pricingCheck.productValue;
+  numPointsRequired = pricingCheck.pointsRequired;
 
   // Validate CI Points Balance against authenticated user wallet only
   const authUserId = (req as any).user?.id;
@@ -1141,6 +1348,8 @@ export const verifyCardOtpForRewards = asyncHandler(async (req: Request, res: Re
     payment_id,
     otp,
     productId,
+    variantId,
+    items,
     product_name,
     product_value,
     points_burned,
@@ -1205,34 +1414,38 @@ export const verifyCardOtpForRewards = asyncHandler(async (req: Request, res: Re
     }
   }
 
-  let finalProductValue = Number(product_value) || 1000;
-  let finalPointsBurned =
+  const defaultValue = Number(product_value) || 1000;
+  const defaultPoints =
     Number(points_burned) ||
-    RewardsCalcService.calculateRewardProductPointsRequired(finalProductValue);
+    RewardsCalcService.calculateRewardProductPointsRequired(defaultValue);
 
-  if (productId) {
-    const pricing = await resolveCatalogRedemptionPricing(productId);
-    if (pricing) {
-      if (points_burned !== undefined && Number(points_burned) < pricing.authoritativePoints) {
-        res.status(400).json({
-          success: false,
-          verified: false,
-          error: `Points burned cannot be less than catalog value (${pricing.authoritativePoints} CI Points)`,
-        });
-        return;
-      }
-      finalProductValue = pricing.authoritativePrice;
-      finalPointsBurned = pricing.authoritativePoints;
-    }
+  const pricingCheck = await resolveRedemptionCatalogTotals({
+    productId,
+    items,
+    clientPoints: points_burned,
+    checkStock: false,
+    defaultValue,
+    defaultPoints,
+  });
+  if (!pricingCheck.ok) {
+    res.status(pricingCheck.status).json({
+      success: false,
+      verified: false,
+      error: pricingCheck.error,
+    });
+    return;
   }
 
   try {
     const result = await executeRedemptionFulfillment({
       order_id,
       payment_id,
+      productId,
+      variantId,
+      items,
       product_name,
-      product_value: finalProductValue,
-      points_burned: finalPointsBurned,
+      product_value: pricingCheck.productValue,
+      points_burned: pricingCheck.pointsRequired,
       customer_name,
       customer_email,
       customer_phone,
