@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
-import { getBillpayHistoryItem, listBillpayHistory } from "../services/billpayHistory.service";
+import { getBillpayBySession, getBillpayHistoryItem, listBillpayHistory } from "../services/billpayHistory.service";
 
 // GET /api/bbps/history — last 50 bill payments of the caller
 export const getBillpayHistory = asyncHandler(async (req: Request, res: Response) => {
@@ -26,4 +26,22 @@ export const getBillpayHistoryById = asyncHandler(async (req: Request, res: Resp
     return;
   }
   res.status(200).json({ success: true, payment: item });
+});
+
+// GET /api/bbps/session/:sessionId/status — webhook-recorded status of the caller's payment in
+// that Setu session. `payment: null` while the webhook hasn't arrived yet (app keeps waiting).
+export const getBillpaySessionStatus = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+  const sessionId = String(req.params.sessionId || "").trim();
+  if (!sessionId || sessionId.length > 128) {
+    res.status(400).json({ success: false, error: "Invalid sessionId" });
+    return;
+  }
+  const payment = await getBillpayBySession(userId, sessionId);
+  res.set("Cache-Control", "no-store");
+  res.status(200).json({ success: true, payment });
 });

@@ -9,6 +9,60 @@ import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { OrderStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
+import { RewardsCalcService } from "../services/rewardsCalc.service";
+import { config } from "../config/env";
+
+/**
+ * Server-authoritative redemption terms: value from the Product table, points at
+ * 6 CI Points = ₹1. Client-supplied productValue / pointsRequired are ignored.
+ */
+async function priceRedemption(productId: string | undefined) {
+  if (!productId) throw new Error("productId is required");
+  const product = await prisma.product.findUnique({
+    where: { id: String(productId) },
+    select: { id: true, name: true, price: true },
+  });
+  if (!product) throw new Error("Reward product not found");
+  const value = Number(product.price);
+  if (!(value > 0)) throw new Error("Reward product has no valid price");
+  return {
+    productId: product.id,
+    name: product.name,
+    value,
+    points: RewardsCalcService.calculateCouponPointsRequired(value),
+  };
+}
+
+/**
+ * Confirm-time checks shared by confirm-redemption and the card-OTP flow.
+ * Production: the payment must be real (captured/authorized, INR, this order), cover the
+ * fee, and the order's server-set notes must belong to this user and product.
+ * Returns the server-priced terms.
+ */
+async function resolveConfirmedRedemption(
+  req: Request,
+  orderId: string,
+  paymentId: string,
+  isExpress: boolean
+) {
+  const productId = req.body?.product_id || req.body?.productId;
+  const terms = await priceRedemption(productId);
+  if (config.isProduction) {
+    const verified = await razorpayService.fetchVerifiedPayment(orderId, paymentId);
+    if (!verified) throw new Error("Payment not confirmed");
+    if (verified.amountPaise < redemptionFeePaise(isExpress)) throw new Error("Platform fee not fully paid");
+    const notes = await razorpayService.fetchOrderNotes(orderId);
+    if (notes.user_id !== req.user!.id || notes.product_id !== terms.productId) {
+      throw new Error("Payment does not match this redemption");
+    }
+  }
+  return terms;
+}
+
+/** Fee the customer must pay for a redemption, in paise. */
+function redemptionFeePaise(isExpress: boolean): number {
+  return Math.round(Number((11.79 + (isExpress ? 50 : 0)).toFixed(2)) * 100);
+}
 
 /**
  * Helper to match or create a seller for a given pickup pincode
@@ -106,24 +160,13 @@ async function getOrCreateProductForSeller(
  * Returns the current authenticated or looked-up user's CI Points balance and wallet balance.
  */
 export const getUserRewardBalance = asyncHandler(async (req: Request, res: Response) => {
-  const phone = (req.query.phone as string) || (req as any).user?.phone || "9876543210";
-  const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
-
-  const user = await prisma.user.findFirst({
-    where: {
-      OR: [
-        { phone: { contains: cleanPhone } },
-        { phone: phone },
-      ],
-    },
-  });
-
-  const ciPoints = user?.ciPoints ?? 100000;
-  const cashbackBalance = Number(user?.cashbackBalance ?? 0);
+  // Authenticated user's real wallet only (never a ?phone= lookup or a default balance).
+  const balance = await walletService.getBalance(req.user!.id);
+  const ciPoints = balance.ciPoints;
+  const cashbackBalance = balance.cashRupees;
 
   res.status(200).json({
     success: true,
-    phone,
     ci_points: ciPoints,
     cashback_balance: cashbackBalance,
   });
@@ -150,23 +193,22 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     delivery_option,
   } = req.body;
 
-  const numProductValue = Number(productValue) || 1000;
-  const numPointsRequired = Number(pointsRequired) || numProductValue;
   const isExpress = Boolean(is_express || delivery_option === "express");
+  void productValue; void pointsRequired; void customerPhone; // client values are not trusted
 
-  // Validate CI Points Balance: If user balance X < required points Y, return strict error
-  const cleanPhone = String(customerPhone || "").replace(/\D/g, "").slice(-10);
-  if (cleanPhone) {
-    const user = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { phone: { contains: cleanPhone } },
-          { phone: String(customerPhone) },
-        ],
-      },
-    });
+  let terms: Awaited<ReturnType<typeof priceRedemption>>;
+  try {
+    terms = await priceRedemption(productId);
+  } catch (e: any) {
+    res.status(400).json({ success: false, error: e?.message || "Invalid reward product" });
+    return;
+  }
+  const numProductValue = terms.value;
+  const numPointsRequired = terms.points;
 
-    const userBalance = user?.ciPoints ?? 100000;
+  // Validate CI Points balance against the authenticated user's real wallet
+  {
+    const userBalance = (await walletService.getBalance(req.user!.id)).ciPoints;
     if (userBalance < numPointsRequired) {
       res.status(400).json({
         success: false,
@@ -193,7 +235,9 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     receipt,
     notes: {
       type: isExpress ? "REWARDS_STORE_PLATFORM_AND_EXPRESS_FEE" : "REWARDS_STORE_PLATFORM_FEE",
-      product_name: String(productName).slice(0, 40),
+      product_name: String(terms.name || productName).slice(0, 40),
+      product_id: terms.productId,
+      user_id: req.user!.id,
       product_value: String(numProductValue),
       points_required: String(numPointsRequired),
       customer_name: customerName || "Cikka Member",
@@ -272,36 +316,24 @@ async function executeRedemptionFulfillment(params: {
   const expressFee = is_express ? 50.0 : 0.0;
   const customerFeePaid = Number((11.79 + expressFee).toFixed(2));
 
-  // 1. Validate & Deduct exact Y CI Points from User
-  const cleanPhone = String(customer_phone || "").replace(/\D/g, "").slice(-10);
-  let user = cleanPhone
-    ? await prisma.user.findFirst({
-        where: {
-          OR: [
-            { phone: { contains: cleanPhone } },
-            { phone: String(customer_phone) },
-          ],
-        },
-      })
-    : null;
-
-  const currentPoints = user?.ciPoints ?? 100000;
-  if (currentPoints < numPointsBurned) {
-    throw new Error("points doesnt match the require CI points");
+  // 1. Debit CI Points from the authenticated user's ledger BEFORE fulfilment (fail closed).
+  //    Idempotency is keyed by the Razorpay order, so replaying confirm with the same
+  //    payment can never create a second order or burn/charge twice.
+  if (!authenticatedUserId) {
+    throw new Error("Authentication required");
   }
-
-  if (user) {
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        ciPoints: { decrement: numPointsBurned },
-      },
-    });
-    console.log(
-      `[CI Points Deducted] User #${user.id} (${cleanPhone}) burned EXACT ${numPointsBurned} CI Points. New Balance: ${
-        currentPoints - numPointsBurned
-      }`
-    );
+  const walletDebitResult = await walletService.debitPoints(
+    authenticatedUserId,
+    numPointsBurned,
+    WalletTxType.REDEEM_REWARD,
+    {
+      razorpayPaymentId: payment_id,
+      description: `Rewards Store redemption: ${product_name}`,
+      idempotencyKey: `REDEEM_REWARD:${order_id}`,
+    }
+  );
+  if (walletDebitResult.duplicate) {
+    throw new Error("This redemption has already been processed");
   }
 
   // 2. Generate Primary Identifiers
@@ -453,29 +485,7 @@ async function executeRedemptionFulfillment(params: {
     } as any,
   });
 
-  // 8b. Atomically debit CI Points from server-side ledger (double-entry)
-  //     Tied to redemptionId so this can never be applied twice even if the
-  //     client retries the confirm endpoint.
-  let walletDebitResult: Awaited<ReturnType<typeof walletService.debitPoints>> | null = null;
-  if (authenticatedUserId && numPointsBurned > 0) {
-    try {
-      walletDebitResult = await walletService.debitPoints(
-        authenticatedUserId,
-        numPointsBurned,
-        WalletTxType.REDEEM_REWARD,
-        {
-          redemptionId,
-          razorpayPaymentId: payment_id,
-          description: `Rewards Store redemption: ${product_name}`,
-          idempotencyKey: `REDEEM_REWARD:${redemptionId}`,
-        }
-      );
-    } catch (walletErr: any) {
-      // Log but don't fail the response — settlement is already recorded.
-      // The ledger entry will simply be missing; ops can reconcile manually.
-      console.warn(`[Rewards Wallet Debit Warning]: ${walletErr.message}`);
-    }
-  }
+  // 8b. CI Points were already debited atomically in step 1 (idempotent per Razorpay order).
 
   // 9. Emit Seller In-App Notifications
   await prisma.notification.create({
@@ -574,12 +584,15 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
   }
 
   try {
+    const isExpressConfirm = Boolean(is_express || req.body.delivery_option === "express");
+    const terms = await resolveConfirmedRedemption(req, razorpay_order_id, razorpay_payment_id, isExpressConfirm);
+    void product_value; void points_burned; // client values are not trusted
     const result = await executeRedemptionFulfillment({
       order_id: razorpay_order_id,
       payment_id: razorpay_payment_id,
-      product_name,
-      product_value,
-      points_burned,
+      product_name: terms.name || product_name,
+      product_value: terms.value,
+      points_burned: terms.points,
       customer_name,
       customer_email,
       customer_phone,
@@ -589,8 +602,8 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
       pickup_pincode,
       carrier_name,
       category,
-      is_express: Boolean(is_express || req.body.delivery_option === "express"),
-      authenticatedUserId: (req as any).user?.id ?? null,
+      is_express: isExpressConfirm,
+      authenticatedUserId: req.user!.id,
     });
 
     res.status(200).json({
@@ -616,6 +629,15 @@ export const confirmRedemption = asyncHandler(async (req: Request, res: Response
  * Dispatches Bank 3DS OTP challenge.
  */
 export const payWithCardForRewards = asyncHandler(async (req: Request, res: Response) => {
+  // Simulated 3DS flow with fabricated order/payment ids — no real charge. Disabled in
+  // production; use initiate-redemption + Razorpay Checkout + confirm-redemption.
+  if (config.isProduction) {
+    res.status(501).json({
+      success: false,
+      error: "Card OTP redemption is disabled in production. Use /api/rewards/initiate-redemption.",
+    });
+    return;
+  }
   const {
     card_id,
     token_id,
@@ -637,22 +659,21 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
     return;
   }
 
-  const numPointsRequired = Number(points_required) || 1000;
   const isExpress = Boolean(is_express || delivery_option === "express");
+  void points_required; void product_value; // client values are not trusted
 
-  // Validate CI Points Balance
-  const cleanPhone = String(customer_phone || "").replace(/\D/g, "").slice(-10);
-  if (cleanPhone) {
-    const user = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { phone: { contains: cleanPhone } },
-          { phone: String(customer_phone) },
-        ],
-      },
-    });
+  let cardTerms: Awaited<ReturnType<typeof priceRedemption>>;
+  try {
+    cardTerms = await priceRedemption(req.body?.product_id || req.body?.productId);
+  } catch (e: any) {
+    res.status(400).json({ success: false, error: e?.message || "Invalid reward product" });
+    return;
+  }
+  const numPointsRequired = cardTerms.points;
 
-    const userBalance = user?.ciPoints ?? 100000;
+  // Validate CI Points balance against the authenticated user's real wallet
+  {
+    const userBalance = (await walletService.getBalance(req.user!.id)).ciPoints;
     if (userBalance < numPointsRequired) {
       res.status(400).json({
         success: false,
@@ -774,12 +795,16 @@ export const verifyCardOtpForRewards = asyncHandler(async (req: Request, res: Re
   }
 
   try {
+    // Production: requires a real Razorpay payment bound to this user + product.
+    const isExpressOtp = Boolean(is_express || delivery_option === "express");
+    const otpTerms = await resolveConfirmedRedemption(req, order_id, payment_id, isExpressOtp);
+    void product_value; void points_burned; // client values are not trusted
     const result = await executeRedemptionFulfillment({
       order_id,
       payment_id,
-      product_name,
-      product_value,
-      points_burned,
+      product_name: otpTerms.name || product_name,
+      product_value: otpTerms.value,
+      points_burned: otpTerms.points,
       customer_name,
       customer_email,
       customer_phone,
@@ -789,8 +814,8 @@ export const verifyCardOtpForRewards = asyncHandler(async (req: Request, res: Re
       pickup_pincode,
       carrier_name,
       category,
-      is_express: Boolean(is_express || delivery_option === "express"),
-      authenticatedUserId: (req as any).user?.id ?? null,
+      is_express: isExpressOtp,
+      authenticatedUserId: req.user!.id,
     });
 
     res.status(200).json({

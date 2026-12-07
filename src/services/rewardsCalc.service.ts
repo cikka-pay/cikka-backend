@@ -57,6 +57,16 @@ export interface CouponRewardResult {
 }
 
 export class RewardsCalcService {
+  /** INVARIANT (AGENTS.md): 6 CI Points = ₹1. Never change. */
+  static readonly CI_POINTS_PER_RUPEE = 6;
+  static readonly COUPON_CI_POINTS_PER_RUPEE = 6;
+
+  /** CI Points needed to redeem an item/coupon worth `rupees` (₹100 → 600 pts). */
+  static calculateCouponPointsRequired(rupees: number): number {
+    const r = Math.max(0, Number(rupees) || 0);
+    return Math.round(r * RewardsCalcService.COUPON_CI_POINTS_PER_RUPEE);
+  }
+
   /**
    * 1. CIKKA MALL PRODUCT PURCHASE
    * New Tiered Cashback Rules:
@@ -223,11 +233,11 @@ export class RewardsCalcService {
     isExpress: boolean = false
   ): RewardsStoreRedemptionResult {
     const val = Math.max(0, Number(productValue) || 1000);
-    // Standard conversion: 1 CI Point = ₹1 face value (unless custom specified)
+    // Standard conversion: 6 CI Points = ₹1 (AGENTS.md invariant) unless custom specified
     const pointsBurned =
       customPointsRequired !== undefined && customPointsRequired > 0
         ? Number(customPointsRequired)
-        : val;
+        : RewardsCalcService.calculateCouponPointsRequired(val);
 
     const customerPlatformFee = 9.99;
     const customerPlatformFeeGst = 1.8;

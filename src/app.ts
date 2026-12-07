@@ -53,8 +53,21 @@ if (!fs.existsSync(tmpUploadsDir)) {
     fs.mkdirSync(tmpUploadsDir, { recursive: true });
   } catch {}
 }
-app.use("/uploads", express.static(tmpUploadsDir));
-app.use("/uploads", express.static(path.resolve(process.cwd(), "uploads")));
+// Only public image folders are served; every response is locked down so an uploaded
+// file can never execute as HTML/script on the API origin.
+const PUBLIC_UPLOAD_FOLDERS = new Set(["images", "products", "logos", "avatars"]);
+app.use("/uploads", (req, res, next) => {
+  const first = req.path.replace(/^\/+/, "").split("/")[0];
+  if (!PUBLIC_UPLOAD_FOLDERS.has(first) || /\.svg$/i.test(req.path)) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+  next();
+});
+app.use("/uploads", express.static(tmpUploadsDir, { dotfiles: "deny", index: false }));
+app.use("/uploads", express.static(path.resolve(process.cwd(), "uploads"), { dotfiles: "deny", index: false }));
 
 // API v1 routes
 app.use("/api", routes);

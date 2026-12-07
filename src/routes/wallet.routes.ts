@@ -3,8 +3,6 @@ import { requireUserAuth } from "../middleware/auth.middleware";
 import {
   getWalletBalance,
   getWalletLedger,
-  earnPoints,
-  earnCashback,
   withdrawFunds,
 } from "../controllers/wallet.controller";
 
@@ -19,11 +17,9 @@ router.get("/balance", getWalletBalance);
 // GET  /api/wallet/ledger        — paginated transaction history
 router.get("/ledger", getWalletLedger);
 
-// POST /api/wallet/earn-points   — credit CI Points for a purchase/event
-router.post("/earn-points", earnPoints);
-
-// POST /api/wallet/earn-cashback — credit ₹5 (or any) cashback in paise
-router.post("/earn-cashback", earnCashback);
+// NOTE: earn-points / earn-cashback were removed from the user API — a client must never
+// choose how many points/cash it is credited. Credits come only from server-side events
+// (Setu BBPS webhook, verified Razorpay purchases via the reward.credit job).
 
 // POST /api/wallet/withdraw      — withdraw cashback or CI points atomically
 router.post("/withdraw", withdrawFunds);

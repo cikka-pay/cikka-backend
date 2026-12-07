@@ -107,6 +107,43 @@ export const razorpayService = {
   },
 
   /**
+   * Server-authoritative payment check: fetch the payment from Razorpay and confirm it
+   * belongs to the order, is in INR, and was actually authorized/captured.
+   * Returns the amount really paid (paise). Never trust a client-supplied amount.
+   * Returns null only for non-production dev/mock ids (same gate as the signature mock).
+   */
+  async fetchVerifiedPayment(
+    razorpay_order_id: string,
+    razorpay_payment_id: string
+  ): Promise<{ amountPaise: number; status: string } | null> {
+    if (
+      !config.isProduction &&
+      (razorpay_order_id.startsWith("order_dev_") || razorpay_payment_id.startsWith("pay_dev_"))
+    ) {
+      return null;
+    }
+    const { client } = getRazorpayClient();
+    const payment: any = await client.payments.fetch(razorpay_payment_id);
+    if (!payment || payment.order_id !== razorpay_order_id) {
+      throw new Error("Payment does not belong to this order");
+    }
+    if (String(payment.currency).toUpperCase() !== "INR") {
+      throw new Error("Unsupported payment currency");
+    }
+    if (payment.status !== "captured" && payment.status !== "authorized") {
+      throw new Error(`Payment not completed (status: ${payment.status})`);
+    }
+    return { amountPaise: Number(payment.amount), status: String(payment.status) };
+  },
+
+  /** Server-set notes of a Razorpay order (used to bind a payment to its redemption terms). */
+  async fetchOrderNotes(razorpay_order_id: string): Promise<Record<string, string>> {
+    const { client } = getRazorpayClient();
+    const order: any = await client.orders.fetch(razorpay_order_id);
+    return (order?.notes || {}) as Record<string, string>;
+  },
+
+  /**
    * Generate an Authentic Razorpay Payment Signature
    * Algorithm: HMAC-SHA256(order_id + "|" + payment_id, KEY_SECRET)
    */

@@ -181,6 +181,17 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
+  // Server-authoritative amount: what Razorpay actually captured, not the request body.
+  let paidAmountPaise: number | undefined;
+  try {
+    const verified = await razorpayService.fetchVerifiedPayment(razorpay_order_id, razorpay_payment_id);
+    paidAmountPaise = verified ? verified.amountPaise : undefined;
+  } catch (e: any) {
+    res.status(400).json({ success: false, verified: false, error: e?.message || "Payment verification failed" });
+    return;
+  }
+  const authoritativeAmount = paidAmountPaise ?? amount; // body amount only in non-prod dev mocks
+
   const processedOrders = await executeOrderFulfillmentPipeline({
     razorpay_order_id,
     razorpay_payment_id,
@@ -190,7 +201,8 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode: req.body.pincode,
     city: req.body.city,
-    amount,
+    amount: authoritativeAmount,
+    paidAmountPaise,
     items: req.body.items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
     originPincode: req.body.originPincode,
@@ -198,8 +210,10 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     is_express: req.body.is_express || req.body.delivery_option === "express",
   });
 
-  // Calculate earned Rewards for Cikka Mall Purchase (Cashback & CI Points)
-  const totalRupees = Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0;
+  // Calculate earned Rewards for Cikka Mall Purchase (Cashback & CI Points) from the paid amount
+  const totalRupees = paidAmountPaise !== undefined
+    ? paidAmountPaise / 100
+    : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
 
@@ -264,6 +278,8 @@ export interface OrderFulfillmentParams {
   pincode?: string;
   city?: string;
   amount?: number | string;
+  /** Amount actually captured by Razorpay (paise). When set, the cart may not exceed it. */
+  paidAmountPaise?: number;
   items?: any[];
   carrier_name?: string;
   originPincode?: string;
@@ -352,9 +368,14 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         ? "Delhivery Surface (0.5kg)"
         : carrier_name || "Delhivery (0.5kg)");
 
-    const itemPrice =
-      Number(item.price) ||
-      (amount ? Number(amount) / (100 * rawItems.length) : 3499);
+    // Prefer the catalogue price when the item references a real product.
+    const refId = String(item.productId || item.id || "");
+    const dbProduct = refId
+      ? await prisma.product.findUnique({ where: { id: refId }, select: { price: true } }).catch(() => null)
+      : null;
+    const itemPrice = dbProduct
+      ? Number(dbProduct.price)
+      : Number(item.price) || (amount ? Number(amount) / (100 * rawItems.length) : 3499);
 
     const seller = await findOrCreateSeller(itemPickupPincode, category);
     if (!seller) {
@@ -374,6 +395,19 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       seller,
       productId,
     });
+  }
+
+  // Never create orders/settlements worth more than what was actually paid.
+  if (params.paidAmountPaise !== undefined) {
+    const cartPaise = Math.round(
+      itemResolvedList.reduce((sum, r) => sum + r.itemPrice * Math.max(1, Number(r.item.qty) || 1), 0) * 100
+    );
+    const TOLERANCE_PAISE = 100; // ₹1 rounding tolerance
+    if (cartPaise > params.paidAmountPaise + TOLERANCE_PAISE) {
+      throw new Error(
+        `Cart total (₹${(cartPaise / 100).toFixed(2)}) exceeds amount paid (₹${(params.paidAmountPaise / 100).toFixed(2)})`
+      );
+    }
   }
 
   // Determine Express Delivery Fee Split:
@@ -621,17 +655,30 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
-  // Find saved card
-  let savedCard = await prisma.userSavedCard.findFirst({
-    where: {
-      OR: [
-        { id: cardIdentifier },
-        { razorpayTokenId: cardIdentifier },
-      ],
-    },
-  });
+  // Find saved card — only cards owned by the authenticated user.
+  const authUserId = req.user?.id;
+  const ownerUser = authUserId
+    ? await prisma.user.findUnique({ where: { id: authUserId }, select: { phone: true } })
+    : null;
+  let savedCard = authUserId
+    ? await prisma.userSavedCard.findFirst({
+        where: {
+          AND: [
+            { OR: [{ id: cardIdentifier }, { razorpayTokenId: cardIdentifier }] },
+            ownerUser?.phone
+              ? { OR: [{ userId: authUserId }, { userId: null, phone: ownerUser.phone }] }
+              : { userId: authUserId },
+          ],
+        },
+      })
+    : null;
 
-  // If not found in DB (e.g. freshly passed), check fallback or construct safe reference
+  if (!savedCard && config.isProduction) {
+    res.status(404).json({ success: false, error: "Saved card not found" });
+    return;
+  }
+
+  // Non-production only: construct a demo card reference for the simulated 3DS flow
   if (!savedCard) {
     savedCard = {
       id: cardIdentifier,
@@ -747,6 +794,24 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
+  // In production the OTP step is only a UI step: the order is fulfilled solely when
+  // Razorpay confirms a real captured/authorized payment for this order. The simulated
+  // 3DS flow (fabricated payment ids) remains available outside production for testing.
+  let paidAmountPaise: number | undefined;
+  if (config.isProduction) {
+    try {
+      const verified = await razorpayService.fetchVerifiedPayment(order_id, payment_id);
+      paidAmountPaise = verified ? verified.amountPaise : undefined;
+    } catch (e: any) {
+      res.status(400).json({ success: false, verified: false, error: e?.message || "Payment not confirmed" });
+      return;
+    }
+    if (paidAmountPaise === undefined) {
+      res.status(400).json({ success: false, verified: false, error: "Payment not confirmed" });
+      return;
+    }
+  }
+
   // Generate authentic signature for order-payment confirmation
   const signature = razorpayService.generatePaymentSignature(order_id, payment_id);
 
@@ -760,14 +825,17 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode,
     city,
-    amount,
+    amount: paidAmountPaise ?? amount,
+    paidAmountPaise,
     items: items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
   });
 
-  const totalRupees = Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0;
+  const totalRupees = paidAmountPaise !== undefined
+    ? paidAmountPaise / 100
+    : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
 

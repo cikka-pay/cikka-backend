@@ -1,16 +1,22 @@
 import { Request, Response } from "express";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { asyncHandler } from "../utils/asyncHandler";
+import { prisma } from "../config/prisma";
+
+/** Authenticated identity only — never trust phone/userId from query or body. */
+async function cardOwner(req: Request): Promise<{ userId: string; phone: string | null }> {
+  const userId = req.user!.id;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { phone: true } });
+  return { userId, phone: user?.phone || null };
+}
 
 /**
  * GET /api/cards/saved
  * Fetch all active saved tokenized credit cards for the user (RBI CoF compliant)
  */
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
-  const phone = (req.query.phone as string) || (req.query.userPhone as string) || "9876549812";
-  const userId = (req.query.userId as string) || (req as any).user?.id;
-
-  const cards = await razorpayTokenService.getSavedCards(phone, userId);
+  const owner = await cardOwner(req);
+  const cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
 
   res.status(200).json({
     success: true,
@@ -44,9 +50,10 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
     cardholderName = "Sujal Sharma",
     expiryMonth = "08",
     expiryYear = "28",
-    phone = "9876549812",
     isDefault = false,
   } = req.body;
+  const owner = await cardOwner(req);
+  const phone = owner.phone || "";
 
   if (!last4 || last4.length < 4) {
     res.status(400).json({
@@ -58,7 +65,7 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
 
   const savedCard = await razorpayTokenService.saveCardToken({
     phone,
-    userId: (req as any).user?.id,
+    userId: owner.userId,
     bankName,
     cardNetwork,
     cardType,
@@ -91,7 +98,11 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
 export const deleteCardTokenHandler = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
 
-  await razorpayTokenService.deleteCardToken(id);
+  const result = await razorpayTokenService.deleteCardToken(id, await cardOwner(req));
+  if (result.count === 0) {
+    res.status(404).json({ success: false, error: "Card not found" });
+    return;
+  }
 
   res.status(200).json({
     success: true,
