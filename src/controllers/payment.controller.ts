@@ -998,12 +998,21 @@ export const razorpayCustomCallback = asyncHandler(async (req: Request, res: Res
   <p style="font-size:14px;color:#a78bfa;">Finalizing payment...</p>
   <script>
     (function() {
-      var msg = ${JSON.stringify(payload)};
-      try {
-        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
-          window.ReactNativeWebView.postMessage(JSON.stringify(msg));
-        }
-      } catch (e) {}
+      var msg = JSON.stringify(${JSON.stringify(payload)});
+      function send() {
+        try {
+          var bridge = window.ReactNativeWebView || (window.parent && window.parent.ReactNativeWebView) || (window.top && window.top.ReactNativeWebView);
+          if (bridge && bridge.postMessage) {
+            bridge.postMessage(msg);
+            return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+      if (!send()) {
+        setTimeout(send, 150);
+        setTimeout(send, 500);
+      }
     })();
   </script>
 </body>
