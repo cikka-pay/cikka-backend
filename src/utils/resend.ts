@@ -669,7 +669,7 @@ export function buildSupportTeamInviteHtml(payload: {
 }): { subject: string; html: string } {
   const safeName = (payload.name || "Team Member").replace(/[<>&"]/g, "");
   const safeRole = payload.role.replace(/_/g, " ");
-  const safeUrl = payload.loginUrl || process.env.SUPPORT_CRM_URL || "https://support.cikka.club/login";
+  const safeUrl = payload.loginUrl || process.env.SUPPORT_CRM_URL || "https://c1lkas7mtkt.cikka.club/login";
   const subject = payload.isReset
     ? "Your Cikka Support CRM password was reset"
     : "You've been invited to Cikka Support CRM";
@@ -1023,7 +1023,7 @@ export function getTemplatePreview(templateKey: string): { subject: string; html
         name: "Aarav Sharma",
         role: "SUPPORT_AGENT",
         password: "Cikka@9f4c21a0",
-        loginUrl: "https://support.cikka.club/login",
+        loginUrl: "https://c1lkas7mtkt.cikka.club/login",
       });
 
     case "support_auto_ack":
