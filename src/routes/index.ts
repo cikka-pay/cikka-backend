@@ -37,8 +37,6 @@ import hubbleRoutes from "./hubble.routes";
 import razorpayRouteRoutes from "./razorpay-route.routes";
 
 import emailRoutes from "./email.routes";
-import supportRoutes from "./support.routes";
-import supportAdminRoutes from "./supportAdmin.routes";
 import { filesRouter, uploadsRouter } from "./files.routes";
 
 

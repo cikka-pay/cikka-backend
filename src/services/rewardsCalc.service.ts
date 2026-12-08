@@ -163,6 +163,22 @@ export class RewardsCalcService {
    *
    * CI Points: 1 CI Point per ₹10 of bill amount (10% rate).
    */
+  static calculateCikkaPayRewards(
+    _seedKey: string,
+    billAmount: number,
+    _isUtility: boolean
+  ): { ciPointsEarned: number; cashbackEarned: number; cashbackPaise: number; tier: string; slabId: string; hasCashback: boolean } {
+    const res = this.calculateBillPaymentRewards(billAmount);
+    return {
+      ciPointsEarned: res.ciPointsEarned,
+      cashbackEarned: res.cashbackEarned,
+      cashbackPaise: Math.round(res.cashbackEarned * 100),
+      tier: res.tier,
+      slabId: res.tier,
+      hasCashback: res.cashbackEarned > 0,
+    };
+  }
+
   static calculateBillPaymentRewards(billAmount: number): BillPaymentRewards {
     const total = Math.max(0, Number(billAmount) || 0);
     if (total <= 0) {

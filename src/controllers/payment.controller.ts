@@ -13,6 +13,19 @@ import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { jobQueue } from "../jobs";
 
 /**
+ * GET /api/payment/config
+ * Public Razorpay key config for Custom Checkout.
+ */
+export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: {
+      keyId: process.env.RAZORPAY_KEY_ID || "",
+    },
+  });
+});
+
+/**
  * POST /api/payment/create-order
  * POST /api/create-order
  * Create a new Razorpay order for Cikka Mall purchases.

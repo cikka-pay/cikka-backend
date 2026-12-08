@@ -28,27 +28,6 @@ function sniffImageMime(buf: Buffer): string | null {
   return null;
 }
 
-/**
- * Only these top-level folders are ever served publicly. Anything else (e.g. a future
- * "kyc/" or "documents/" folder) is never reachable through the public file routes.
- */
-export const PUBLIC_FOLDERS: readonly string[] = IMAGE_FOLDERS;
-export function isPublicKey(key: string): boolean {
-  const first = String(key || "").replace(/^\/+/, "").split("/")[0];
-  return PUBLIC_FOLDERS.includes(first);
-}
-
-/** Verify the real file type from magic bytes instead of trusting the client MIME. */
-function sniffImageMime(buf: Buffer): string | null {
-  if (!buf || buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
-  if (buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") return "image/webp";
-  const gif = buf.slice(0, 6).toString("ascii");
-  if (gif === "GIF87a" || gif === "GIF89a") return "image/gif";
-  return null;
-}
-
 // GET /files/<key> — public, streams a stored file (product images, logos).
 // Keys are unguessable (timestamp + namespaced by owner), and served with a
 // locked-down CSP so an uploaded SVG cannot run script on the API origin.
