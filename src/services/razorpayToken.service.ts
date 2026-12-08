@@ -60,7 +60,9 @@ export const razorpayTokenService = {
    * 2. Fetch all saved tokenized cards for the user (RBI CoF Compliant)
    */
   async getSavedCards(phone: string = "9876549812", userId?: string) {
-    const whereClause: any = userId ? { OR: [{ userId }, { phone }] } : { phone };
+    // Owner scope: cards linked to this user, plus legacy phone-only rows for the
+    // user's own (DB-verified) phone. Callers must pass the authenticated identity.
+    const whereClause: any = userId ? { OR: [{ userId }, { userId: null, phone }] } : { phone };
 
     let cards = await prisma.userSavedCard.findMany({
       where: {
@@ -171,9 +173,12 @@ export const razorpayTokenService = {
   /**
    * 4. Revoke / Delete Card Token
    */
-  async deleteCardToken(id: string) {
-    return prisma.userSavedCard.update({
-      where: { id },
+  async deleteCardToken(id: string, owner: { userId: string; phone: string | null }) {
+    const ownerWhere = owner.phone
+      ? { OR: [{ userId: owner.userId }, { userId: null, phone: owner.phone }] }
+      : { userId: owner.userId };
+    return prisma.userSavedCard.updateMany({
+      where: { AND: [{ id }, ownerWhere] },
       data: { status: "REVOKED" },
     });
   },

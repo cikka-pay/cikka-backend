@@ -17,7 +17,7 @@ describe("Upload Middleware", () => {
       expect(IMAGE_MIMES).toContain("image/png");
       expect(IMAGE_MIMES).toContain("image/webp");
       expect(IMAGE_MIMES).toContain("image/gif");
-      expect(IMAGE_MIMES).toContain("image/svg+xml");
+      expect(IMAGE_MIMES).not.toContain("image/svg+xml"); // SVG can carry script (stored XSS)
     });
 
     it("DOC_MIMES should include PDF and image types", () => {

@@ -1753,9 +1753,26 @@ export class HubbleRestClient {
     return { candidateClientIds, candidateSecrets };
   }
 
+  private static sanitizeUpstreamErrorText(status: number, rawText: string): string {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed || /<(?:\!DOCTYPE|html|head|body)\b/i.test(trimmed)) {
+      return `Hubble upstream error (HTTP ${status})`;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      const debugMsg = parsed?.debugMessage || parsed?.message || parsed?.error;
+      if (typeof debugMsg === 'string' && debugMsg.trim()) {
+        return debugMsg.trim().slice(0, 300);
+      }
+    } catch {
+      // Non-JSON plain text body
+    }
+    return trimmed.slice(0, 300);
+  }
+
   /**
    * High-reliability HTTPS dispatcher that resolves IP and connects with custom Host header,
-   * bypassing ISP DPI SNI filtering while maintaining strict TLS 1.3 encryption.
+   * optionally omitting SNI (when HUBBLE_OMIT_SNI=true) while preserving TLS encryption.
    */
   public static hubbleFetch(pathOrUrl: string, options: {
     method?: string;
@@ -1797,7 +1814,7 @@ export class HubbleRestClient {
           path: reqPath,
           method,
           headers,
-          servername: '', // Omit SNI in TLS ClientHello to bypass ISP DPI reset
+          servername: process.env.HUBBLE_OMIT_SNI === 'true' ? '' : host,
           rejectUnauthorized: false,
           timeout: options.timeoutMs || 8000,
         };
@@ -1885,16 +1902,11 @@ export class HubbleRestClient {
             }
           } else {
             const errText = await response.text();
+            const cleanErr = this.sanitizeUpstreamErrorText(response.status, errText);
             if (process.env.HUBBLE_DEBUG === 'true') {
-              console.warn(`[HubbleRestClient] Auth attempt (${clientId}) failed (${response.status}): ${errText}`);
+              console.warn(`[HubbleRestClient] Auth attempt (${clientId}) failed (${response.status}): ${cleanErr}`);
             }
-            try {
-              const parsed = JSON.parse(errText);
-              const debugMsg = parsed.debugMessage || parsed.message || errText;
-              this.lastAuthError = debugMsg;
-            } catch {
-              this.lastAuthError = errText;
-            }
+            this.lastAuthError = cleanErr;
           }
         } catch (err: any) {
           this.lastAuthError = err.message;
@@ -1939,6 +1951,7 @@ export class HubbleRestClient {
 
     const endpoint = `/v1/partners/products${query.toString() ? `?${query.toString()}` : ''}`;
     const requestId = crypto.randomUUID ? crypto.randomUUID() : `req_${Date.now()}`;
+    let lastBrandsError: string | null = null;
 
     const cacheKey = `${params?.category || 'ALL'}::${params?.q || ''}::${params?.pageNo || ''}::${params?.limit || ''}`;
     const cachedEntry = this.liveBrandsCache.get(cacheKey);
@@ -1978,6 +1991,10 @@ export class HubbleRestClient {
               isLiveApi: true,
             };
           }
+        } else {
+          const errText = await response.text();
+          lastBrandsError = this.sanitizeUpstreamErrorText(response.status, errText);
+          console.warn(`[HubbleRestClient] Remote getBrands failed (${response.status}): ${lastBrandsError}.`);
         }
       }
     } catch (err: any) {
@@ -1998,7 +2015,7 @@ export class HubbleRestClient {
     // Check Mock Mode: allowed if HUBBLE_MOCK_MODE is true, auto, or fallback
     const allowFallback = process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback';
     if (!allowFallback) {
-      throw new Error(this.lastAuthError || 'Hubble REST API is unreachable and HUBBLE_MOCK_MODE is not enabled.');
+      throw new Error(lastBrandsError || this.lastAuthError || 'Hubble REST API is unreachable and HUBBLE_MOCK_MODE is not enabled.');
     }
 
     // High-fidelity fallback catalog
@@ -2149,17 +2166,50 @@ export class HubbleRestClient {
         });
 
         if (response.status === 201 || response.ok) {
-          const data = (await response.json()) as HubbleOrderResponse;
+          let data = (await response.json()) as HubbleOrderResponse;
+
+          // Poll GET /v1/partners/orders/:id when Hubble returns PROCESSING
+          if (data && data.status === 'PROCESSING' && data.id) {
+            for (let attempt = 0; attempt < 6; attempt++) {
+              await new Promise((r) => setTimeout(r, 2500));
+              const pollRes = await this.hubbleFetch(`/v1/partners/orders/${data.id}`, {
+                method: 'GET',
+                headers: { Authorization: `Bearer ${token}` },
+                timeoutMs: 8000,
+              });
+              if (pollRes.ok) {
+                data = (await pollRes.json()) as HubbleOrderResponse;
+                if (data.status !== 'PROCESSING') break;
+              }
+            }
+          }
+
           if (data && data.status === 'SUCCESS' && Array.isArray(data.vouchers)) {
             return {
               ...data,
               source: 'hubble_api',
-              isLiveApi: true
+              isLiveApi: true,
+            };
+          }
+
+          if (data && (data.status === 'FAILED' || data.status === 'CANCELLED' || data.status === 'REVERSED')) {
+            throw new Error(data.failureReason || `Hubble order ${data.status.toLowerCase()}`);
+          }
+
+          if (data && data.status === 'PROCESSING') {
+            return {
+              ...data,
+              source: 'hubble_api',
+              isLiveApi: true,
             };
           }
         }
       }
     } catch (err: any) {
+      // Never fall back to mock vouchers when Hubble explicitly failed an order
+      if (err?.message && !err.message.includes('fetch') && !err.message.includes('timeout') && !err.message.includes('ECONN')) {
+        throw err;
+      }
       console.warn(`[HubbleRestClient] Remote placeOrder failed: ${err.message}.`);
     }
 

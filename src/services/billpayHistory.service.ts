@@ -71,3 +71,16 @@ export async function getBillpayHistoryItem(userId: string, id: string): Promise
   const row = await prisma.bbpsTransaction.findFirst({ where: { id, userId } });
   return row ? toBillpayHistoryItem(row) : null;
 }
+
+/**
+ * Latest payment the webhook recorded for one Setu link session, scoped to the caller.
+ * Used by the app to leave Setu's "Waiting for payment" page the moment the webhook lands.
+ * Filters by userId first so the (userId, createdAt) index is used — no sessionId index needed.
+ */
+export async function getBillpayBySession(userId: string, sessionId: string): Promise<BillpayHistoryItem | null> {
+  const tx = await prisma.bbpsTransaction.findFirst({
+    where: { userId, sessionId },
+    orderBy: { updatedAt: "desc" },
+  });
+  return tx ? toBillpayHistoryItem(tx) : null;
+}

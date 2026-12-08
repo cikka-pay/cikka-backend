@@ -124,6 +124,50 @@ export interface InstantPayBankAccountResult {
   rawResponse?: any;
 }
 
+export interface InstantPayDigiLockerVerifyAccountOptions {
+  mobileNumber?: string;
+  aadhaarNumber?: string;
+  externalRef?: string;
+}
+
+export interface InstantPayDigiLockerVerifyAccountResult {
+  registered: boolean;
+  userFlow: "SIGNIN" | "SIGNUP";
+  rawResponse?: any;
+}
+
+export interface InstantPayDigiLockerCreateUrlOptions {
+  externalRef: string;
+  redirectionUrl: string;
+  userFlow: "SIGNIN" | "SIGNUP";
+  latitude: string;
+  longitude: string;
+}
+
+export interface InstantPayDigiLockerCreateUrlResult {
+  referenceId: string;
+  url: string;
+  status: string;
+  rawResponse?: any;
+}
+
+export type DigiLockerStatusValue = "PENDING" | "AUTHORIZED" | "EXPIRED" | "CONSENT_DENIED";
+
+export interface InstantPayDigiLockerStatusResult {
+  referenceId: string;
+  status: DigiLockerStatusValue | string;
+  rawResponse?: any;
+}
+
+export interface InstantPayDigiLockerDocumentResult {
+  valid: boolean;
+  panNumber?: string;
+  name?: string;
+  dob?: string;
+  documentType?: string;
+  rawResponse?: any;
+}
+
 export interface InstantPayClient {
   verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult>;
   verifyGstin(gstOrOptions: string | InstantPayGstinRequestOptions): Promise<InstantPayGstinResult>;
@@ -131,4 +175,8 @@ export interface InstantPayClient {
   verifyAadhaar(aadhaarOrOptions: string | InstantPayAadhaarRequestOptions): Promise<InstantPayAadhaarResult>;
   verifyVpa(vpaOrOptions: string | InstantPayVpaRequestOptions): Promise<InstantPayVpaResult>;
   verifyBankAccount(options: InstantPayBankAccountRequestOptions): Promise<InstantPayBankAccountResult>;
+  verifyDigiLockerAccount(options: InstantPayDigiLockerVerifyAccountOptions): Promise<InstantPayDigiLockerVerifyAccountResult>;
+  createDigiLockerUrl(options: InstantPayDigiLockerCreateUrlOptions): Promise<InstantPayDigiLockerCreateUrlResult>;
+  getDigiLockerStatus(referenceId: string): Promise<InstantPayDigiLockerStatusResult>;
+  fetchDigiLockerDocument(referenceId: string, documentType?: string): Promise<InstantPayDigiLockerDocumentResult>;
 }

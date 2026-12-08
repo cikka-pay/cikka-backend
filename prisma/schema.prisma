@@ -378,17 +378,32 @@ model Order {
   id           String      @id @default(uuid())
   sellerId     String
   seller       Seller      @relation(fields: [sellerId], references: [id])
+  userId       String?
+  user         User?       @relation(fields: [userId], references: [id])
 
   orderNumber     String      @unique
   customerName    String
+  customerEmail   String?
+  customerPhone   String?
   customerCity    String?
+  pincode         String?
+  shippingAddress String?
   status          OrderStatus @default(PENDING)
   totalAmount     Decimal     @db.Decimal(10, 2)
 
   // Shipping / fulfilment tracking — set when status moves to SHIPPED
-  trackingNumber  String?
-  courier         String?     // Courier partner name e.g. "Delhivery", "Blue Dart"
-  deliveredAt     DateTime?   // Timestamp when package reached the customer (triggers T+7 hold countdown)
+  trackingNumber       String?
+  courier              String?     // Courier partner name e.g. "Delhivery", "Blue Dart"
+  deliveredAt          DateTime?   // Timestamp when package reached the customer (triggers T+7 hold countdown)
+  shipwayOrderId       String?
+  shipwayShipmentId    String?
+  shippingLabelUrl     String?
+  whatsappNotifiedAt   DateTime?
+  whatsappMessageId    String?
+  whatsappActionAt     DateTime?
+  whatsappActionTaken  String?
+  packDeadline         DateTime?
+  cancellationDeadline DateTime?
 
   createdAt    DateTime    @default(now())
   updatedAt    DateTime    @updatedAt
@@ -584,14 +599,23 @@ model User {
   profilePic    String?
 
   // Cikka Vault & Wallet Balances
-  ciPoints        Int      @default(100000)
+  ciPoints        Int      @default(0) // LEGACY: authoritative balance is UserWallet.ciPoints
   cashbackBalance Decimal  @default(0.00) @db.Decimal(10, 2)
+  referralCode    String?  @unique
+  referredById    String?
+  referralRewarded Boolean @default(false)
 
   addresses     UserAddress[]
   savedCards    UserSavedCard[]
   wallet        UserWallet?
   ledgerEntries LoyaltyLedger[]
   bbpsTransactions BbpsTransaction[]
+  supportTickets   SupportTicket[]
+  activityEvents   UserActivityEvent[]
+  orders           Order[]
+  vouchers         UserVoucher[]
+  notifications    UserNotification[]
+  pushTokens       UserPushToken[]
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -717,6 +741,18 @@ model BbpsTransaction {
 // dedupeKey = `${event}:${txnId|orderId|referenceId|refId|sessionId}` dedupes Setu retries.
 // processedAt null = stored but not (successfully) processed → a retry reprocesses it.
 // ============================================================
+
+/// Generic webhook replay/duplicate guard (Razorpay Route, Shipway, ...).
+model WebhookEvent {
+  id         String   @id @default(uuid())
+  provider   String
+  eventId    String
+  event      String?
+  receivedAt DateTime @default(now())
+
+  @@unique([provider, eventId])
+  @@map("webhook_events")
+}
 
 model BbpsWebhookEvent {
   id          String    @id @default(uuid())
@@ -1054,7 +1090,7 @@ model UserWallet {
   userId       String   @unique
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  // CI Points (integer, 1 point = ₹1 face-value in Rewards Store)
+  // CI Points (integer, 6 CI Points = ₹1 (AGENTS.md invariant) in Rewards Store)
   ciPoints     Int      @default(0)
 
   // Cash balance in paise (₹1 = 100 paise) — ₹5 cashback events go here
@@ -1116,4 +1152,167 @@ model LoyaltyLedger {
   @@index([orderId])
   @@index([redemptionId])
   @@map("loyalty_ledger")
+}
+
+// ============================================================
+// SUPPORT CRM — Tickets, Replies, Templates & User Movements
+// ============================================================
+
+model SupportTicket {
+  id           String                 @id @default(uuid())
+  ticketNumber String                 @unique
+  userId       String
+  user         User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subject      String
+  category     String                 @default("OTHER") // MALL_ORDER | BBPS_PAYMENT | CI_POINTS | CARD_LINKING | KYC_PAN | REFUND | OTHER
+  priority     String                 @default("MEDIUM") // LOW | MEDIUM | HIGH | URGENT
+  status       String                 @default("OPEN") // OPEN | IN_PROGRESS | RESOLVED | CLOSED
+  description  String                 @db.Text
+  contactEmail String?
+  attachments  Json?
+  orderId      String?
+  bbpsTxnId    String?
+  assignedToId String?
+  resolvedBy   String?
+  resolvedAt   DateTime?
+  messages     SupportTicketMessage[]
+
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("support_tickets")
+}
+
+model SupportTicketMessage {
+  id           String        @id @default(uuid())
+  ticketId     String
+  ticket       SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  senderType   String        // USER | AGENT
+  senderId     String
+  senderName   String?
+  body         String        @db.Text
+  templateId   String?
+  sentViaEmail Boolean       @default(false)
+
+  createdAt    DateTime      @default(now())
+
+  @@index([ticketId, createdAt])
+  @@map("support_ticket_messages")
+}
+
+model SupportReplyTemplate {
+  id        String   @id @default(uuid())
+  title     String
+  category  String   @default("GENERAL")
+  subject   String
+  body      String   @db.Text
+  isActive  Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("support_reply_templates")
+}
+
+model UserActivityEvent {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  screen     String
+  action     String
+  metadata   Json?
+  deviceOs   String?
+  appVersion String?
+
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([screen, createdAt])
+  @@map("user_activity_events")
+}
+
+model UserVoucher {
+  id           String   @id @default(uuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  brandId        String?
+  brandName      String?
+  brandTitle     String?
+  brandCategory  String?
+  brandLogo      String?
+  productId      String?
+  orderReference String?
+  voucherCode    String?
+  voucherPin     String?
+  cardNumber     String?
+  cardPin        String?
+  cardType       String?
+  amount         Decimal? @db.Decimal(10, 2)
+  denomination   Decimal? @db.Decimal(10, 2)
+  ciPointsUsed   Int      @default(0)
+  pointsBurned   Int      @default(0)
+  status         String   @default("ACTIVE")
+  validTill      DateTime?
+  redeemedAt     DateTime?
+  expiresAt      DateTime?
+  metadata     Json?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@map("user_vouchers")
+}
+
+model UserNotification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category  String
+  title     String
+  body      String
+  metadata  Json?
+  read      Boolean  @default(false)
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId, read, createdAt])
+  @@map("user_notifications")
+}
+
+model UserPushToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  platform  String?
+  deviceId  String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("user_push_tokens")
+}
+
+model ProductReview {
+  id        String   @id @default(uuid())
+  productId  String
+  userId     String?
+  userName   String?
+  userPhone  String?
+  rating     Int
+  title      String?
+  comment    String?
+  photos     String[] @default([])
+  videoUrl   String?
+  helpfulYes Int      @default(0)
+  helpfulNo  Int      @default(0)
+  verified   Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId, createdAt])
+  @@map("product_reviews")
 }

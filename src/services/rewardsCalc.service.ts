@@ -57,6 +57,16 @@ export interface CouponRewardResult {
 }
 
 export class RewardsCalcService {
+  /** INVARIANT (AGENTS.md): 6 CI Points = ₹1. Never change. */
+  static readonly CI_POINTS_PER_RUPEE = 6;
+  static readonly COUPON_CI_POINTS_PER_RUPEE = 6;
+
+  /** CI Points needed to redeem an item/coupon worth `rupees` (₹100 → 600 pts). */
+  static calculateCouponPointsRequired(rupees: number): number {
+    const r = Math.max(0, Number(rupees) || 0);
+    return Math.round(r * RewardsCalcService.COUPON_CI_POINTS_PER_RUPEE);
+  }
+
   /**
    * 1. CIKKA MALL PRODUCT PURCHASE
    * New Tiered Cashback Rules:
@@ -153,6 +163,22 @@ export class RewardsCalcService {
    *
    * CI Points: 1 CI Point per ₹10 of bill amount (10% rate).
    */
+  static calculateCikkaPayRewards(
+    _seedKey: string,
+    billAmount: number,
+    _isUtility: boolean
+  ): { ciPointsEarned: number; cashbackEarned: number; cashbackPaise: number; tier: string; slabId: string; hasCashback: boolean } {
+    const res = this.calculateBillPaymentRewards(billAmount);
+    return {
+      ciPointsEarned: res.ciPointsEarned,
+      cashbackEarned: res.cashbackEarned,
+      cashbackPaise: Math.round(res.cashbackEarned * 100),
+      tier: res.tier,
+      slabId: res.tier,
+      hasCashback: res.cashbackEarned > 0,
+    };
+  }
+
   static calculateBillPaymentRewards(billAmount: number): BillPaymentRewards {
     const total = Math.max(0, Number(billAmount) || 0);
     if (total <= 0) {
@@ -223,11 +249,11 @@ export class RewardsCalcService {
     isExpress: boolean = false
   ): RewardsStoreRedemptionResult {
     const val = Math.max(0, Number(productValue) || 1000);
-    // Standard conversion: 1 CI Point = ₹1 face value (unless custom specified)
+    // Standard conversion: 6 CI Points = ₹1 (AGENTS.md invariant) unless custom specified
     const pointsBurned =
       customPointsRequired !== undefined && customPointsRequired > 0
         ? Number(customPointsRequired)
-        : val;
+        : RewardsCalcService.calculateCouponPointsRequired(val);
 
     const customerPlatformFee = 9.99;
     const customerPlatformFeeGst = 1.8;

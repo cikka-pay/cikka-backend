@@ -13,15 +13,45 @@ vi.mock("../../services/wallet.service", async () => {
     vi.fn(async (userId: string, points: number, txType: string, opts: { idempotencyKey?: string } = {}) => {
       const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === opts.idempotencyKey);
       if (existing) return { ledgerEntryId: existing.id, duplicate: true };
-      const row = { id: `led-${fakePrisma.db.ledger.length + 1}`, userId, txType, pointsDelta: sign * points, ...opts };
+      const row = {
+        id: `led-${fakePrisma.db.ledger.length + 1}`,
+        userId,
+        txType,
+        pointsDelta: sign * points,
+        cashPaiseDelta: 0,
+        ...opts,
+      };
       fakePrisma.db.ledger.push(row);
       return { ledgerEntryId: row.id };
     });
-  return { walletService: { creditPoints: apply(1), debitPoints: apply(-1) } };
+  const applyCash = (sign: 1 | -1) =>
+    vi.fn(async (userId: string, cashPaise: number, txType: string, opts: { idempotencyKey?: string } = {}) => {
+      const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === opts.idempotencyKey);
+      if (existing) return { ledgerEntryId: existing.id, duplicate: true };
+      const row = {
+        id: `led-${fakePrisma.db.ledger.length + 1}`,
+        userId,
+        txType,
+        pointsDelta: 0,
+        cashPaiseDelta: sign * cashPaise,
+        ...opts,
+      };
+      fakePrisma.db.ledger.push(row);
+      return { ledgerEntryId: row.id };
+    });
+  return {
+    walletService: {
+      creditPoints: apply(1),
+      debitPoints: apply(-1),
+      creditCash: applyCash(1),
+      debitCash: applyCash(-1),
+    },
+  };
 });
 
 import { fakePrisma } from "../billpayFakePrisma";
 import { walletService } from "../../services/wallet.service";
+import { RewardsCalcService } from "../../services/rewardsCalc.service";
 import billpayWebhookRoutes from "../../routes/billpayWebhook.routes";
 import { parseAmount, parsePaidOn, canTransition, buildDedupeKey } from "../../services/billpayWebhook.service";
 
@@ -262,46 +292,89 @@ describe("fetch, dispute and unknown events", () => {
   });
 });
 
-describe("CI Points hook", () => {
-  it("does nothing when BBPS_REWARDS_ENABLED is off", async () => {
-    process.env.BBPS_REWARD_POINTS_PER_100 = "10";
+describe("BBPS slab rewards hook", () => {
+  it("does nothing when BBPS_REWARDS_ENABLED is explicitly false", async () => {
+    process.env.BBPS_REWARDS_ENABLED = "false";
     await send({ event: "bill_payment_success", ...base({ txnId: "TXN-1" }) });
     await send({ event: "bill_payment_refunded", ...base({ txnId: "TXN-1" }) });
     expect(db.txns[0].status).toBe("REFUNDED");
     expect(walletService.creditPoints).not.toHaveBeenCalled();
+    expect(walletService.creditCash).not.toHaveBeenCalled();
     expect(walletService.debitPoints).not.toHaveBeenCalled();
+    expect(walletService.debitCash).not.toHaveBeenCalled();
   });
 
-  it("credits on success and reverses on refund when enabled", async () => {
-    process.env.BBPS_REWARDS_ENABLED = "true";
-    process.env.BBPS_REWARD_POINTS_PER_100 = "10";
+  it("credits Utility slab CI Points and Cashback on success and reverses both on refund", async () => {
+    const expected = RewardsCalcService.calculateCikkaPayRewards("ORD-1", 601, true);
     await send({ event: "bill_payment_success", ...base({ txnId: "TXN-1" }) });
     expect(walletService.creditPoints).toHaveBeenCalledWith(
       USER_ID,
-      60,
+      expected.ciPointsEarned,
       "EARN_BBPS",
       expect.objectContaining({ idempotencyKey: "EARN_BBPS:ORD-1" })
     );
+    if (expected.cashbackEarned > 0) {
+      expect(walletService.creditCash).toHaveBeenCalledWith(
+        USER_ID,
+        Math.round(expected.cashbackEarned * 100),
+        "EARN_CASHBACK",
+        expect.objectContaining({ idempotencyKey: "EARN_BBPS_CB:ORD-1" })
+      );
+    }
 
     await send({ event: "bill_payment_refunded", ...base({ txnId: "TXN-1" }) });
     expect(db.txns[0].status).toBe("REFUNDED");
     expect(walletService.debitPoints).toHaveBeenCalledWith(
       USER_ID,
-      60,
+      expected.ciPointsEarned,
       "DEBIT_BBPS",
       expect.objectContaining({ idempotencyKey: "DEBIT_BBPS:ORD-1" })
     );
-    expect(db.ledger.map((l) => l.pointsDelta)).toEqual([60, -60]);
+    if (expected.cashbackEarned > 0) {
+      expect(walletService.debitCash).toHaveBeenCalledWith(
+        USER_ID,
+        Math.round(expected.cashbackEarned * 100),
+        "DEBIT_BBPS",
+        expect.objectContaining({ idempotencyKey: "DEBIT_BBPS_CB:ORD-1" })
+      );
+    }
+  });
+
+  it("credits Credit Card slab rewards when billerCategory is Credit Card", async () => {
+    const expected = RewardsCalcService.calculateCikkaPayRewards("ORD-CC", 15000, false);
+    await send({
+      event: "bill_payment_success",
+      ...base({
+        orderId: "ORD-CC",
+        txnId: "TXN-CC",
+        billerName: "HDFC Bank Credit Card",
+        billerCategory: "Credit Card",
+        billAmount: "15000.00",
+        amountPaid: "15000.00",
+      }),
+    });
+    expect(walletService.creditPoints).toHaveBeenCalledWith(
+      USER_ID,
+      expected.ciPointsEarned,
+      "EARN_BBPS",
+      expect.objectContaining({ idempotencyKey: "EARN_BBPS:ORD-CC" })
+    );
+    expect(walletService.creditCash).toHaveBeenCalledWith(
+      USER_ID,
+      Math.round(expected.cashbackEarned * 100),
+      "EARN_CASHBACK",
+      expect.objectContaining({ idempotencyKey: "EARN_BBPS_CB:ORD-CC" })
+    );
   });
 
   it("does not credit an unknown user or a late success after a refund", async () => {
-    process.env.BBPS_REWARDS_ENABLED = "true";
-    process.env.BBPS_REWARD_POINTS_PER_100 = "10";
     await send({ event: "bill_payment_success", ...base({ orderId: "ORD-X", customerId: "nobody" }) });
     await send({ event: "bill_payment_refunded", ...base({ orderId: "ORD-Y" }) });
     await send({ event: "bill_payment_success", ...base({ orderId: "ORD-Y", txnId: "TXN-Y" }) });
     expect(walletService.creditPoints).not.toHaveBeenCalled();
+    expect(walletService.creditCash).not.toHaveBeenCalled();
     expect(walletService.debitPoints).not.toHaveBeenCalled();
+    expect(walletService.debitCash).not.toHaveBeenCalled();
   });
 });
 

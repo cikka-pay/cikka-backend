@@ -5,11 +5,15 @@ import {
   createLinkedAccountHandler,
   processEligibleSettlementsHandler,
 } from "../controllers/razorpay-route.controller";
+import { requireAdminAuth } from "../middleware/auth.middleware";
 
 const router = Router();
 
-// Public Webhook for Razorpay Route events
+// Razorpay Route webhook — authenticated by mandatory HMAC signature (no JWT).
 router.post("/webhook", handleRouteWebhook);
+
+// Everything below moves money or provisions payout accounts: admin only.
+router.use(requireAdminAuth);
 
 // Disburse or release hold for a specific settlement ID
 router.post("/disburse/:id", triggerRouteDisburse);

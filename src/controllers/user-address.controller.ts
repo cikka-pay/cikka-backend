@@ -19,17 +19,25 @@ function formatFullAddress(addr: any): string {
 }
 
 /**
+ * Ownership scope for the authenticated user: rows linked by userId, plus legacy rows
+ * saved by phone before userId existed — using the phone from the user's DB record,
+ * never a phone/userId supplied in the request.
+ */
+async function ownerScope(req: Request): Promise<{ userId: string; phone: string | null; where: any }> {
+  const userId = req.user!.id;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { phone: true } });
+  const phone = user?.phone || null;
+  const where = phone ? { OR: [{ userId }, { userId: null, phone }] } : { userId };
+  return { userId, phone, where };
+}
+
+/**
  * GET /api/user/addresses
  * GET /api/user/address
  * Fetch all saved delivery addresses for the user
  */
 export const getUserAddress = asyncHandler(async (req: Request, res: Response) => {
-  const phone = (req.query.phone as string) || (req.query.userPhone as string) || (req as any).user?.phone;
-  const userId = (req.query.userId as string) || (req as any).user?.id;
-
-  const whereClause: any = userId
-    ? (phone ? { OR: [{ userId }, { phone }] } : { userId })
-    : (phone ? { phone } : {});
+  const { where: whereClause } = await ownerScope(req);
 
   const rawAddresses = await prisma.userAddress.findMany({
     where: whereClause,
@@ -68,7 +76,7 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
   const {
     id,
     name,
-    phone = (req as any).user?.phone || "",
+    phone: bodyPhone,
     houseNo,
     street,
     landmark,
@@ -77,6 +85,9 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
     pincode,
     isDefault = true,
   } = req.body;
+
+  const scope = await ownerScope(req);
+  const phone = String(bodyPhone || scope.phone || "");
 
   if (!name || !pincode) {
     res.status(400).json({
@@ -89,16 +100,22 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
   // If setting this address as default, unset previous defaults
   if (isDefault) {
     await prisma.userAddress.updateMany({
-      where: { phone },
+      where: scope.where,
       data: { isDefault: false },
     });
   }
 
   let record: any;
   if (id && !id.startsWith("addr_local_")) {
+    const owned = await prisma.userAddress.findFirst({ where: { AND: [{ id }, scope.where] }, select: { id: true } });
+    if (!owned) {
+      res.status(404).json({ success: false, error: "Address not found" });
+      return;
+    }
     record = await prisma.userAddress.update({
       where: { id },
       data: {
+        userId: scope.userId,
         name,
         phone,
         houseNo: houseNo || "",
@@ -113,6 +130,7 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
   } else {
     record = await prisma.userAddress.create({
       data: {
+        userId: scope.userId,
         name,
         phone,
         houseNo: houseNo || "",
@@ -153,10 +171,15 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
  */
 export const deleteUserAddress = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const scope = await ownerScope(req);
 
-  await prisma.userAddress.delete({
-    where: { id },
+  const result = await prisma.userAddress.deleteMany({
+    where: { AND: [{ id }, scope.where] },
   });
+  if (result.count === 0) {
+    res.status(404).json({ success: false, error: "Address not found" });
+    return;
+  }
 
   res.status(200).json({
     success: true,

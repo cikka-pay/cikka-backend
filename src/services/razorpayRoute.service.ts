@@ -2,6 +2,7 @@ import axios from "axios";
 import crypto from "crypto";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
+import { inferIndianStateFromPincode } from "./shipway.service";
 
 export interface CreateLinkedAccountDTO {
   sellerId: string;
@@ -120,8 +121,8 @@ export const razorpayRouteService = {
           registered: {
             street1: data.address?.line1 || "Shop 12",
             street2: "Main Market Road",
-            city: data.address?.city || "Mumbai",
-            state: data.address?.state || "MAHARASHTRA",
+            city: data.address?.city || "",
+            state: (data.address?.state || inferIndianStateFromPincode(data.address?.pincode, data.address?.city)).toUpperCase(),
             postal_code: data.address?.pincode || "400001",
             country: "IN",
           },
@@ -504,8 +505,8 @@ export const razorpayRouteService = {
    * 6. Verify incoming Razorpay Webhook signature
    */
   verifyWebhookSignature(rawBody: string | Buffer, signature: string): boolean {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "cikka_webhook_secret_default";
-    if (!signature) return false;
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!signature || !webhookSecret) return false;
 
     const bodyString = typeof rawBody === "string" ? rawBody : rawBody.toString("utf-8");
     const expectedSignature = crypto

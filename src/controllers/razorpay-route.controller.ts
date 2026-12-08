@@ -15,16 +15,36 @@ import { disburseSettlement } from "../services/settlement.service";
  */
 export const handleRouteWebhook = asyncHandler(async (req: Request, res: Response) => {
   const signature = (req.headers["x-razorpay-signature"] as string) || "";
-  const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+  const rawBody = (req as any).rawBody as Buffer | undefined;
 
-  // If signature is supplied, verify it
-  if (signature && process.env.RAZORPAY_WEBHOOK_SECRET) {
-    const isValid = razorpayRouteService.verifyWebhookSignature(rawBody, signature);
-    if (!isValid) {
-      console.warn("[Razorpay Route Webhook] Invalid webhook signature received.");
-      res.status(400).json({ success: false, error: "Invalid webhook signature" });
+  // Signature is mandatory: no header, no configured secret, or no raw body => reject.
+  if (!process.env.RAZORPAY_WEBHOOK_SECRET) {
+    console.error("[Razorpay Route Webhook] RAZORPAY_WEBHOOK_SECRET is not configured; rejecting.");
+    res.status(503).json({ success: false, error: "Webhook not configured" });
+    return;
+  }
+  if (!signature || !rawBody || !razorpayRouteService.verifyWebhookSignature(rawBody, signature)) {
+    console.warn("[Razorpay Route Webhook] Missing or invalid webhook signature.");
+    res.status(401).json({ success: false, error: "Invalid webhook signature" });
+    return;
+  }
+
+  // Replay / duplicate guard keyed by Razorpay's event id.
+  const eventId = (req.headers["x-razorpay-event-id"] as string) || "";
+  if (!eventId) {
+    res.status(400).json({ success: false, error: "Missing event id" });
+    return;
+  }
+  try {
+    await prisma.webhookEvent.create({
+      data: { provider: "razorpay", eventId, event: String(req.body?.event || "") },
+    });
+  } catch (dupErr: any) {
+    if (dupErr?.code === "P2002") {
+      res.status(200).json({ success: true, duplicate: true });
       return;
     }
+    throw dupErr;
   }
 
   const event = req.body?.event;
@@ -155,7 +175,8 @@ export const triggerRouteDisburse = asyncHandler(async (req: Request, res: Respo
  * Manually creates or syncs a seller's linked account on Razorpay Route
  */
 export const createLinkedAccountHandler = asyncHandler(async (req: Request, res: Response) => {
-  const sellerId = req.seller?.id || req.body.sellerId;
+  // Admin-only route (see razorpay-route.routes.ts); sellerId identifies the target seller.
+  const sellerId = req.body?.sellerId;
   if (!sellerId) {
     res.status(400).json({ success: false, error: "Seller ID is required" });
     return;

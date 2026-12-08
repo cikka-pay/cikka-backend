@@ -8,6 +8,7 @@ import { BUSINESS_TYPE_MAP, FULFILLMENT_TYPE_MAP, SETTLEMENT_CYCLE_MAP } from ".
 import { sendSellerWaitlistEmail } from "../utils/resend";
 import { generateApplicationId } from "../services/auth.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import {
   getPennyDropCountInLast24Hours,
   recordPennyDropCall,
@@ -401,6 +402,13 @@ export const updateStep5 = asyncHandler(async (req: Request, res: Response) => {
       onboardingStatus: "SUBMITTED",
     },
   }).catch(() => {});
+
+  // Register seller's real pickup address as a Shipway warehouse (non-blocking)
+  if (data.pickupAddress) {
+    ensureSellerShipwayWarehouse(sellerId).catch((err) => {
+      console.warn(`[Shipway Warehouse Sync Notice] Seller #${sellerId}:`, err?.message || err);
+    });
+  }
 
   // Dispatch Resend "Application Under Review" Email to Seller ONCE on initial submission
   const isFirstSubmission = !existingSeller?.onboardingStatus || existingSeller.onboardingStatus === "INCOMPLETE";

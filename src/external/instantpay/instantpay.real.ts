@@ -101,7 +101,10 @@ export const instantpayReal: InstantPayClient = {
       console.log(`🛡️ [InstantPay Real Guard] Blocking outbound InstantPay API request for bypass PAN: ${pan}`);
       return instantpayStub.verifyPan(panOrOptions);
     }
-    const externalRef = options.externalRef || `ref_${Date.now()}`;
+    const externalRef =
+      options.externalRef && /^[a-zA-Z0-9]+$/.test(options.externalRef)
+        ? options.externalRef
+        : `REF${Date.now()}${Math.floor(Math.random() * 1000)}`;
     const latitude = options.latitude || "23.0000";
     const longitude = options.longitude || "45.0000";
 
@@ -168,6 +171,32 @@ export const instantpayReal: InstantPayClient = {
           } catch {
             data = { statuscode: "ERR", status: retryText, message: retryText };
           }
+        }
+      }
+
+      if (
+        String(data.status || "").toLowerCase().includes("unknown method") ||
+        String(data.message || "").toLowerCase().includes("unknown method")
+      ) {
+        const fallbackEndpoint = `${config.instantpayBaseUrl}/identity/verifyPan`;
+        console.warn(`[InstantPay Real Notice] verifyPanPlus returned Unknown Method. Retrying with ${fallbackEndpoint}`);
+        const fbRes = await fetch(fallbackEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Ipay-Client-Id": config.instantpayClientId,
+            "X-Ipay-Client-Secret": config.instantpayClientSecret,
+            "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+            "X-Ipay-Endpoint-Ip": config.instantpayEndpointIp || "2409:40c4:1161:bcab:ce9:f7f4:42e1:f933",
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(20000),
+        });
+        const fbText = await fbRes.text();
+        try {
+          data = JSON.parse(fbText);
+        } catch {
+          data = { statuscode: "ERR", status: fbText, message: fbText };
         }
       }
 
@@ -437,7 +466,10 @@ export const instantpayReal: InstantPayClient = {
       typeof cinOrOptions === "string" ? { cin: cinOrOptions } : cinOrOptions;
 
     const cin = options.cin.toUpperCase().trim();
-    const externalRef = options.externalRef || `ref_${Date.now()}`;
+    const externalRef =
+      options.externalRef && /^[a-zA-Z0-9]+$/.test(options.externalRef)
+        ? options.externalRef
+        : `REF${Date.now()}${Math.floor(Math.random() * 1000)}`;
     const latitude = options.latitude || "23.0000";
     const longitude = options.longitude || "45.0000";
 
@@ -925,5 +957,150 @@ export const instantpayReal: InstantPayClient = {
       console.error(`[InstantPay Real Error] verifyBankAccount failed: ${err.message}`);
       return instantpayStub.verifyBankAccount(options);
     }
+  },
+
+  async verifyDigiLockerAccount(options) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.verifyDigiLockerAccount(options);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/verifyAccount`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+          "X-Ipay-Client-Id": config.instantpayClientId,
+          "X-Ipay-Client-Secret": config.instantpayClientSecret,
+          "X-Ipay-Endpoint-Ip": endpointIp,
+        },
+        body: JSON.stringify({
+          ...(options.mobileNumber ? { mobileNumber: options.mobileNumber } : {}),
+          ...(options.aadhaarNumber ? { aadhaarNumber: options.aadhaarNumber } : {}),
+          externalRef: options.externalRef || `dl_chk_${Date.now()}`,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const data: any = await response.json().catch(() => ({}));
+      const isSuccess = data.statuscode === "TXN" || data.status === "Success";
+      const registered = Boolean(
+        data?.data?.isAccountExists ??
+        data?.data?.accountExists ??
+        data?.data?.registered ??
+        isSuccess
+      );
+      return {
+        registered,
+        userFlow: registered ? "SIGNIN" : "SIGNUP",
+        rawResponse: data,
+      };
+    } catch (err: any) {
+      console.error(`[InstantPay Real Error] verifyDigiLockerAccount failed: ${err.message}`);
+      return { registered: false, userFlow: "SIGNUP", rawResponse: { error: err.message } };
+    }
+  },
+
+  async createDigiLockerUrl(options) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.createDigiLockerUrl(options);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({
+        externalRef: options.externalRef,
+        redirectionUrl: options.redirectionUrl,
+        userFlow: options.userFlow,
+        latitude: options.latitude,
+        longitude: options.longitude,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    if (!response.ok || (data.statuscode && data.statuscode !== "TXN")) {
+      console.error("[InstantPay DigiLocker Create URL Error]", response.status, data);
+      const err: any = new Error(data.status || data.message || `DigiLocker Create URL failed (${response.status})`);
+      err.statusCode = 400;
+      throw err;
+    }
+    return {
+      referenceId: data?.data?.referenceId || "",
+      url: data?.data?.url || "",
+      status: data?.data?.status || "PENDING",
+      rawResponse: data,
+    };
+  },
+
+  async getDigiLockerStatus(referenceId: string) {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.getDigiLockerStatus(referenceId);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/status`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({ referenceId }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    return {
+      referenceId: data?.data?.referenceId || referenceId,
+      status: data?.data?.status || "PENDING",
+      rawResponse: data,
+    };
+  },
+
+  async fetchDigiLockerDocument(referenceId: string, documentType = "PANCR") {
+    if (!config.instantpayClientId || !config.instantpayClientSecret) {
+      return instantpayStub.fetchDigiLockerDocument(referenceId, documentType);
+    }
+    const endpoint = `${config.instantpayBaseUrl}/identity/digiLocker/document`;
+    const endpointIp = config.instantpayEndpointIp || "127.0.0.1";
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-Ipay-Auth-Code": config.instantpayAuthSecret || "1",
+        "X-Ipay-Client-Id": config.instantpayClientId,
+        "X-Ipay-Client-Secret": config.instantpayClientSecret,
+        "X-Ipay-Endpoint-Ip": endpointIp,
+      },
+      body: JSON.stringify({ referenceId, documentType }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await response.json().catch(() => ({}));
+    const payload = data?.data || {};
+    const panNumber = payload.panNumber || payload.pan || payload.idNumber || payload.documentNumber || undefined;
+    const name = payload.name || payload.fullName || payload.holderName || undefined;
+    const dob = payload.dob || payload.dateOfBirth || undefined;
+    const valid = Boolean((data.statuscode === "TXN" || data.status === "Success") && panNumber);
+    return {
+      valid,
+      panNumber: panNumber ? String(panNumber).toUpperCase() : undefined,
+      name,
+      dob,
+      documentType,
+      rawResponse: data,
+    };
   },
 };

@@ -1,10 +1,12 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
-import { Prisma, ReturnStatus, NotificationType } from "../generated/prisma/client";
-import { shipwayService } from "../services/shipway.service";
+import { Prisma, ReturnStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
+import { shipwayService, inferIndianStateFromPincode } from "../services/shipway.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayService } from "../services/razorpay.service";
+import { walletService } from "../services/wallet.service";
+import { createUserNotificationSafely } from "../utils/userNotifications";
 
 export const listReturns = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -94,9 +96,11 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
         customerName: ret.order.customerName,
         customerPhone: "9876543210",
         customerAddress: `Customer Residence, ${ret.order.customerCity || "City"}`,
-        customerCity: ret.order.customerCity || "Mumbai",
-        customerState: "Maharashtra",
-        customerPincode: "400001",
+        customerCity: ret.order.customerCity || "",
+        customerState:
+          (ret.order as any).shippingState ||
+          inferIndianStateFromPincode((ret.order as any).shippingPincode, ret.order.customerCity),
+        customerPincode: (ret.order as any).shippingPincode || "400001",
         warehousePincode,
         warehouseCity,
         productName: ret.product.name,
@@ -130,14 +134,25 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
   if (status === "APPROVED" || status === "REFUNDED") {
     try {
       // Find the pending settlement associated with this seller and order
-      const settlement = await prisma.settlement.findFirst({
+      const settlement = (await prisma.settlement.findFirst({
+        where: {
+          sellerId,
+          transferStatus: "ON_HOLD",
+          razorpayTransferId: { not: null },
+          OR: [
+            { orderId: ret.order.id },
+            { orderNumber: ret.order.orderNumber },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+      })) || (await prisma.settlement.findFirst({
         where: {
           sellerId,
           transferStatus: "ON_HOLD",
           razorpayTransferId: { not: null },
         },
         orderBy: { createdAt: "desc" },
-      });
+      }));
 
       if (settlement && settlement.razorpayTransferId) {
         console.log(`[Return Clawback] Initiating reversal for transfer ${settlement.razorpayTransferId}`);
@@ -176,15 +191,44 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
       }
 
       // If status is REFUNDED, issue customer card/points refund
-      if (status === "REFUNDED" && settlement?.razorpayPaymentId) {
-        customerRefundResult = await razorpayService.refundPayment(
-          settlement.razorpayPaymentId,
-          Math.round(Number(ret.refundAmount) * 100),
-          {
-            returnId: ret.id,
-            orderNumber: ret.order.orderNumber,
+      if (status === "REFUNDED") {
+        if (settlement?.razorpayPaymentId) {
+          customerRefundResult = await razorpayService.refundPayment(
+            settlement.razorpayPaymentId,
+            Math.round(Number(ret.refundAmount) * 100),
+            {
+              returnId: ret.id,
+              orderNumber: ret.order.orderNumber,
+            }
+          );
+        }
+
+        // Rewards Store CI Points Restoration: If this order was redeemed with points, refund them
+        if (
+          (ret.order.orderNumber.startsWith("ORD-RW-") || ret.order.customerName?.includes("RDM-")) &&
+          ret.order.userId
+        ) {
+          try {
+            const burnedPoints = Number(ret.order.totalAmount);
+            if (burnedPoints > 0) {
+              await walletService.creditPoints(
+                ret.order.userId,
+                burnedPoints,
+                WalletTxType.EARN_ADMIN,
+                {
+                  description: "Order Returned • Points Restored",
+                  idempotencyKey: `RETURN_REWARD_RESTORE:${ret.id}`,
+                  orderId: ret.order.orderNumber,
+                }
+              );
+              console.log(
+                `[Reward Store Return] Restored ${burnedPoints} CI Points to user ${ret.order.userId} for Return #${ret.id}`
+              );
+            }
+          } catch (restoreErr: any) {
+            console.warn("[Reward Points Restoration Warning]:", restoreErr.message);
           }
-        );
+        }
       }
     } catch (clawbackErr: any) {
       console.warn("[Return Clawback/Refund Error]:", clawbackErr.message || clawbackErr);
@@ -197,6 +241,45 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     include: { order: true, product: true },
   });
 
+  if (updatedReturn.order?.userId) {
+    const returnStatusMsgs: Record<string, { title: string; body: string }> = {
+      APPROVED: {
+        title: `Return Approved · #${updatedReturn.order.orderNumber}`,
+        body: `Your return for ${updatedReturn.product?.name || "your item"} is approved. Reverse pickup is being scheduled.`,
+      },
+      REJECTED: {
+        title: `Return Update · #${updatedReturn.order.orderNumber}`,
+        body: `Your return request for ${updatedReturn.product?.name || "your item"} could not be approved.`,
+      },
+      REFUNDED: {
+        title: `Refund Processed · #${updatedReturn.order.orderNumber}`,
+        body: `₹${Number(updatedReturn.refundAmount).toLocaleString("en-IN")} refund has been initiated to your original payment method.`,
+      },
+    };
+    const msg = returnStatusMsgs[String(status).toUpperCase()];
+    if (msg) {
+      await createUserNotificationSafely({
+        userId: updatedReturn.order.userId,
+        category: "orders",
+        title: msg.title,
+        body: msg.body,
+        screen: "orders",
+        params: {
+          highlightOrderId: updatedReturn.order.id,
+          orderNumber: updatedReturn.order.orderNumber,
+        },
+        actionLabel: "Track Order",
+        metadata: {
+          type: "RETURN_UPDATE",
+          orderId: updatedReturn.order.id,
+          orderNumber: updatedReturn.order.orderNumber,
+          returnId: updatedReturn.id,
+          status: String(status),
+        },
+      });
+    }
+  }
+
   res.json({
     ...updatedReturn,
     reverseDetails,
@@ -207,27 +290,39 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
 
 export const createReturn = asyncHandler(async (req: Request, res: Response) => {
   const { orderId, orderNumber, productId, reason, refundAmount } = req.body;
+  const authUserId = (req as any).user?.id;
+  const authUserPhone = (req as any).user?.phone;
+
+  if (!orderId && !orderNumber) {
+    res.status(400).json({ error: "orderId or orderNumber is required to initiate a return" });
+    return;
+  }
 
   let order = null;
   if (orderId) {
     order = await prisma.order.findUnique({
       where: { id: orderId },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
+      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
     });
   } else if (orderNumber) {
     order = await prisma.order.findUnique({
       where: { orderNumber },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
-    });
-  } else {
-    order = await prisma.order.findFirst({
-      orderBy: { createdAt: "desc" },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
+      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
     });
   }
 
   if (!order) {
     res.status(404).json({ error: "Order not found to initiate return" });
+    return;
+  }
+
+  // Authorization check: User can only return their own order
+  if (authUserId && order.userId && order.userId !== authUserId) {
+    res.status(403).json({ error: "Unauthorized: You can only return your own orders" });
+    return;
+  }
+  if (authUserPhone && order.user?.phone && order.user.phone !== authUserPhone && (!order.userId || order.userId !== authUserId)) {
+    res.status(403).json({ error: "Unauthorized: You can only return your own orders" });
     return;
   }
 
@@ -240,8 +335,13 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
     prodId = anyProd?.id;
   }
 
-  const effectiveRefundAmount =
-    refundAmount !== undefined ? Number(refundAmount) : Number(order.totalAmount);
+  const maxAllowed = Number(order.totalAmount);
+  const requestedAmount = refundAmount !== undefined ? Number(refundAmount) : maxAllowed;
+  if (isNaN(requestedAmount) || requestedAmount <= 0) {
+    res.status(400).json({ error: "Invalid refund amount requested" });
+    return;
+  }
+  const effectiveRefundAmount = Math.min(requestedAmount, maxAllowed);
 
   // =========================================================================
   // SCENARIO 1: ORDER IS IN-TRANSIT (Cancellation / Return before delivery)
@@ -331,7 +431,20 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
       },
     }).catch(() => {});
 
-    res.status(201).json({
+    if (order.userId) {
+      await createUserNotificationSafely({
+        userId: order.userId,
+        category: "orders",
+        title: `In-Transit Return Approved · #${order.orderNumber}`,
+        body: `₹${effectiveRefundAmount.toFixed(2)} instant refund initiated for your cancelled transit parcel.`,
+        screen: "orders",
+        params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+        actionLabel: "Track Order",
+        metadata: { type: "RETURN_UPDATE", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+      });
+    }
+
+  res.status(201).json({
       success: true,
       inTransit: true,
       autoApproved: true,
@@ -377,6 +490,19 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
     },
   }).catch(() => {});
 
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Return Requested · #${order.orderNumber}`,
+      body: `We received your return request for ${ret.product?.name || "your item"}. Seller review is underway.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: { type: "RETURN_REQUESTED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+    });
+  }
+
   res.status(201).json({
     success: true,
     inTransit: false,
@@ -397,9 +523,16 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
  */
 export const createExchange = asyncHandler(async (req: Request, res: Response) => {
   const { orderId, orderNumber, productId, newProductId, newVariantId, reason } = req.body;
+  const authUserId = (req as any).user?.id;
+  const authUserPhone = (req as any).user?.phone;
 
   if (!newProductId) {
     res.status(400).json({ error: "newProductId is required to process an exchange" });
+    return;
+  }
+
+  if (!orderId && !orderNumber) {
+    res.status(400).json({ error: "orderId or orderNumber is required to process an exchange" });
     return;
   }
 
@@ -407,22 +540,27 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
   if (orderId) {
     order = await prisma.order.findUnique({
       where: { id: orderId },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
+      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
     });
   } else if (orderNumber) {
     order = await prisma.order.findUnique({
       where: { orderNumber },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
-    });
-  } else {
-    order = await prisma.order.findFirst({
-      orderBy: { createdAt: "desc" },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
+      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
     });
   }
 
   if (!order) {
     res.status(404).json({ error: "Original order not found for exchange" });
+    return;
+  }
+
+  // Authorization check: User can only exchange their own order
+  if (authUserId && order.userId && order.userId !== authUserId) {
+    res.status(403).json({ error: "Unauthorized: You can only exchange your own orders" });
+    return;
+  }
+  if (authUserPhone && order.user?.phone && order.user.phone !== authUserPhone && (!order.userId || order.userId !== authUserId)) {
+    res.status(403).json({ error: "Unauthorized: You can only exchange your own orders" });
     return;
   }
 
@@ -477,9 +615,11 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
       customerName: order.customerName,
       customerPhone: "9876543210",
       customerAddress: `Customer Residence, ${order.customerCity || "City"}`,
-      customerCity: order.customerCity || "Mumbai",
-      customerState: "Maharashtra",
-      customerPincode: "400001",
+      customerCity: order.customerCity || "",
+      customerState:
+        (order as any).shippingState ||
+        inferIndianStateFromPincode((order as any).shippingPincode, order.customerCity),
+      customerPincode: (order as any).shippingPincode || "400001",
       warehousePincode: pickupAddress?.pincode || "122008",
       warehouseCity: pickupAddress?.city || "Gurugram",
       productName: ret.product?.name || "Original Item",
@@ -745,6 +885,24 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
         },
       },
     }).catch(() => {});
+  }
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Exchange Confirmed · #${order.orderNumber}`,
+      body: `Your exchange to ${newProduct.name} is approved and scheduled.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: {
+        type: "EXCHANGE_CONFIRMED",
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        returnId: ret.id,
+      },
+    });
   }
 
   res.status(201).json({

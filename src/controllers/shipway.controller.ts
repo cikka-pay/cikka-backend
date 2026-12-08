@@ -1,5 +1,13 @@
 import { Request, Response } from "express";
-import { shipwayService, SHIPWAY_STATUS_MAP } from "../services/shipway.service";
+import {
+  shipwayService,
+  SHIPWAY_STATUS_MAP,
+  inferIndianStateFromPincode,
+  isGenericCarrierDisplayLabel,
+  resolveOrderExpressMode,
+} from "../services/shipway.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
+import { createUserNotificationSafely } from "../utils/userNotifications";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -23,18 +31,25 @@ function mapShipwayToPrismaStatus(shipwayStatus: string): OrderStatus | null {
  */
 export const dispatchOrder = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller?.id;
-  const { orderId, carrierId, carrierName, shippingMode = "standard" } = req.body;
+  const isAdmin = Boolean(req.admin?.id);
+
+  if (!sellerId && !isAdmin) {
+    res.status(401).json({ success: false, error: "Seller or admin authentication required" });
+    return;
+  }
+
+  const { orderId, carrierId, carrierName, shippingMode } = req.body;
 
   if (!orderId) {
     res.status(400).json({ success: false, error: "orderId is required" });
     return;
   }
 
-  // Find order scoped to seller (or allow admin/first seller fallback)
+  // Find order scoped to seller (or allow admin to dispatch any order)
   const orderWhere: any = {
     OR: [{ id: orderId }, { orderNumber: orderId }],
   };
-  if (sellerId) {
+  if (sellerId && !isAdmin) {
     orderWhere.sellerId = sellerId;
   }
 
@@ -43,48 +58,75 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     include: {
       items: { include: { product: true } },
       seller: { include: { onboarding: true } },
+      settlements: { select: { ledgerBreakdown: true }, take: 1 },
     },
   });
 
   if (!order) {
-    res.status(404).json({ success: false, error: "Order not found" });
+    res.status(404).json({ success: false, error: "Order not found or not owned by seller" });
     return;
   }
 
-  // Resolve Seller Pickup Pincode from onboarding
+  // Resolve Seller Pickup Warehouse & Pincode from onboarding
+  const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
   const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-  const fromPincode = pickupAddress?.pincode || pickupAddress?.pin || "122008";
-  const toPincode = (order as any).pincode || "110001";
+  const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "";
+  const toPincode = order.pincode || "";
+  const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
+  const toPhone = order.customerPhone || "";
+  const toEmail = order.customerEmail || "customer@cikka.club";
 
-  // Calculate or use requested courier
+  const isExpressOrder = resolveOrderExpressMode(order, shippingMode);
+  const resolvedShippingMode: "standard" | "express_24_48h" = isExpressOrder ? "express_24_48h" : "standard";
+  const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
+
+  // Use seller-requested carrier, order's pre-selected carrier (excluding generic UI labels), or optimal carrier
   let selectedCarrier: any = null;
-  if (carrierName) {
+  if (carrierName && !isGenericCarrierDisplayLabel(carrierName)) {
     selectedCarrier = {
       courier_name: carrierName,
-      carrier_id: carrierId || "1",
+      carrier_id: carrierId || undefined,
       selection_reason: "Seller Selected",
     };
-  } else {
+  } else if (order.courier && !isGenericCarrierDisplayLabel(order.courier)) {
+    selectedCarrier = {
+      courier_name: order.courier,
+      carrier_id: carrierId || undefined,
+      selection_reason: "Pre-Selected at Checkout",
+    };
+  } else if (fromPincode && toPincode) {
     selectedCarrier = await shipwayService.selectOptimalCarrier(
       fromPincode,
       toPincode,
       "prepaid",
       0.5,
-      shippingMode as any
+      resolvedShippingMode
     );
   }
 
-  // Push to Shipway and request real carrier AWB allocation
+  // Push to Shipway and request real carrier AWB allocation & manifest
   const pushRes = await shipwayService.pushOrderData({
     order_id: order.orderNumber,
     carrier_name: selectedCarrier?.courier_name,
     carrier_id: selectedCarrier?.carrier_id,
+    warehouse_id: sellerWh?.warehouseId,
+    return_warehouse_id: sellerWh?.warehouseId,
+    shipping_mode: resolvedShippingMode,
     customer_name: order.customerName,
-    delivery_address: `${order.customerCity || "City"}, Pincode: ${toPincode}`,
-    city: order.customerCity || "Mumbai",
+    customer_email: toEmail,
+    customer_phone: toPhone,
+    delivery_address: toAddress,
+    city: order.customerCity || "",
+    state: toState,
     pincode: toPincode,
     pickup_pincode: fromPincode,
     total_amount: Number(order.totalAmount),
+    products: order.items?.map((it) => ({
+      product: it.product?.name || "Cikka Product",
+      price: Number(it.unitPrice),
+      product_code: it.product?.sku || it.productId,
+      product_quantity: it.quantity,
+    })),
   });
 
   if (pushRes.status === "failed" || !pushRes.awb_number) {
@@ -97,17 +139,40 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
 
   const realAwb = pushRes.awb_number;
   const courierTitle = pushRes.carrier_name || selectedCarrier?.courier_name || "Shipway Partner";
+  const labelUrl = pushRes.label_url || `https://app.shipway.com/label/${encodeURIComponent(realAwb)}`;
 
-  // Update Order in database with official carrier details
+  // Update Order in database with official carrier details & SHIPPED (In Transit) status
   const updatedOrder = await prisma.order.update({
     where: { id: order.id },
     data: {
       status: OrderStatus.SHIPPED,
       trackingNumber: realAwb,
       courier: courierTitle,
+      ...(pushRes.shipway_order_id ? { shipwayOrderId: pushRes.shipway_order_id } : {}),
+      ...(pushRes.shipway_shipment_id ? { shipwayShipmentId: pushRes.shipway_shipment_id } : {}),
+      shippingLabelUrl: labelUrl,
     },
     include: { items: { include: { product: true } } },
   });
+
+  if (order.userId) {
+    const firstItemName = updatedOrder.items?.[0]?.product?.name || "Cikka Order";
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: `Order In Transit · ${firstItemName}`,
+      body: `Dispatched via ${courierTitle}. Tracking AWB: ${realAwb}.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: {
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        awb: realAwb,
+        courier: courierTitle,
+      },
+    });
+  }
 
   // Create In-App Notification for Seller
   if (order.sellerId) {
@@ -143,6 +208,13 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
  */
 export const bookReversePickup = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller?.id;
+  const isAdmin = Boolean(req.admin?.id);
+
+  if (!sellerId && !isAdmin) {
+    res.status(401).json({ success: false, error: "Seller or admin authentication required" });
+    return;
+  }
+
   const { returnId, carrierName } = req.body;
 
   if (!returnId) {
@@ -163,6 +235,11 @@ export const bookReversePickup = asyncHandler(async (req: Request, res: Response
     return;
   }
 
+  if (sellerId && !isAdmin && returnRecord.order?.sellerId !== sellerId) {
+    res.status(403).json({ success: false, error: "Unauthorized: return does not belong to your store" });
+    return;
+  }
+
   // Seller warehouse pickup destination
   const pickupAddress = returnRecord.order?.seller?.onboarding?.pickupAddress as any;
   const warehousePincode = pickupAddress?.pincode || "122008";
@@ -174,9 +251,11 @@ export const bookReversePickup = asyncHandler(async (req: Request, res: Response
     customerName: returnRecord.order.customerName,
     customerPhone: "9876543210",
     customerAddress: `Customer Residence, ${returnRecord.order.customerCity || "City"}`,
-    customerCity: returnRecord.order.customerCity || "Mumbai",
-    customerState: "Maharashtra",
-    customerPincode: "400001",
+    customerCity: returnRecord.order.customerCity || "",
+    customerState:
+      (returnRecord.order as any).shippingState ||
+      inferIndianStateFromPincode((returnRecord.order as any).shippingPincode, returnRecord.order.customerCity),
+    customerPincode: (returnRecord.order as any).shippingPincode || "400001",
     warehousePincode,
     warehouseCity,
     productName: returnRecord.product?.name || "Returned Item",
@@ -226,10 +305,29 @@ export const bookReversePickup = asyncHandler(async (req: Request, res: Response
  * Action Non-Delivery Report (Reattempt, Update Address, or RTO)
  */
 export const resolveNdr = asyncHandler(async (req: Request, res: Response) => {
+  const sellerId = req.seller?.id;
+  const isAdmin = Boolean(req.admin?.id);
+
+  if (!sellerId && !isAdmin) {
+    res.status(401).json({ success: false, error: "Seller or admin authentication required" });
+    return;
+  }
+
   const { orderId, action, reattemptDate, updatedAddress, updatedPhone, remarks } = req.body;
 
   if (!orderId || !action) {
     res.status(400).json({ success: false, error: "orderId and action are required" });
+    return;
+  }
+
+  const orderWhere: any = { OR: [{ orderNumber: orderId }, { id: orderId }] };
+  if (sellerId && !isAdmin) {
+    orderWhere.sellerId = sellerId;
+  }
+
+  const order = await prisma.order.findFirst({ where: orderWhere });
+  if (!order) {
+    res.status(404).json({ success: false, error: "Order not found or not owned by seller" });
     return;
   }
 
@@ -238,11 +336,6 @@ export const resolveNdr = asyncHandler(async (req: Request, res: Response) => {
     updatedAddress,
     updatedPhone,
     remarks,
-  });
-
-  // Find and update local order notification if needed
-  const order = await prisma.order.findFirst({
-    where: { OR: [{ orderNumber: orderId }, { id: orderId }] },
   });
 
   if (order && order.sellerId) {
@@ -297,40 +390,80 @@ export const getShipwayDashboardStats = asyncHandler(async (req: Request, res: R
   });
 });
 
-async function resolveOrderLabelData(idOrAwb: string) {
+async function resolveOrderLabelData(idOrAwb: string, sellerId?: string, isAdmin?: boolean) {
   const cleanId = idOrAwb.replace(/^#/, "").trim();
 
+  const whereClause: any = {
+    OR: [
+      { id: cleanId },
+      { orderNumber: cleanId },
+      { orderNumber: `#${cleanId}` },
+      { trackingNumber: cleanId },
+    ],
+  };
+  if (sellerId && !isAdmin) {
+    whereClause.sellerId = sellerId;
+  }
+
   const order = await prisma.order.findFirst({
-    where: {
-      OR: [
-        { id: cleanId },
-        { orderNumber: cleanId },
-        { orderNumber: `#${cleanId}` },
-        { trackingNumber: cleanId },
-      ],
-    },
+    where: whereClause,
     include: {
       items: { include: { product: true } },
       seller: { include: { onboarding: true } },
     },
   });
 
-  if (!order || !order.trackingNumber) {
+  if (!order || (!order.trackingNumber && !order.shipwayOrderId && order.status === OrderStatus.PENDING)) {
     return null;
   }
 
-  const awb = order.trackingNumber;
+  const awb = order.trackingNumber || order.shipwayOrderId || order.orderNumber;
   const courier = order.courier || "Shipway Partner";
-  const sellerBiz = order.seller?.onboarding?.businessName || "Cikka Verified Merchant";
-  const sellerGst = order.seller?.onboarding?.gstNumber || "07AAAAA0000A1Z5";
-  const pickupAddr = order.seller?.onboarding?.pickupAddress as any;
-  const sellerAddress = pickupAddr?.addressLine1
-    ? `${pickupAddr.addressLine1}, ${pickupAddr.city || "Gurugram"}, ${pickupAddr.state || "Haryana"} - ${pickupAddr.pincode || "122008"}`
-    : "Seller Fulfillment Center";
+  const sellerBiz = order.seller?.onboarding?.businessName || order.seller?.businessName || "Cikka Verified Merchant";
+  const sellerGst = order.seller?.onboarding?.gstNumber || "";
+  const pickupAddr = (order.seller?.onboarding?.pickupAddress as any) || {};
+  const sellerStreet = pickupAddr?.line1 || pickupAddr?.addressLine1 || pickupAddr?.address || "";
+  const sellerCity = String(pickupAddr?.city || "").trim();
+  const sellerPin = String(pickupAddr?.pincode || pickupAddr?.pin || "").replace(/\D/g, "").slice(0, 6);
+  const sellerState =
+    String(pickupAddr?.state || "").trim() ||
+    (sellerPin ? inferIndianStateFromPincode(sellerPin, sellerCity) : "");
+  const sellerAddress = sellerStreet
+    ? [sellerStreet, sellerCity, sellerState, sellerPin].filter(Boolean).join(", ")
+    : [sellerCity, sellerState, sellerPin].filter(Boolean).join(", ") || "Seller Pickup Address";
 
   const customerName = order.customerName || "Customer";
-  const customerCity = order.customerCity || "City";
-  const labelUrl = `https://app.shipway.com/label/${encodeURIComponent(awb)}`;
+  const customerCity = order.customerCity || "";
+  const destPin = String(order.pincode || "").replace(/\D/g, "").slice(0, 6);
+  const customerAddress = order.shippingAddress || [customerCity, destPin].filter(Boolean).join(", ");
+
+  const toHubCode = (city: string, state: string, fallbackPin: string) => {
+    const c = city.toLowerCase();
+    if (c.includes("delhi")) return "DEL";
+    if (c.includes("mumbai") || c.includes("thane") || c.includes("navi mumbai")) return "BOM";
+    if (c.includes("bengaluru") || c.includes("bangalore")) return "BLR";
+    if (c.includes("hyderabad")) return "HYD";
+    if (c.includes("chennai")) return "MAA";
+    if (c.includes("kolkata")) return "CCU";
+    if (c.includes("pune")) return "PNQ";
+    if (c.includes("ahmedabad")) return "AMD";
+    if (c.includes("bhopal")) return "BHO";
+    if (c.includes("jaipur")) return "JAI";
+    if (c.includes("lucknow")) return "LKO";
+    if (c.includes("gurugram") || c.includes("gurgaon") || c.includes("noida")) return "DEL";
+    const alpha = (city || state || "").replace(/[^A-Za-z]/g, "").toUpperCase();
+    return alpha.slice(0, 3) || fallbackPin.slice(0, 3) || "IND";
+  };
+  const originHub = toHubCode(sellerCity, sellerState, sellerPin);
+  const destState = destPin ? inferIndianStateFromPincode(destPin, customerCity) : "";
+  const destHub = toHubCode(customerCity, destState, destPin);
+  const routingCode = [originHub, destHub, destPin || sellerPin].filter(Boolean).join(" / ");
+  const rawShipwayLabelUrl =
+    order.shippingLabelUrl && !order.shippingLabelUrl.includes("app.shipway.com/label/")
+      ? order.shippingLabelUrl
+      : null;
+  const printUrl = `/api/shipway/label/${encodeURIComponent(order.id)}/print`;
+  const labelUrl = rawShipwayLabelUrl || printUrl;
   const orderDate = new Date(order.createdAt).toLocaleDateString("en-IN", {
     day: "2-digit",
     month: "short",
@@ -342,15 +475,27 @@ async function resolveOrderLabelData(idOrAwb: string) {
     orderNumber: order.orderNumber.startsWith("#") ? order.orderNumber : `#${order.orderNumber}`,
     orderDate,
     awb,
+    hasOfficialAwb: Boolean(order.trackingNumber),
     courier,
+    routingCode,
+    packageWeight: "0.50 KG",
+    paymentMode: "PREPAID",
     consignee: {
       name: customerName,
+      phone: order.customerPhone || "",
+      address: customerAddress,
       city: customerCity,
+      state: destState,
+      pincode: destPin,
     },
     consignor: {
       name: sellerBiz,
       gstin: sellerGst,
       address: sellerAddress,
+      line1: sellerStreet,
+      city: sellerCity,
+      state: sellerState,
+      pincode: sellerPin,
     },
     items: order.items.map((it) => ({
       name: it.product?.name || "Catalog Product",
@@ -360,7 +505,8 @@ async function resolveOrderLabelData(idOrAwb: string) {
     })),
     declaredValue: Number(order.totalAmount || 0),
     labelUrl,
-    printUrl: labelUrl,
+    printUrl,
+    rawShipwayLabelUrl,
   };
 }
 
@@ -370,7 +516,10 @@ async function resolveOrderLabelData(idOrAwb: string) {
  */
 export const getShippingLabel = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
-  const labelData = await resolveOrderLabelData(id);
+  const sellerId = req.seller?.id;
+  const isAdmin = Boolean(req.admin?.id);
+
+  const labelData = await resolveOrderLabelData(id, sellerId, isAdmin);
 
   if (!labelData) {
     res.status(404).json({
@@ -380,7 +529,15 @@ export const getShippingLabel = asyncHandler(async (req: Request, res: Response)
     return;
   }
 
-  res.status(200).json({ success: true, data: labelData, labelUrl: labelData.labelUrl });
+  const baseUrl = `${req.protocol}://${req.get("host")}`;
+  const fullPrintUrl = `${baseUrl}${labelData.printUrl}`;
+  const resolvedLabelUrl = labelData.rawShipwayLabelUrl || fullPrintUrl;
+
+  res.status(200).json({
+    success: true,
+    data: { ...labelData, printUrl: fullPrintUrl, labelUrl: resolvedLabelUrl },
+    labelUrl: resolvedLabelUrl,
+  });
 });
 
 /**
@@ -389,7 +546,10 @@ export const getShippingLabel = asyncHandler(async (req: Request, res: Response)
  */
 export const printShippingLabel = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
-  const data = await resolveOrderLabelData(id);
+  const sellerId = req.seller?.id;
+  const isAdmin = Boolean(req.admin?.id);
+
+  const data = await resolveOrderLabelData(id, sellerId, isAdmin);
 
   if (!data || !data.labelUrl) {
     res.status(404).send(`
@@ -406,15 +566,112 @@ export const printShippingLabel = asyncHandler(async (req: Request, res: Respons
     return;
   }
 
-  // Direct 302 redirect to Shipway's official carrier PDF label
-  res.redirect(data.labelUrl);
+  if (data.rawShipwayLabelUrl) {
+    res.redirect(data.rawShipwayLabelUrl);
+    return;
+  }
+
+  const esc = (v: unknown) =>
+    String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const itemsRows = data.items
+    .map(
+      (it) =>
+        `<tr><td>${esc(it.name)}</td><td>${esc(it.sku)}</td><td style="text-align:center;">${it.qty}</td><td style="text-align:right;">&#8377;${it.price.toFixed(2)}</td></tr>`
+    )
+    .join("");
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.status(200).send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Shipping Label ${esc(data.orderNumber)}</title>
+  <style>
+    * { box-sizing: border-box; font-family: Arial, Helvetica, sans-serif; }
+    body { margin: 0; padding: 16px; background: #f3f4f6; }
+    .label { width: 4in; min-height: 6in; margin: 0 auto; background: #fff; border: 2px solid #111827; padding: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; border-bottom: 1.5px solid #111827; padding-bottom: 8px; margin-bottom: 8px; }
+    .brand { font-weight: 800; font-size: 16px; letter-spacing: 0.5px; }
+    .badge { background: #111827; color: #fff; padding: 3px 8px; font-size: 11px; font-weight: 700; border-radius: 3px; }
+    .awb-box { text-align: center; border-bottom: 1.5px solid #111827; padding: 8px 0; margin-bottom: 8px; }
+    .awb-code { font-family: monospace; font-size: 18px; font-weight: 700; letter-spacing: 2px; margin-top: 4px; }
+    .section { border-bottom: 1px solid #d1d5db; padding-bottom: 8px; margin-bottom: 8px; font-size: 12px; line-height: 1.4; }
+    .title { font-size: 10px; font-weight: 700; text-transform: uppercase; color: #4b5563; margin-bottom: 2px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
+    th, td { border-bottom: 1px solid #e5e7eb; padding: 4px 2px; text-align: left; }
+    .actions { text-align: center; margin-top: 12px; }
+    .btn { background: #111827; color: #fff; border: none; padding: 8px 16px; font-size: 13px; border-radius: 6px; cursor: pointer; }
+    @media print { body { background: #fff; padding: 0; } .actions { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="label">
+    <div class="row">
+      <div class="brand">CIKKA · ${esc(data.courier)}</div>
+      <div class="badge">PREPAID</div>
+    </div>
+    <div class="awb-box">
+      <div class="title">${data.hasOfficialAwb ? "AWB NUMBER" : "SHIPMENT / ORDER REF"}</div>
+      <div class="awb-code">${esc(data.awb)}</div>
+      <div style="font-size:11px;color:#4b5563;margin-top:2px;">Order ${esc(data.orderNumber)} · ${esc(data.orderDate)}</div>
+    </div>
+    <div class="section">
+      <div class="title">Deliver To</div>
+      <div><strong>${esc(data.consignee.name)}</strong></div>
+      <div>${esc(data.consignee.address)}</div>
+      ${data.consignee.phone ? `<div>Phone: ${esc(data.consignee.phone)}</div>` : ""}
+    </div>
+    <div class="section">
+      <div class="title">Pickup / Return From</div>
+      <div><strong>${esc(data.consignor.name)}</strong>${data.consignor.gstin ? ` · GSTIN: ${esc(data.consignor.gstin)}` : ""}</div>
+      <div>${esc(data.consignor.address)}</div>
+    </div>
+    <div class="section" style="border-bottom:none;">
+      <div class="title">Package Contents (Total: &#8377;${data.declaredValue.toFixed(2)})</div>
+      <table>
+        <thead><tr><th>Item</th><th>SKU</th><th style="text-align:center;">Qty</th><th style="text-align:right;">Price</th></tr></thead>
+        <tbody>${itemsRows}</tbody>
+      </table>
+    </div>
+  </div>
+  <div class="actions">
+    <button class="btn" onclick="window.print()">Print 4x6 Shipping Label</button>
+  </div>
+</body>
+</html>`);
 });
 
 /**
  * POST /api/shipway/push-order
  */
 export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
-  const { order_id, carrier_name, awb_number, customer_name, customer_email, customer_phone, delivery_address, city, state, pincode, total_amount } = req.body;
+  const sellerId = req.seller?.id;
+  const isAdmin = Boolean(req.admin?.id);
+
+  if (!sellerId && !isAdmin) {
+    res.status(401).json({ success: false, error: "Seller or admin authentication required" });
+    return;
+  }
+
+  const {
+    order_id,
+    carrier_name,
+    awb_number,
+    customer_name,
+    customer_email,
+    customer_phone,
+    delivery_address,
+    city,
+    state,
+    pincode,
+    total_amount,
+    shipping_mode,
+  } = req.body;
 
   if (!order_id) {
     res.status(400).json({ success: false, error: "order_id is required" });
@@ -433,6 +690,7 @@ export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
     state,
     pincode,
     total_amount,
+    shipping_mode,
   });
 
   res.status(200).json({
@@ -461,25 +719,60 @@ export const getShipmentDetails = asyncHandler(async (req: Request, res: Respons
     return;
   }
 
+  const cleanId = String(orderId).replace(/^#/, "").trim();
+
+  // Check if order exists in DB
+  const existingOrder = await prisma.order.findFirst({
+    where: {
+      OR: [{ orderNumber: cleanId }, { orderNumber: `#${cleanId}` }, { id: cleanId }, { trackingNumber: cleanId }],
+    },
+    select: { id: true, status: true, trackingNumber: true, courier: true, customerName: true },
+  });
+
+  // If order is still PENDING, do NOT mark as shipped!
+  // It MUST stay in PENDING so the seller can click 'Pack Order' in the dashboard!
+  if (existingOrder && existingOrder.status === OrderStatus.PENDING) {
+    res.status(200).json({
+      success: true,
+      status: "Success",
+      response: {
+        current_status: "Order Placed",
+        current_status_code: "PLCD",
+        carrier: existingOrder.courier || "Delhivery Express Air (0.5kg)",
+        customer_name: existingOrder.customerName || "Customer",
+        scans: [
+          {
+            status: "Order Placed by Customer",
+            location: "Cikka Mall Marketplace",
+            timestamp: new Date().toISOString(),
+            time: "Just Now",
+            remarks: "Order placed. Awaiting seller packaging and AWB generation from dashboard.",
+          },
+        ],
+      },
+    });
+    return;
+  }
+
   const result = await shipwayService.getOrderShipmentDetails(orderId as string);
 
-  // Sync live tracking status to the database order record
+  // Sync live tracking status to the database order record ONLY IF order has already been packed/shipped
   const liveAwb = result?.response?.awbno;
   const liveCarrier = result?.response?.carrier;
   const liveStatusCode = result?.response?.current_status_code;
   const mappedStatus = liveStatusCode ? mapShipwayToPrismaStatus(liveStatusCode) : null;
 
-  if (mappedStatus || (liveAwb && !liveAwb.startsWith("AWB-") && !liveAwb.startsWith("R-SW"))) {
-    prisma.order.updateMany({
-      where: {
-        OR: [{ orderNumber: orderId as string }, { id: orderId as string }],
-      },
-      data: {
-        ...(liveAwb && { trackingNumber: liveAwb }),
-        ...(liveCarrier && { courier: liveCarrier }),
-        ...(mappedStatus && { status: mappedStatus }),
-      },
-    }).catch((e) => console.warn(`[Order Tracking Sync Notice]: ${e.message}`));
+  if (existingOrder && existingOrder.status !== OrderStatus.PENDING) {
+    if (mappedStatus || (liveAwb && !liveAwb.startsWith("AWB-") && !liveAwb.startsWith("R-SW"))) {
+      prisma.order.update({
+        where: { id: existingOrder.id },
+        data: {
+          ...(liveAwb && { trackingNumber: liveAwb }),
+          ...(liveCarrier && { courier: liveCarrier }),
+          ...(mappedStatus && { status: mappedStatus }),
+        },
+      }).catch((e) => console.warn(`[Order Tracking Sync Notice]: ${e.message}`));
+    }
   }
 
   res.status(200).json({

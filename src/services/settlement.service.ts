@@ -13,6 +13,7 @@ export interface SellerSettlementProfile {
   flatOrderFee: number;
   settlementCycle: "T_PLUS_7" | "T_PLUS_14";
   isLocked: boolean;
+  isSpecialSeller: boolean;
   applicationId: string;
   brandName: string;
 }
@@ -22,7 +23,7 @@ export interface SellerSettlementProfile {
  * based on admin-defined SellerCommissionConfig and Onboarding data.
  * 
  * CORE RULES:
- * 1. Default commission is strictly 22.0% for every segment.
+ * 1. Default commission is 22.0% for normal sellers and 42.0% for special sellers (`seller.isSpecialSeller`).
  * 2. When the commission structure is finalized and signed by the seller, it is LOCKED
  *    to that particular brand model associated with their CKAxxxxxx ID.
  * 3. Settlement cycles are strictly limited to T+7 and T+14 only.
@@ -40,6 +41,7 @@ export async function getSellerSettlementProfile(
 
   const brandName = seller?.businessName || onboarding?.businessName || "Cikka Merchant Partner";
   const applicationId = onboarding?.applicationId || `CKA-${sellerId.slice(0, 6).toUpperCase()}`;
+  const isSpecialSeller = Boolean(seller?.isSpecialSeller);
 
   // Check if seller has formally signed and acknowledged the commission/agreement structure
   const isLocked = Boolean(
@@ -60,22 +62,28 @@ export async function getSellerSettlementProfile(
     }
   }
 
-  // 1. Resolve Commission Rate: Strict 22.0% default across every segment
-  let commissionRate = 22.0;
+  // 1. Resolve Commission Rate: 42.0% default for Special Sellers, 22.0% default for Normal Sellers
+  let commissionRate = isSpecialSeller ? 42.0 : 22.0;
   if (commissionConfig?.categoryCommissions && typeof commissionConfig.categoryCommissions === "object") {
     const ratesMap = commissionConfig.categoryCommissions as Record<string, number>;
+    let configuredRate: number | undefined;
     if (activeCategory && ratesMap[activeCategory] !== undefined) {
-      commissionRate = Number(ratesMap[activeCategory]);
+      configuredRate = Number(ratesMap[activeCategory]);
     } else {
       const matchedKey = Object.keys(ratesMap).find(
         (k) => activeCategory && k.toLowerCase() === activeCategory.toLowerCase()
       );
       if (matchedKey && ratesMap[matchedKey] !== undefined) {
-        commissionRate = Number(ratesMap[matchedKey]);
+        configuredRate = Number(ratesMap[matchedKey]);
       } else {
         const firstVal = Object.values(ratesMap)[0];
-        if (firstVal !== undefined) commissionRate = Number(firstVal);
+        if (firstVal !== undefined) configuredRate = Number(firstVal);
       }
+    }
+
+    if (configuredRate !== undefined) {
+      // If seller is marked Special Seller and config still holds the normal 22% baseline, promote to 42%
+      commissionRate = isSpecialSeller && configuredRate === 22.0 ? 42.0 : configuredRate;
     }
   }
 
@@ -101,6 +109,7 @@ export async function getSellerSettlementProfile(
     flatOrderFee,
     settlementCycle: cycle,
     isLocked,
+    isSpecialSeller,
     applicationId,
     brandName,
   };
