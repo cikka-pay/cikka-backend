@@ -1966,7 +1966,7 @@ export class HubbleRestClient {
 
         if (response.ok) {
           const json = (await response.json()) as any;
-          if (Array.isArray(json?.data) && json.data.length > 0) {
+          if (Array.isArray(json?.data)) {
             const activeOnly = json.data.filter((b: any) => b.status === 'ACTIVE');
             const resultList = activeOnly.length > 0 ? activeOnly : json.data;
             return {
@@ -2114,18 +2114,22 @@ export class HubbleRestClient {
     const { data: brand } = await this.getBrandById(dto.productId);
     const cardType = brand?.cardType || 'CARD_AND_PIN_NO_SECURED';
 
+    const rawPhone = String(dto.customerDetails?.phoneNumber || '9876543210').replace(/\D/g, '').slice(-10);
+    const sanitizedPhone = /^[6-9]\d{9}$/.test(rawPhone) ? rawPhone : '9876543210';
+
     const payload = {
       productId: dto.productId,
       referenceId,
       amount: dto.amount,
       discountAmount: dto.discountAmount || 0,
       denominationDetails: dto.denominationDetails,
-      customerDetails: dto.customerDetails || {
-        name: 'Cikka Member',
-        phoneNumber: '9876543210',
-        email: 'member@cikka.app',
+      customerDetails: {
+        name: dto.customerDetails?.name || 'Cikka Member',
+        phoneNumber: sanitizedPhone,
+        email: dto.customerDetails?.email || 'member@cikka.app',
       },
     };
+    console.log('[HubbleRestClient] placeOrder customerDetails:', payload.customerDetails);
 
     try {
       const token = await this.getAccessToken();
@@ -2178,6 +2182,16 @@ export class HubbleRestClient {
               isLiveApi: true,
             };
           }
+        } else {
+          const errText = await response.text().catch(() => '');
+          let errMsg = `Hubble order API error (${response.status})`;
+          try {
+            const parsed = JSON.parse(errText);
+            errMsg = parsed?.message || parsed?.error || parsed?.failureReason || errMsg;
+          } catch {
+            if (errText) errMsg = `${errMsg}: ${errText}`;
+          }
+          throw new Error(errMsg);
         }
       }
     } catch (err: any) {
