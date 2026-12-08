@@ -41,7 +41,7 @@ export const getOnboardingState = asyncHandler(async (req: Request, res: Respons
     await prisma.sellerOnboarding.update({
       where: { sellerId: seller.id },
       data: { applicationId: cikkaId },
-    }).catch(() => {});
+    }).catch(() => { });
     seller.onboarding.applicationId = cikkaId;
   }
 
@@ -51,7 +51,7 @@ export const getOnboardingState = asyncHandler(async (req: Request, res: Respons
     await prisma.sellerOnboarding.update({
       where: { sellerId: seller.id },
       data: { logoUrl: null },
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.json({
@@ -115,62 +115,74 @@ export const updateStep1 = asyncHandler(async (req: Request, res: Response) => {
     });
   }
 
-  const onboarding = await prisma.sellerOnboarding.update({
-    where: { sellerId },
-    data: {
-      businessName: data.businessName,
-      // Map UI human-readable label → Prisma enum (e.g. "pvt_ltd" → PRIVATE_LIMITED)
-      businessType: data.businessType ? BUSINESS_TYPE_MAP[data.businessType] ?? data.businessType : undefined,
-      yearEstablished: data.yearEstablished ? Number(data.yearEstablished) : undefined,
-      businessCategory: data.businessCategory,
-      description: data.description,
-      website: data.website,
-      completedSteps: 1,
-    },
-  });
+  const mappedBizType = data.businessType
+    ? BUSINESS_TYPE_MAP[data.businessType] ?? data.businessType
+    : undefined;
+  const dateOfIncorporation = data.dateOfIncorporation ? String(data.dateOfIncorporation).trim() : undefined;
+  const dateOfBirth = data.dateOfBirth ? String(data.dateOfBirth).trim() : undefined;
 
-  res.json(onboarding);
-});
+    if (mappedBizType === "PRIVATE_LIMITED" || mappedBizType === "LLP") {
+      if (!dateOfIncorporation) {
+        res.status(400).json({
+          success: false,
+          error: "Date of Incorporation is required for Private Limited and LLP businesses.",
+          message: "Date of Incorporation is required for Private Limited and LLP businesses.",
+        });
+        return;
+      }
+    } else if (mappedBizType === "PROPRIETORSHIP") {
+      if (!dateOfBirth) {
+        res.status(400).json({
+          success: false,
+          error: "Date of Birth is required for Sole Proprietorship businesses.",
+          message: "Date of Birth is required for Sole Proprietorship businesses.",
+        });
+        return;
+      }
+    } else if (mappedBizType === "PARTNERSHIP") {
+      if (!dateOfIncorporation && !dateOfBirth) {
+        res.status(400).json({
+          success: false,
+          error: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
+          message: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
+        });
+        return;
+      }
+    }
+
+    const derivedYear =
+      data.yearEstablished
+        ? Number(data.yearEstablished)
+        : (dateOfIncorporation || dateOfBirth)?.slice(0, 4)
+          ? Number((dateOfIncorporation || dateOfBirth)!.slice(0, 4))
+          : undefined;
+
+    const onboarding = await prisma.sellerOnboarding.update({
+      where: { sellerId },
+      data: {
+        businessName: data.businessName,
+        // Map UI human-readable label → Prisma enum (e.g. "pvt_ltd" → PRIVATE_LIMITED)
+        businessType: mappedBizType,
+        yearEstablished: derivedYear && !Number.isNaN(derivedYear) ? derivedYear : undefined,
+        dateOfIncorporation: dateOfIncorporation ?? undefined,
+        dateOfBirth: dateOfBirth ?? undefined,
+        businessCategory: data.businessCategory,
+        description: data.description,
+        website: data.website,
+        completedSteps: 1,
+      },
+    });
+
+    res.json(onboarding);
+  });
 
 export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
   const data = req.body;
 
-  const currentOnboarding = await onboardingService.getOrCreateOnboarding(sellerId);
+  await onboardingService.getOrCreateOnboarding(sellerId);
 
   const normalizedPan = data.panNumber ? String(data.panNumber).trim().toUpperCase() : undefined;
-  const dateOfIncorporation = data.dateOfIncorporation ? String(data.dateOfIncorporation).trim() : undefined;
-  const dateOfBirth = data.dateOfBirth ? String(data.dateOfBirth).trim() : undefined;
-  const bizType = currentOnboarding?.businessType;
-
-  if (bizType === "PRIVATE_LIMITED" || bizType === "LLP") {
-    if (!dateOfIncorporation) {
-      res.status(400).json({
-        success: false,
-        error: "Date of Incorporation is required for Private Limited and LLP businesses.",
-        message: "Date of Incorporation is required for Private Limited and LLP businesses.",
-      });
-      return;
-    }
-  } else if (bizType === "PROPRIETORSHIP") {
-    if (!dateOfBirth) {
-      res.status(400).json({
-        success: false,
-        error: "Date of Birth is required for Sole Proprietorship businesses.",
-        message: "Date of Birth is required for Sole Proprietorship businesses.",
-      });
-      return;
-    }
-  } else if (bizType === "PARTNERSHIP") {
-    if (!dateOfIncorporation && !dateOfBirth) {
-      res.status(400).json({
-        success: false,
-        error: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
-        message: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
-      });
-      return;
-    }
-  }
 
   if (data.gstNumber) {
     const formattedGst = String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase();
@@ -200,8 +212,6 @@ export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
     update: {
       gstNumber: data.gstNumber ? String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase() : undefined,
       panNumber: normalizedPan,
-      dateOfIncorporation: dateOfIncorporation ?? undefined,
-      dateOfBirth: dateOfBirth ?? undefined,
       cinNumber: data.cinNumber,
       msmeNumber: data.msmeNumber,
       completedSteps: 2,
@@ -210,8 +220,6 @@ export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
       sellerId,
       gstNumber: data.gstNumber ? String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase() : undefined,
       panNumber: normalizedPan,
-      dateOfIncorporation: dateOfIncorporation ?? undefined,
-      dateOfBirth: dateOfBirth ?? undefined,
       cinNumber: data.cinNumber,
       msmeNumber: data.msmeNumber,
       completedSteps: 2,
@@ -281,7 +289,7 @@ export const updateStep3 = asyncHandler(async (req: Request, res: Response) => {
     await prisma.seller.update({
       where: { id: sellerId },
       data: { email: resolvedEmail.trim() },
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.json(onboarding);
@@ -439,7 +447,7 @@ export const updateStep5 = asyncHandler(async (req: Request, res: Response) => {
     data: {
       onboardingStatus: "SUBMITTED",
     },
-  }).catch(() => {});
+  }).catch(() => { });
 
   // Register seller's real pickup address as a Shipway warehouse (non-blocking)
   if (data.pickupAddress) {
@@ -472,7 +480,7 @@ export const uploadLogo = asyncHandler(async (req: Request, res: Response) => {
     res.status(400).json({ error: "No file uploaded" });
     return;
   }
-  
+
   const { url } = await uploadFile({
     file: req.file,
     folder: "logos",
@@ -534,14 +542,14 @@ export const updateStep6 = asyncHandler(async (req: Request, res: Response) => {
 export const submitApplication = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
   const onboarding = await prisma.sellerOnboarding.findUnique({ where: { sellerId } });
-  
+
   if (!onboarding || onboarding.completedSteps < 5) {
     res.status(400).json({ error: "Steps 1 to 5 must be completed before submission" });
     return;
   }
 
   const result = await onboardingService.submitOnboarding(sellerId);
-  res.json({ 
+  res.json({
     message: "Application submitted successfully",
     applicationId: result.applicationId,
     status: "SUBMITTED"
