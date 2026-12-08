@@ -945,3 +945,54 @@ export const processCustomPayment = asyncHandler(async (req: Request, res: Respo
     message: "Payment processed and verified successfully via Razorpay REST API",
   });
 });
+
+/**
+ * POST / GET /api/payment/custom-callback
+ * Receives Razorpay Custom Checkout redirect/callback (form POST or query params)
+ * inside the WebView and posts PAYMENT_SUCCESS or PAYMENT_ERROR back to React Native.
+ */
+export const razorpayCustomCallback = asyncHandler(async (req: Request, res: Response) => {
+  const src: Record<string, any> = { ...(req.query || {}), ...(req.body || {}) };
+  const paymentId = src.razorpay_payment_id || "";
+  const orderId = src.razorpay_order_id || "";
+  const signature = src.razorpay_signature || "";
+  const errorDesc =
+    src["error[description]"] ||
+    src.error?.description ||
+    src["error[reason]"] ||
+    src.error?.reason ||
+    "";
+
+  const payload =
+    paymentId && orderId && signature
+      ? {
+          event: "PAYMENT_SUCCESS",
+          razorpay_payment_id: String(paymentId),
+          razorpay_order_id: String(orderId),
+          razorpay_signature: String(signature),
+        }
+      : {
+          event: "PAYMENT_ERROR",
+          error: String(errorDesc || "Payment failed or cancelled"),
+          raw: src,
+        };
+
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.status(200).send(`<!DOCTYPE html>
+<html>
+<head><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;background:#09090b;color:#f8fafc;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;">
+  <p style="font-size:14px;color:#a78bfa;">Finalizing payment...</p>
+  <script>
+    (function() {
+      var msg = ${JSON.stringify(payload)};
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify(msg));
+        }
+      } catch (e) {}
+    })();
+  </script>
+</body>
+</html>`);
+});
