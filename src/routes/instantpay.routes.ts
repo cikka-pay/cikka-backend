@@ -1,9 +1,5 @@
 import { Router } from "express";
 import {
-  digiLockerCreateUrl,
-  digiLockerFetchDocument,
-  digiLockerStatus,
-  digiLockerVerifyAccount,
   verifyAadhaar,
   verifyBankAccount,
   verifyCin,
@@ -31,12 +27,6 @@ const router = Router();
  */
 router.post("/verify-pan", optionalAnyAuth, validate({ body: verifyPanSchema }), verifyPan);
 router.post("/verify", optionalAnyAuth, validate({ body: verifyPanSchema }), verifyPan);
-
-// DigiLocker Digital KYC endpoints (replaces discontinued PAN v1)
-router.post("/digilocker/verify-account", optionalAnyAuth, digiLockerVerifyAccount);
-router.post("/digilocker/create-url", optionalAnyAuth, digiLockerCreateUrl);
-router.post("/digilocker/status", optionalAnyAuth, digiLockerStatus);
-router.post("/digilocker/fetch-document", optionalAnyAuth, digiLockerFetchDocument);
 
 // Protect remaining InstantPay KYC endpoints — require Seller or User JWT
 router.use(requireAnyAuth);

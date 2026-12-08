@@ -235,6 +235,27 @@ export const updateApplicationStatus = asyncHandler(async (req: Request, res: Re
   res.json({ message: "Application status updated successfully", seller: finalSeller || updatedSeller });
 });
 
+export const verifyPanManually = asyncHandler(async (req: Request, res: Response) => {
+  const { sellerId } = req.params;
+  const { verified = true } = req.body || {};
+  const adminActor = (req as any).admin?.email || (req as any).admin?.id || "admin";
+
+  const onboarding = await prisma.sellerOnboarding.update({
+    where: { sellerId },
+    data: {
+      panVerified: Boolean(verified),
+      panVerifiedAt: verified ? new Date() : null,
+      panVerifiedBy: verified ? String(adminActor) : null,
+    },
+  });
+
+  res.json({
+    success: true,
+    message: verified ? "PAN marked as verified" : "PAN verification reset",
+    onboarding,
+  });
+});
+
 export const notifyMissingDocument = asyncHandler(async (req: Request, res: Response) => {
   const { sellerId } = req.params;
   const { documentKey, documentTitle, reason } = req.body;

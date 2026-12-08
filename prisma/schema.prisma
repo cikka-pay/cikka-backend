@@ -194,9 +194,13 @@ model SellerOnboarding {
   gstVerified  Boolean @default(false)
   gstData      Json?   // Raw stub/API response cached
 
-  panNumber    String?
-  panVerified  Boolean @default(false)
-  panData      Json?
+  panNumber           String?
+  panVerified         Boolean   @default(false)
+  panData             Json?
+  dateOfIncorporation String?
+  dateOfBirth         String?
+  panVerifiedAt       DateTime?
+  panVerifiedBy       String?
 
   cinNumber    String?
   cinVerified  Boolean @default(false)

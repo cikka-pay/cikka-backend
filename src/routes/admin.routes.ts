@@ -19,6 +19,7 @@ router.get("/auth/me", adminAuth.getAdminProfile);
 router.get("/onboarding/applications", adminOnboarding.getApplications);
 router.get("/onboarding/applications/:sellerId", adminOnboarding.getApplicationById);
 router.patch("/onboarding/applications/:sellerId/status", adminOnboarding.updateApplicationStatus);
+router.patch("/onboarding/applications/:sellerId/verify-pan", adminOnboarding.verifyPanManually);
 router.post("/onboarding/applications/:sellerId/notify-missing-doc", adminOnboarding.notifyMissingDocument);
 router.delete("/onboarding/applications/:sellerId", adminOnboarding.deleteApplication);
 router.delete("/sellers/:sellerId", adminOnboarding.deleteApplication);

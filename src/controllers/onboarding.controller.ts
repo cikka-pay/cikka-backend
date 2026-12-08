@@ -136,7 +136,41 @@ export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
   const data = req.body;
 
-  await onboardingService.getOrCreateOnboarding(sellerId);
+  const currentOnboarding = await onboardingService.getOrCreateOnboarding(sellerId);
+
+  const normalizedPan = data.panNumber ? String(data.panNumber).trim().toUpperCase() : undefined;
+  const dateOfIncorporation = data.dateOfIncorporation ? String(data.dateOfIncorporation).trim() : undefined;
+  const dateOfBirth = data.dateOfBirth ? String(data.dateOfBirth).trim() : undefined;
+  const bizType = currentOnboarding?.businessType;
+
+  if (bizType === "PRIVATE_LIMITED" || bizType === "LLP") {
+    if (!dateOfIncorporation) {
+      res.status(400).json({
+        success: false,
+        error: "Date of Incorporation is required for Private Limited and LLP businesses.",
+        message: "Date of Incorporation is required for Private Limited and LLP businesses.",
+      });
+      return;
+    }
+  } else if (bizType === "PROPRIETORSHIP") {
+    if (!dateOfBirth) {
+      res.status(400).json({
+        success: false,
+        error: "Date of Birth is required for Sole Proprietorship businesses.",
+        message: "Date of Birth is required for Sole Proprietorship businesses.",
+      });
+      return;
+    }
+  } else if (bizType === "PARTNERSHIP") {
+    if (!dateOfIncorporation && !dateOfBirth) {
+      res.status(400).json({
+        success: false,
+        error: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
+        message: "Date of Birth / Date of Incorporation is required for Partnership businesses.",
+      });
+      return;
+    }
+  }
 
   if (data.gstNumber) {
     const formattedGst = String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase();
@@ -165,7 +199,9 @@ export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
     where: { sellerId },
     update: {
       gstNumber: data.gstNumber ? String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase() : undefined,
-      panNumber: data.panNumber,
+      panNumber: normalizedPan,
+      dateOfIncorporation: dateOfIncorporation ?? undefined,
+      dateOfBirth: dateOfBirth ?? undefined,
       cinNumber: data.cinNumber,
       msmeNumber: data.msmeNumber,
       completedSteps: 2,
@@ -173,7 +209,9 @@ export const updateStep2 = asyncHandler(async (req: Request, res: Response) => {
     create: {
       sellerId,
       gstNumber: data.gstNumber ? String(data.gstNumber).trim().replace(/\s+/g, "").toUpperCase() : undefined,
-      panNumber: data.panNumber,
+      panNumber: normalizedPan,
+      dateOfIncorporation: dateOfIncorporation ?? undefined,
+      dateOfBirth: dateOfBirth ?? undefined,
       cinNumber: data.cinNumber,
       msmeNumber: data.msmeNumber,
       completedSteps: 2,
