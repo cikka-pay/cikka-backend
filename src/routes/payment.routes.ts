@@ -6,6 +6,7 @@ import {
   processCustomPayment,
   payWithCard,
   verifyCardOtp,
+  razorpayCustomCallback,
 } from "../controllers/payment.controller";
 import { optionalUserAuth } from "../middleware/auth.middleware";
 
@@ -30,5 +31,9 @@ router.post("/verify-card-otp", verifyCardOtp);
 // Process customizable in-app payment directly via Razorpay REST API (no popup)
 router.post("/process-custom", processCustomPayment);
 router.post("/process-custom-payment", processCustomPayment);
+
+// Redirect callback for Razorpay Custom Checkout in WebView (redirect: true)
+router.post("/custom-callback", razorpayCustomCallback);
+router.get("/custom-callback", razorpayCustomCallback);
 
 export default router;

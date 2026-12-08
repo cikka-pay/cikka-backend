@@ -1720,6 +1720,9 @@ export class HubbleRestClient {
     return this.cachedPublicIp;
   }
 
+  private static liveBrandsCache: Map<string, { data: HubbleBrand[]; fetchedAt: number }> = new Map();
+  private static readonly LIVE_BRANDS_CACHE_TTL_MS = 15 * 60 * 1000;
+
   private static getBaseUrl(): string {
     dotenv.config();
     const env = process.env.HUBBLE_ENV || 'staging';
@@ -1950,6 +1953,17 @@ export class HubbleRestClient {
     const requestId = crypto.randomUUID ? crypto.randomUUID() : `req_${Date.now()}`;
     let lastBrandsError: string | null = null;
 
+    const cacheKey = `${params?.category || 'ALL'}::${params?.q || ''}::${params?.pageNo || ''}::${params?.limit || ''}`;
+    const cachedEntry = this.liveBrandsCache.get(cacheKey);
+    if (cachedEntry && Date.now() - cachedEntry.fetchedAt < this.LIVE_BRANDS_CACHE_TTL_MS) {
+      return {
+        data: cachedEntry.data,
+        total: cachedEntry.data.length,
+        source: 'hubble_api_cache',
+        isLiveApi: true,
+      };
+    }
+
     try {
       const token = await this.getAccessToken();
 
@@ -1961,7 +1975,7 @@ export class HubbleRestClient {
             Authorization: `Bearer ${token}`,
             'X-REQUEST-ID': requestId,
           },
-          timeoutMs: 8000,
+          timeoutMs: 20000,
         });
 
         if (response.ok) {
@@ -1969,6 +1983,7 @@ export class HubbleRestClient {
           if (Array.isArray(json?.data)) {
             const activeOnly = json.data.filter((b: any) => b.status === 'ACTIVE');
             const resultList = activeOnly.length > 0 ? activeOnly : json.data;
+            this.liveBrandsCache.set(cacheKey, { data: resultList, fetchedAt: Date.now() });
             return {
               data: resultList,
               total: resultList.length,
@@ -1984,6 +1999,16 @@ export class HubbleRestClient {
       }
     } catch (err: any) {
       console.warn(`[HubbleRestClient] Remote getBrands failed: ${err.message}.`);
+    }
+
+    // Serve stale live catalog before dropping to local mock catalog
+    if (cachedEntry && cachedEntry.data.length > 0) {
+      return {
+        data: cachedEntry.data,
+        total: cachedEntry.data.length,
+        source: 'hubble_api_stale_cache',
+        isLiveApi: true,
+      };
     }
 
     dotenv.config();
