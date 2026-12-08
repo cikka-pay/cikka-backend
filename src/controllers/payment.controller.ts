@@ -8,7 +8,7 @@ import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
-import { OrderStatus, NotificationType } from "../generated/prisma/client";
+import { OrderStatus, NotificationType, OnboardingStatus } from "../generated/prisma/client";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { jobQueue } from "../jobs";
 
@@ -80,9 +80,9 @@ async function findOrCreateSeller(pickupPincode: string, categoryHint?: string):
         email: "partner@cikka.club",
         businessName: "Cikka Flagship Store",
         kycVerified: true,
-        onboardingStatus: "COMPLETED" as any,
+        onboardingStatus: OnboardingStatus.VERIFIED,
       },
-      include: { onboarding: true },
+      include: { onboarding: true, commissionConfig: true },
     });
     return created;
   } catch (err: any) {

@@ -8,7 +8,7 @@ import { shipwayService } from "../services/shipway.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
-import { OrderStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
+import { OrderStatus, NotificationType, WalletTxType, OnboardingStatus } from "../generated/prisma/client";
 
 /**
  * Helper to match or create a seller for a given pickup pincode
@@ -47,9 +47,9 @@ async function findOrCreateSeller(pickupPincode: string, categoryHint?: string):
         email: "partner@cikka.club",
         businessName: "Cikka Flagship Store",
         kycVerified: true,
-        onboardingStatus: "COMPLETED" as any,
+        onboardingStatus: OnboardingStatus.VERIFIED,
       },
-      include: { onboarding: true },
+      include: { onboarding: true, commissionConfig: true },
     });
     return created;
   } catch (err: any) {
