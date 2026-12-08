@@ -945,3 +945,15 @@ export const processCustomPayment = asyncHandler(async (req: Request, res: Respo
     message: "Payment processed and verified successfully via Razorpay REST API",
   });
 });
+
+
+/**
+ * GET /api/payment/config
+ * Returns public Razorpay key config for Custom Checkout.
+ */
+export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response) => {
+  res.status(200).json({
+    success: true,
+    key_id: process.env.RAZORPAY_KEY_ID || "",
+  });
+});

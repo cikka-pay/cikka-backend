@@ -495,7 +495,7 @@ export class HubbleController {
           ],
           customerDetails: customerDetails || {
             name: user?.name || (req as any).user?.name || 'Cikka Member',
-            phoneNumber: user?.phone || (req as any).user?.phone || '9876543210',
+            phoneNumber: (user?.phone || (req as any).user?.phone || '9876543210').replace(/\D/g, '').slice(-10),
             email: user?.email || (req as any).user?.email || 'member@cikka.app',
           },
         });
