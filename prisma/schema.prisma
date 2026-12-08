@@ -1262,7 +1262,7 @@ model UserVoucher {
   updatedAt    DateTime @updatedAt
 
   @@index([userId, createdAt])
-  @@map("user_vouchers")
+  @@map("UserVoucher")
 }
 
 model UserNotification {
@@ -1278,7 +1278,7 @@ model UserNotification {
   createdAt DateTime @default(now())
 
   @@index([userId, read, createdAt])
-  @@map("user_notifications")
+  @@map("UserNotification")
 }
 
 model UserPushToken {
@@ -1293,7 +1293,7 @@ model UserPushToken {
   updatedAt DateTime @updatedAt
 
   @@index([userId])
-  @@map("user_push_tokens")
+  @@map("UserPushToken")
 }
 
 model ProductReview {
@@ -1314,5 +1314,5 @@ model ProductReview {
   updatedAt DateTime @updatedAt
 
   @@index([productId, createdAt])
-  @@map("product_reviews")
+  @@map("ProductReview")
 }

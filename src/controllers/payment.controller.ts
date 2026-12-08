@@ -960,17 +960,6 @@ export const processCustomPayment = asyncHandler(async (req: Request, res: Respo
 });
 
 /**
- * GET /api/payment/config
- * Returns public Razorpay key config for Custom Checkout.
- */
-export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response) => {
-  res.status(200).json({
-    success: true,
-    key_id: process.env.RAZORPAY_KEY_ID || "",
-  });
-});
-
-/**
  * POST / GET /api/payment/custom-callback
  * Receives Razorpay Custom Checkout redirect/callback (form POST or query params)
  * inside the WebView and posts PAYMENT_SUCCESS or PAYMENT_ERROR back to React Native.
