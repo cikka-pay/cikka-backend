@@ -17,12 +17,15 @@ async function cardOwner(req: Request): Promise<{ userId: string; phone: string 
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
   const owner = await cardOwner(req);
   const cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
+  const customerId = cards.find((c) => c.razorpayCustomerId?.startsWith("cust_"))?.razorpayCustomerId || null;
 
   res.status(200).json({
     success: true,
+    customer_id: customerId,
     cards: cards.map((c) => ({
       id: c.id,
       tokenId: c.razorpayTokenId,
+      customerId: c.razorpayCustomerId,
       bankName: c.bankName,
       cardNetwork: c.cardNetwork,
       cardType: c.cardType,

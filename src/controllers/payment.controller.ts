@@ -10,6 +10,7 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { OrderStatus, NotificationType, OnboardingStatus } from "../generated/prisma/client";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
+import { razorpayTokenService } from "../services/razorpayToken.service";
 import { jobQueue } from "../jobs";
 
 /**
@@ -17,10 +18,12 @@ import { jobQueue } from "../jobs";
  * Public Razorpay key config for Custom Checkout.
  */
 export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response) => {
+  const keyId = process.env.RAZORPAY_KEY_ID || "";
   res.json({
     success: true,
+    key_id: keyId,
     data: {
-      keyId: process.env.RAZORPAY_KEY_ID || "",
+      keyId,
     },
   });
 });
@@ -48,9 +51,36 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     notes,
   });
 
+  // Ensure a real Razorpay Customer ID (cust_...) for RBI Card Tokenisation
+  let customerId: string | null = null;
+  try {
+    let contact = String(req.body.customer_phone || req.body.contact || "").replace(/\D/g, "").slice(-10);
+    let email = String(req.body.customer_email || req.body.email || "");
+    let name = String(req.body.customer_name || req.body.name || "Cikka Member");
+    if (req.user?.id) {
+      const u = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { phone: true, email: true, name: true },
+      });
+      if (u) {
+        if (!contact && u.phone) contact = u.phone.replace(/\D/g, "").slice(-10);
+        if (!email && u.email) email = u.email;
+        if (name === "Cikka Member" && u.name) name = u.name;
+      }
+    }
+    if (/^[6-9]\d{9}$/.test(contact)) {
+      customerId = await razorpayService.ensureCustomer({
+        name,
+        email: email || "customer@cikka.club",
+        contact,
+      });
+    }
+  } catch { }
+
   res.status(200).json({
     success: true,
     message: "Razorpay order created successfully",
+    customer_id: customerId,
     ...result,
   });
 });
@@ -233,12 +263,37 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
 
+  // Sync any newly tokenised Razorpay card (token_...) if customer_id + save: 1 was used
+  let savedCard: any = null;
+  try {
+    savedCard = await razorpayTokenService.syncTokenFromPayment({
+      userId: req.user?.id,
+      phone: customer_phone,
+      paymentId: razorpay_payment_id,
+      cardholderName: customer_name,
+    });
+  } catch (err: any) {
+    console.warn(`[VerifyPayment Token Sync Notice]: ${err?.message}`);
+  }
+
   res.status(200).json({
     success: true,
     verified: true,
     message: "Payment verified successfully, orders created, and settlements scheduled on T+7 hold.",
     payment_id: razorpay_payment_id,
     order_id: razorpay_order_id,
+    ...(savedCard
+      ? {
+          saved_card: {
+            id: savedCard.id,
+            tokenId: savedCard.razorpayTokenId,
+            customerId: savedCard.razorpayCustomerId,
+            bankName: savedCard.bankName,
+            cardNetwork: savedCard.cardNetwork,
+            last4: savedCard.last4,
+          },
+        }
+      : {}),
     cashback_earned: mallRewards.cashbackEarned,
     ci_points_earned: mallRewards.ciPointsEarned,
     is_special_seller: mallRewards.isSpecialSeller,
