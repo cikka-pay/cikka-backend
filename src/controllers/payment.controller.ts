@@ -624,7 +624,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         awb: null,
         courier: itemCarrier,
         seller_id: seller.id,
-        gross_amount: itemPrice,
+        gross_amount: breakdown.grossProductValue,
         is_special_seller: Boolean(seller?.isSpecialSeller),
         transfer_id: transferResult?.transferId,
         settlement_id: settlement.id,
