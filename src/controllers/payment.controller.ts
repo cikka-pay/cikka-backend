@@ -228,13 +228,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const rawBodyItems = Array.isArray(items || req.body.cartItems) ? (items || req.body.cartItems) : [];
-  const gsvFromItems = rawBodyItems.reduce(
-    (sum: number, it: any) => sum + (Number(it?.price ?? it?.unitPrice ?? 0) * Math.max(1, Number(it?.quantity ?? it?.qty ?? 1))),
-    0
-  );
-  const fallbackGsv = totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees;
-  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : gsvFromItems > 0 ? gsvFromItems : fallbackGsv;
+  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);
 
@@ -859,13 +853,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const rawBodyItems = Array.isArray(items || req.body.cartItems) ? (items || req.body.cartItems) : [];
-  const gsvFromItems = rawBodyItems.reduce(
-    (sum: number, it: any) => sum + (Number(it?.price ?? it?.unitPrice ?? 0) * Math.max(1, Number(it?.quantity ?? it?.qty ?? 1))),
-    0
-  );
-  const fallbackGsv = totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees;
-  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : gsvFromItems > 0 ? gsvFromItems : fallbackGsv;
+  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);
 
