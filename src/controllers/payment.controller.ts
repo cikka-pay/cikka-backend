@@ -227,7 +227,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   const totalRupees = paidAmountPaise !== undefined
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
-  const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.totalAmount) || 0), 0);
+  const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
   const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);
@@ -624,6 +624,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         awb: null,
         courier: itemCarrier,
         seller_id: seller.id,
+        gross_amount: itemPrice,
         is_special_seller: Boolean(seller?.isSpecialSeller),
         transfer_id: transferResult?.transferId,
         settlement_id: settlement.id,
@@ -851,7 +852,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
   const totalRupees = paidAmountPaise !== undefined
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
-  const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.totalAmount) || 0), 0);
+  const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
   const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);

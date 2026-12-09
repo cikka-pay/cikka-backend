@@ -127,11 +127,11 @@ export class RewardsCalcService {
     ];
 
     // Match Cikka Mall unit economics & HTML simulator:
-    //   • Special Seller: 25% of GSV * 6 CI Points/₹ = 1.50x GSV
-    //   • Normal Seller:  8.5% of GSV * 6 CI Points/₹ = 0.51x GSV
-    const ciRate = isSpecialSeller ? 0.25 * this.CI_POINTS_PER_RUPEE : 0.085 * this.CI_POINTS_PER_RUPEE;
-
-    const ciPointsEarned = Math.round(total * ciRate);
+    //   • Special Seller: 25% of GSV * 6 CI Points/₹
+    //   • Normal Seller:  8.5% of GSV * 6 CI Points/₹
+    const rewardRate = isSpecialSeller ? 0.25 : 0.085;
+    const rewardRupees = Math.round((total * rewardRate + Number.EPSILON) * 100) / 100;
+    const ciPointsEarned = Math.floor(rewardRupees * this.CI_POINTS_PER_RUPEE);
 
     return {
       orderAmount: total,
