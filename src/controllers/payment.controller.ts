@@ -228,6 +228,11 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
+  const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
+  const expressFee = Boolean(req.body.is_express || req.body.delivery_option === "express") ? 50 : 0;
+  const fallbackProductGsv = explicitSubtotal > 0
+    ? explicitSubtotal
+    : (totalRupees > 11.79 + expressFee ? Math.round((totalRupees - 11.79 - expressFee) * 100) / 100 : totalRupees);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
@@ -246,7 +251,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
         },
         RewardsCalcService.calculateMallPurchaseRewards(0, false)
       )
-    : RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
+    : RewardsCalcService.calculateMallPurchaseRewards(fallbackProductGsv, hasSpecialSeller);
 
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
@@ -869,6 +874,11 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
+  const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
+  const expressFee = Boolean(req.body.is_express || req.body.delivery_option === "express") ? 50 : 0;
+  const fallbackProductGsv = explicitSubtotal > 0
+    ? explicitSubtotal
+    : (totalRupees > 11.79 + expressFee ? Math.round((totalRupees - 11.79 - expressFee) * 100) / 100 : totalRupees);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
@@ -887,7 +897,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
         },
         RewardsCalcService.calculateMallPurchaseRewards(0, false)
       )
-    : RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
+    : RewardsCalcService.calculateMallPurchaseRewards(fallbackProductGsv, hasSpecialSeller);
 
   res.status(200).json({
     success: true,
