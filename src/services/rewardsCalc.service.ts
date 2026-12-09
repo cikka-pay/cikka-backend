@@ -126,15 +126,10 @@ export class RewardsCalcService {
       baseRange[1] * multiplier,
     ];
 
-    // Tiered CI Points multiplier based on order value
-    let ciRate = 0.42;
-    if (total >= 100000) {
-      ciRate = 0.48;
-    } else if (total >= 40000) {
-      ciRate = 0.46;
-    } else if (total >= 15000) {
-      ciRate = 0.44;
-    }
+    // Match Cikka Mall unit economics & HTML simulator:
+    //   • Special Seller: 25% of GSV * 6 CI Points/₹ = 1.50x GSV
+    //   • Normal Seller:  8.5% of GSV * 6 CI Points/₹ = 0.51x GSV
+    const ciRate = isSpecialSeller ? 0.25 * this.CI_POINTS_PER_RUPEE : 0.085 * this.CI_POINTS_PER_RUPEE;
 
     const ciPointsEarned = Math.round(total * ciRate);
 
