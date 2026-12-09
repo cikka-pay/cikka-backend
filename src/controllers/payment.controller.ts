@@ -228,9 +228,25 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
-  const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);
+  const mallRewards = gsvFromOrders > 0
+    ? processedOrders.reduce(
+        (acc: any, p: any) => {
+          const itemGsv = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          if (itemGsv <= 0) return acc;
+          const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
+          return {
+            ...r,
+            orderAmount: acc.orderAmount + r.orderAmount,
+            cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
+            ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
+            effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
+            isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
+          };
+        },
+        RewardsCalcService.calculateMallPurchaseRewards(0, false)
+      )
+    : RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
 
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
@@ -853,9 +869,25 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const rewardBaseRupees = gsvFromOrders > 0 ? gsvFromOrders : totalRupees;
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
-  const mallRewards = RewardsCalcService.calculateMallPurchaseRewards(rewardBaseRupees, hasSpecialSeller);
+  const mallRewards = gsvFromOrders > 0
+    ? processedOrders.reduce(
+        (acc: any, p: any) => {
+          const itemGsv = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          if (itemGsv <= 0) return acc;
+          const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
+          return {
+            ...r,
+            orderAmount: acc.orderAmount + r.orderAmount,
+            cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
+            ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
+            effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
+            isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
+          };
+        },
+        RewardsCalcService.calculateMallPurchaseRewards(0, false)
+      )
+    : RewardsCalcService.calculateMallPurchaseRewards(totalRupees, hasSpecialSeller);
 
   res.status(200).json({
     success: true,
