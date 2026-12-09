@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
+import { prisma } from "../config/prisma";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { asyncHandler } from "../utils/asyncHandler";
-import { prisma } from "../config/prisma";
 
 /** Authenticated identity only — never trust phone/userId from query or body. */
 async function cardOwner(req: Request): Promise<{ userId: string; phone: string | null }> {
@@ -17,7 +17,13 @@ async function cardOwner(req: Request): Promise<{ userId: string; phone: string 
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
   const owner = await cardOwner(req);
   const cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
-  const customerId = cards.find((c) => c.razorpayCustomerId?.startsWith("cust_"))?.razorpayCustomerId || null;
+  const customerId =
+    cards.find(
+      (c) =>
+        c.razorpayCustomerId &&
+        /^cust_[A-Za-z0-9]{10,}$/.test(c.razorpayCustomerId) &&
+        !/^cust_\d+$/.test(c.razorpayCustomerId)
+    )?.razorpayCustomerId || null;
 
   res.status(200).json({
     success: true,

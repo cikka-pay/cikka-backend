@@ -1,17 +1,17 @@
 import crypto from "crypto";
 import { Request, Response } from "express";
+import { config } from "../config/env";
+import { prisma } from "../config/prisma";
+import { NotificationType, OnboardingStatus, OrderStatus } from "../generated/prisma/client";
+import { jobQueue } from "../jobs";
 import { razorpayService } from "../services/razorpay.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
-import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
+import { razorpayTokenService } from "../services/razorpayToken.service";
+import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
+import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
-import { prisma } from "../config/prisma";
-import { config } from "../config/env";
-import { OrderStatus, NotificationType, OnboardingStatus } from "../generated/prisma/client";
-import { RewardsCalcService } from "../services/rewardsCalc.service";
-import { razorpayTokenService } from "../services/razorpayToken.service";
-import { jobQueue } from "../jobs";
 
 /**
  * GET /api/payment/config
@@ -272,6 +272,11 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
       paymentId: razorpay_payment_id,
       cardholderName: customer_name,
     });
+    console.log("[VerifyPayment Token Sync]", {
+      paymentId: razorpay_payment_id,
+      syncedTokenId: savedCard?.razorpayTokenId || null,
+      customerId: savedCard?.razorpayCustomerId || null,
+    });
   } catch (err: any) {
     console.warn(`[VerifyPayment Token Sync Notice]: ${err?.message}`);
   }
@@ -284,15 +289,15 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     order_id: razorpay_order_id,
     ...(savedCard
       ? {
-          saved_card: {
-            id: savedCard.id,
-            tokenId: savedCard.razorpayTokenId,
-            customerId: savedCard.razorpayCustomerId,
-            bankName: savedCard.bankName,
-            cardNetwork: savedCard.cardNetwork,
-            last4: savedCard.last4,
-          },
-        }
+        saved_card: {
+          id: savedCard.id,
+          tokenId: savedCard.razorpayTokenId,
+          customerId: savedCard.razorpayCustomerId,
+          bankName: savedCard.bankName,
+          cardNetwork: savedCard.cardNetwork,
+          last4: savedCard.last4,
+        },
+      }
       : {}),
     cashback_earned: mallRewards.cashbackEarned,
     ci_points_earned: mallRewards.ciPointsEarned,
@@ -431,10 +436,10 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       (isExpress
         ? "Delhivery Express Air (24-48h)"
         : isSneakers
-        ? "Xpressbees Express (0.5kg)"
-        : isLinen
-        ? "Delhivery Surface (0.5kg)"
-        : carrier_name || "Delhivery (0.5kg)");
+          ? "Xpressbees Express (0.5kg)"
+          : isLinen
+            ? "Delhivery Surface (0.5kg)"
+            : carrier_name || "Delhivery (0.5kg)");
 
     // Prefer the catalogue price when the item references a real product.
     const refId = String(item.productId || item.id || "");
@@ -656,7 +661,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             courier: itemCarrier,
           },
         },
-      }).catch(() => {});
+      }).catch(() => { });
 
       await prisma.notification.create({
         data: {
@@ -670,7 +675,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             holdUntil: holdUntil.toISOString(),
           },
         },
-      }).catch(() => {});
+      }).catch(() => { });
 
       processedOrders.push({
         order_number: itemOrderId,
@@ -730,15 +735,15 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
     : null;
   let savedCard = authUserId
     ? await prisma.userSavedCard.findFirst({
-        where: {
-          AND: [
-            { OR: [{ id: cardIdentifier }, { razorpayTokenId: cardIdentifier }] },
-            ownerUser?.phone
-              ? { OR: [{ userId: authUserId }, { userId: null, phone: ownerUser.phone }] }
-              : { userId: authUserId },
-          ],
-        },
-      })
+      where: {
+        AND: [
+          { OR: [{ id: cardIdentifier }, { razorpayTokenId: cardIdentifier }] },
+          ownerUser?.phone
+            ? { OR: [{ userId: authUserId }, { userId: null, phone: ownerUser.phone }] }
+            : { userId: authUserId },
+        ],
+      },
+    })
     : null;
 
   if (!savedCard && config.isProduction) {
@@ -1034,16 +1039,16 @@ export const razorpayCustomCallback = asyncHandler(async (req: Request, res: Res
   const payload =
     paymentId && orderId && signature
       ? {
-          event: "PAYMENT_SUCCESS",
-          razorpay_payment_id: String(paymentId),
-          razorpay_order_id: String(orderId),
-          razorpay_signature: String(signature),
-        }
+        event: "PAYMENT_SUCCESS",
+        razorpay_payment_id: String(paymentId),
+        razorpay_order_id: String(orderId),
+        razorpay_signature: String(signature),
+      }
       : {
-          event: "PAYMENT_ERROR",
-          error: String(errorDesc || "Payment failed or cancelled"),
-          raw: src,
-        };
+        event: "PAYMENT_ERROR",
+        error: String(errorDesc || "Payment failed or cancelled"),
+        raw: src,
+      };
 
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.status(200).send(`<!DOCTYPE html>
