@@ -1,16 +1,17 @@
 import crypto from "crypto";
 import { Request, Response } from "express";
+import { config } from "../config/env";
+import { prisma } from "../config/prisma";
+import { NotificationType, OnboardingStatus, OrderStatus } from "../generated/prisma/client";
+import { jobQueue } from "../jobs";
 import { razorpayService } from "../services/razorpay.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
-import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
+import { razorpayTokenService } from "../services/razorpayToken.service";
+import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
+import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
-import { prisma } from "../config/prisma";
-import { config } from "../config/env";
-import { OrderStatus, NotificationType, OnboardingStatus } from "../generated/prisma/client";
-import { RewardsCalcService } from "../services/rewardsCalc.service";
-import { jobQueue } from "../jobs";
 
 /**
  * GET /api/payment/config
@@ -48,9 +49,36 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     notes,
   });
 
+  // Ensure a real Razorpay Customer ID (cust_...) for RBI Card Tokenisation
+  let customerId: string | null = null;
+  try {
+    let contact = String(req.body.customer_phone || req.body.contact || "").replace(/\D/g, "").slice(-10);
+    let email = String(req.body.customer_email || req.body.email || "");
+    let name = String(req.body.customer_name || req.body.name || "Cikka Member");
+    if (req.user?.id) {
+      const u = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { phone: true, email: true, name: true },
+      });
+      if (u) {
+        if (!contact && u.phone) contact = u.phone.replace(/\D/g, "").slice(-10);
+        if (!email && u.email) email = u.email;
+        if (name === "Cikka Member" && u.name) name = u.name;
+      }
+    }
+    if (/^[6-9]\d{9}$/.test(contact)) {
+      customerId = await razorpayService.ensureCustomer({
+        name,
+        email: email || "customer@cikka.club",
+        contact,
+      });
+    }
+  } catch { }
+
   res.status(200).json({
     success: true,
     message: "Razorpay order created successfully",
+    customer_id: customerId,
     ...result,
   });
 });
@@ -236,32 +264,55 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
-        (acc: any, p: any) => {
-          const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
-          const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
-            ? explicitSubtotal
-            : (p?.itemsTotal ?? p?.subtotal) !== undefined
-              ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-              : (rawOrderTotal > 11.79 + expressFee
-                  ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
-                  : rawOrderTotal);
-          if (itemGsv <= 0) return acc;
-          const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
-          return {
-            ...r,
-            orderAmount: acc.orderAmount + r.orderAmount,
-            cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
-            ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
-            effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
-            isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
-          };
-        },
-        RewardsCalcService.calculateMallPurchaseRewards(0, false)
-      )
+      (acc: any, p: any) => {
+        const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+        const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
+          ? explicitSubtotal
+          : (p?.itemsTotal ?? p?.subtotal) !== undefined
+            ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+            : (rawOrderTotal > 11.79 + expressFee
+              ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+              : rawOrderTotal);
+        if (itemGsv <= 0) return acc;
+        const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
+        return {
+          ...r,
+          orderAmount: acc.orderAmount + r.orderAmount,
+          cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
+          ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
+          effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
+          isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
+        };
+      },
+      RewardsCalcService.calculateMallPurchaseRewards(0, false)
+    )
     : RewardsCalcService.calculateMallPurchaseRewards(fallbackProductGsv, hasSpecialSeller);
 
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
+
+  // Sync any newly tokenised Razorpay card (token_...) if customer_id + save: 1 was used
+  let savedCard: any = null;
+  try {
+    let syncPhone = customer_phone;
+    if (!syncPhone && req.user?.id) {
+      const u = await prisma.user.findUnique({ where: { id: req.user.id }, select: { phone: true } });
+      if (u?.phone) syncPhone = u.phone;
+    }
+    savedCard = await razorpayTokenService.syncTokenFromPayment({
+      userId: req.user?.id,
+      phone: syncPhone,
+      paymentId: razorpay_payment_id,
+      cardholderName: customer_name,
+    });
+    console.log("[VerifyPayment Token Sync]", {
+      paymentId: razorpay_payment_id,
+      syncedTokenId: savedCard?.razorpayTokenId || null,
+      customerId: savedCard?.razorpayCustomerId || null,
+    });
+  } catch (err: any) {
+    console.warn(`[VerifyPayment Token Sync Notice]: ${err?.message}`);
+  }
 
   res.status(200).json({
     success: true,
@@ -269,6 +320,18 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     message: "Payment verified successfully, orders created, and settlements scheduled on T+7 hold.",
     payment_id: razorpay_payment_id,
     order_id: razorpay_order_id,
+    ...(savedCard
+      ? {
+        saved_card: {
+          id: savedCard.id,
+          tokenId: savedCard.razorpayTokenId,
+          customerId: savedCard.razorpayCustomerId,
+          bankName: savedCard.bankName,
+          cardNetwork: savedCard.cardNetwork,
+          last4: savedCard.last4,
+        },
+      }
+      : {}),
     cashback_earned: mallRewards.cashbackEarned,
     ci_points_earned: mallRewards.ciPointsEarned,
     is_special_seller: mallRewards.isSpecialSeller,
@@ -889,28 +952,28 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
-        (acc: any, p: any) => {
-          const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
-          const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
-            ? explicitSubtotal
-            : (p?.itemsTotal ?? p?.subtotal) !== undefined
-              ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-              : (rawOrderTotal > 11.79 + expressFee
-                  ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
-                  : rawOrderTotal);
-          if (itemGsv <= 0) return acc;
-          const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
-          return {
-            ...r,
-            orderAmount: acc.orderAmount + r.orderAmount,
-            cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
-            ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
-            effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
-            isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
-          };
-        },
-        RewardsCalcService.calculateMallPurchaseRewards(0, false)
-      )
+      (acc: any, p: any) => {
+        const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+        const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
+          ? explicitSubtotal
+          : (p?.itemsTotal ?? p?.subtotal) !== undefined
+            ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+            : (rawOrderTotal > 11.79 + expressFee
+              ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+              : rawOrderTotal);
+        if (itemGsv <= 0) return acc;
+        const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
+        return {
+          ...r,
+          orderAmount: acc.orderAmount + r.orderAmount,
+          cashbackEarned: acc.cashbackEarned + r.cashbackEarned,
+          ciPointsEarned: acc.ciPointsEarned + r.ciPointsEarned,
+          effectiveSavings: acc.effectiveSavings + r.effectiveSavings,
+          isSpecialSeller: acc.isSpecialSeller || r.isSpecialSeller,
+        };
+      },
+      RewardsCalcService.calculateMallPurchaseRewards(0, false)
+    )
     : RewardsCalcService.calculateMallPurchaseRewards(fallbackProductGsv, hasSpecialSeller);
 
   res.status(200).json({
