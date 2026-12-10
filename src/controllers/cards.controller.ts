@@ -16,14 +16,33 @@ async function cardOwner(req: Request): Promise<{ userId: string; phone: string 
  */
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
   const owner = await cardOwner(req);
-  const cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
-  const customerId =
+  let cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
+  let customerId =
     cards.find(
       (c) =>
         c.razorpayCustomerId &&
         /^cust_[A-Za-z0-9]{10,}$/.test(c.razorpayCustomerId) &&
         !/^cust_\d+$/.test(c.razorpayCustomerId)
     )?.razorpayCustomerId || null;
+
+  if (!customerId && owner.phone) {
+    try {
+      customerId = await razorpayTokenService.getOrCreateCustomer(owner.phone);
+    } catch { }
+  }
+
+  if (customerId) {
+    try {
+      await razorpayTokenService.syncCustomerTokens({
+        userId: owner.userId,
+        phone: owner.phone,
+        customerId,
+      });
+      cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
+    } catch (err: any) {
+      console.warn(`[GetSavedCards Token Sync Notice]: ${err?.message}`);
+    }
+  }
 
   res.status(200).json({
     success: true,
