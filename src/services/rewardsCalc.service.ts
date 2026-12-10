@@ -82,8 +82,9 @@ export class RewardsCalcService {
    */
   static calculateMallPurchaseRewards(
     orderAmount: number,
-    isSpecialSeller: boolean = false
-  ): MallProductRewards {
+    isSpecialSeller: boolean = false,
+    customRewardRatePercent?: number
+  ): MallProductRewards & { rewardRatePercent?: number; rewardRupees?: number } {
     const total = Math.max(0, Number(orderAmount) || 0);
     if (total <= 0) {
       return {
@@ -126,17 +127,18 @@ export class RewardsCalcService {
       baseRange[1] * multiplier,
     ];
 
-    // Tiered CI Points multiplier based on order value
-    let ciRate = 0.42;
-    if (total >= 100000) {
-      ciRate = 0.48;
-    } else if (total >= 40000) {
-      ciRate = 0.46;
-    } else if (total >= 15000) {
-      ciRate = 0.44;
-    }
-
-    const ciPointsEarned = Math.round(total * ciRate);
+    // Match Cikka Mall unit economics & HTML simulator:
+    //   • Special Seller: 25% of GSV * 6 CI Points/₹ (unless customRewardRatePercent provided)
+    //   • Normal Seller:  8.5% of GSV * 6 CI Points/₹ (unless customRewardRatePercent provided)
+    const rewardRatePercent =
+      customRewardRatePercent !== undefined && customRewardRatePercent >= 0
+        ? Number(customRewardRatePercent)
+        : isSpecialSeller
+        ? 25
+        : 8.5;
+    const rewardRate = rewardRatePercent / 100;
+    const rewardRupees = Math.round((total * rewardRate + Number.EPSILON) * 100) / 100;
+    const ciPointsEarned = Math.floor(rewardRupees * this.CI_POINTS_PER_RUPEE);
 
     return {
       orderAmount: total,
@@ -147,6 +149,8 @@ export class RewardsCalcService {
       ciPointsEarned,
       effectiveSavings: finalCashback + Math.round(ciPointsEarned * 0.25),
       status: "PENDING_DELIVERY_WINDOW",
+      rewardRatePercent,
+      rewardRupees,
     };
   }
 
@@ -287,11 +291,11 @@ export class RewardsCalcService {
     const denom = Math.max(0, Number(params.denomination) || 0);
 
     if (params.mode === "REDEMPTION") {
-      // Free voucher via CI Points burn: 0 cashback, 0 points earned
+      // Free voucher via CI Points burn (6 CI Points = ₹1 Face Value): 0 cashback, 0 points earned
       return {
         type: "REDEMPTION",
         denomination: denom,
-        pointsBurned: denom, // 1 CI Point = ₹1 Face Value
+        pointsBurned: RewardsCalcService.calculateCouponPointsRequired(denom),
         cashbackEarned: 0,
         ciPointsEarned: 0,
         brandDiscount: 0,
@@ -315,5 +319,28 @@ export class RewardsCalcService {
         netPayable,
       };
     }
+  }
+
+  /**
+   * Section 11 Option B: Cikka Mall Product Redemption Purchasing Power & Gain
+   * Matches HTML simulator:
+   *   mallMaxProductValue = FLOOR((points / (6 * (1 - c2))) * 100) / 100
+   *   boostPct = ((1 / (1 - c2)) - 1) * 100
+   *   mallCikkaGain = round2(24.99 + 0.0175 * mallMaxProductValue)
+   */
+  static calculateMallRedemptionPower(points: number, mallCommissionPercent: number = 22) {
+    const pts = Math.max(0, Math.floor(Number(points) || 0));
+    const c2 = Math.min(0.99, Math.max(0, Number(mallCommissionPercent) / 100));
+    const mallMaxProductValue = Math.floor((pts / (this.CI_POINTS_PER_RUPEE * (1 - c2))) * 100) / 100;
+    const boostPct = Math.round(((1 / (1 - c2)) - 1) * 100);
+    const mallCikkaGain = Math.round((24.99 + 0.0175 * mallMaxProductValue + Number.EPSILON) * 100) / 100;
+
+    return {
+      points: pts,
+      mallCommissionPercent,
+      mallMaxProductValue,
+      boostPct,
+      mallCikkaGain,
+    };
   }
 }

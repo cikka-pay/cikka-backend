@@ -6,6 +6,8 @@
 export interface SettlementFeeConfig {
   commissionRate: number;      // 22% of base_product_value
   gstRate: number;             // 18% standard GST
+  productGstRate?: number;     // Optional override for product GST (defaults to gstRate)
+  servicesGstRate?: number;    // Optional override for services GST (defaults to gstRate)
   shippingFee: number;         // ₹55 fixed seller shipping
   sellerPlatformFee: number;   // ₹15 fixed seller platform fee
   customerPlatformFee: number; // ₹9.99 fixed customer platform fee
@@ -174,7 +176,9 @@ export function calculateSettlementBreakdown(
     };
   }
 
-  const gstMultiplier = 1 + config.gstRate / 100; // 1.18
+  const productGstRate = config.productGstRate ?? config.gstRate;
+  const servicesGstRate = config.servicesGstRate ?? config.gstRate;
+  const gstMultiplier = 1 + productGstRate / 100; // 1.18
 
   // 1. Base & GST Breakdown (Net Base Price = GSV ÷ 1.18)
   const baseProductValue = round2(gross / gstMultiplier);
@@ -182,22 +186,22 @@ export function calculateSettlementBreakdown(
 
   // 2. Commission (Base × CommissionRate%)
   const commission = round2(baseProductValue * (config.commissionRate / 100));
-  const commissionGst = round2(commission * (config.gstRate / 100));
+  const commissionGst = round2(commission * (servicesGstRate / 100));
   const commissionTotal = round2(commission + commissionGst);
 
   // 3. Shipping (₹55 × ordersCount + 18% GST)
   const shipping = round2(config.shippingFee * count);
-  const shippingGst = round2(shipping * (config.gstRate / 100));
+  const shippingGst = round2(shipping * (servicesGstRate / 100));
   const shippingTotal = round2(shipping + shippingGst);
 
   // 4. Success Fee (2% on GSV + 18% GST)
   const successFee = round2(gross * (config.successFeeRate / 100));
-  const successFeeGst = round2(successFee * (config.gstRate / 100));
+  const successFeeGst = round2(successFee * (servicesGstRate / 100));
   const successFeeTotal = round2(successFee + successFeeGst);
 
   // 5. Seller Platform Fee (₹15 × ordersCount + 18% GST)
   const sellerPlatformFee = round2(config.sellerPlatformFee * count);
-  const sellerPlatformFeeGst = round2(sellerPlatformFee * (config.gstRate / 100));
+  const sellerPlatformFeeGst = round2(sellerPlatformFee * (servicesGstRate / 100));
   const sellerPlatformTotal = round2(sellerPlatformFee + sellerPlatformFeeGst);
 
   // 6. Statutory Taxes (TDS: 0.1% on Gross, TCS: 0.5% on Base)
@@ -207,7 +211,7 @@ export function calculateSettlementBreakdown(
 
   // 7. Customer Platform Fee (₹9.99 + 18% GST)
   const customerPlatformFee = round2(config.customerPlatformFee * count);
-  const customerPlatformFeeGst = round2(customerPlatformFee * (config.gstRate / 100));
+  const customerPlatformFeeGst = round2(customerPlatformFee * (servicesGstRate / 100));
   const customerPlatformTotal = round2(customerPlatformFee + customerPlatformFeeGst);
   const customerTotalPayment = round2(gross + customerPlatformTotal);
 
@@ -285,5 +289,63 @@ export function calculateSettlementBreakdown(
 
     cikkaFeeRevenue,
     cikkaGstCollected,
+  };
+}
+
+export interface CikkaOrderLedgerResult {
+  gatewayFee: number;
+  gatewayGst: number;
+  gstCollected: number;
+  itcClaimed: number;
+  netGstPayable: number;
+  courierTotal: number;
+  cashOut: number;
+  cikkaRetainedCash: number;
+  cikkaNetMarginAfterRewards: number;
+}
+
+/**
+ * Computes Section 10 (Cikka Financial Ledger & Profitability) matching the HTML simulator.
+ */
+export function calculateCikkaOrderLedger(
+  breakdown: SettlementLedgerBreakdown,
+  rewardRupees: number,
+  servicesGstRatePercent: number = 18
+): CikkaOrderLedgerResult {
+  const svcGst = servicesGstRatePercent / 100;
+  const gatewayFee = round2(breakdown.customerTotalPayment * 0.02);
+  const gatewayGst = round2(gatewayFee * svcGst);
+  const gstCollected = round2(
+    breakdown.commissionGst +
+      breakdown.successFeeGst +
+      breakdown.sellerPlatformFeeGst +
+      breakdown.shippingGst +
+      breakdown.customerPlatformFeeGst
+  );
+  const itcClaimed = round2(breakdown.shippingGst + gatewayGst);
+  const netGstPayable = round2(gstCollected - itcClaimed);
+  const courierTotal = round2(breakdown.shipping + breakdown.shippingGst);
+  const cashOut = round2(
+    breakdown.sellerNetSettlement +
+      breakdown.tds +
+      breakdown.tcs +
+      gatewayFee +
+      gatewayGst +
+      courierTotal +
+      netGstPayable
+  );
+  const cikkaRetainedCash = round2(breakdown.customerTotalPayment - cashOut);
+  const cikkaNetMarginAfterRewards = round2(cikkaRetainedCash - round2(rewardRupees));
+
+  return {
+    gatewayFee,
+    gatewayGst,
+    gstCollected,
+    itcClaimed,
+    netGstPayable,
+    courierTotal,
+    cashOut,
+    cikkaRetainedCash,
+    cikkaNetMarginAfterRewards,
   };
 }
