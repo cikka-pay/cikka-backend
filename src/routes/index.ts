@@ -1,3 +1,4 @@
+import kycAdminRoutes from "./kyc-admin.routes";
 import { Router } from "express";
 import { optionalUserAuth, requireSellerAuth } from "../middleware/auth.middleware";
 import adminRoutes from "./admin.routes";
@@ -74,6 +75,7 @@ router.use("/bbps", billpayHistoryRoutes);
 router.use("/bbps", billpayRoutes);
 // Setu BillPay webhook (X-BILL-WEBHOOK-API-KEY auth, no JWT)
 router.use("/webhooks/setu/billpay", billpayWebhookRoutes);
+router.use("/kyc-admin", kycAdminRoutes); // KYC Operations Portal
 router.use("/kyc", instantpayRoutes);
 router.use("/instantpay", instantpayRoutes);
 router.use("/pan", instantpayRoutes);

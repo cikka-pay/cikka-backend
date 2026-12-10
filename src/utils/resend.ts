@@ -666,18 +666,31 @@ export function buildSupportTeamInviteHtml(payload: {
   password: string;
   loginUrl?: string;
   isReset?: boolean;
+  /** Optional re-branding so other internal portals (e.g. KYC Ops) reuse this template. */
+  brand?: {
+    brandName: string;
+    productName: string;
+    subject?: string;
+    headline?: string;
+    subline?: string;
+    statementHtml?: string;
+    note?: string;
+  };
 }): { subject: string; html: string } {
+  const b = payload.brand;
+  const brandName = b?.brandName || "Cikka Support";
+  const productName = b?.productName || "Cikka Support CRM";
   const safeName = (payload.name || "Team Member").replace(/[<>&"]/g, "");
   const safeRole = payload.role.replace(/_/g, " ");
   const safeUrl = payload.loginUrl || process.env.SUPPORT_CRM_URL || "https://c1lkas7mtkt.cikka.club/login";
-  const subject = payload.isReset
+  const subject = b?.subject ? b.subject : payload.isReset
     ? "Your Cikka Support CRM password was reset"
     : "You've been invited to Cikka Support CRM";
 
-  const headline = payload.isReset
+  const headline = b?.headline ? b.headline : payload.isReset
     ? "Your Support CRM<br/>credentials updated"
     : "Welcome to Cikka<br/>Support CRM";
-  const subline = payload.isReset
+  const subline = b?.subline ? b.subline : payload.isReset
     ? "Your login password was updated by an administrator. Use the details below to sign in."
     : "Tickets remember. Teams collaborate. Resolutions execute in one place.";
 
@@ -707,7 +720,7 @@ export function buildSupportTeamInviteHtml(payload: {
                           <img src="${CIKKA_LOGO_URL}" alt="Cikka" width="24" height="24" style="display:block;width:24px;height:24px;object-fit:contain;border-radius:6px;border:0;" />
                         </td>
                         <td valign="middle">
-                          <span style="font-size:15px;font-weight:700;letter-spacing:-0.02em;color:#09090b;">Cikka Support</span>
+                          <span style="font-size:15px;font-weight:700;letter-spacing:-0.02em;color:#09090b;">${brandName}</span>
                         </td>
                       </tr>
                     </table>
@@ -725,7 +738,7 @@ export function buildSupportTeamInviteHtml(payload: {
           <tr>
             <td align="center" style="padding:36px 32px 26px 32px;">
               <div style="font-size:11px;font-weight:500;color:#52525b;margin-bottom:14px;">
-                &#9679; Cikka Support CRM &middot; ${safeRole}
+                &#9679; ${productName} &middot; ${safeRole}
               </div>
               <h1 style="margin:0 0 12px 0;font-size:34px;line-height:1.12;font-weight:600;letter-spacing:-0.035em;color:#09090b;">
                 ${headline}
@@ -796,7 +809,7 @@ export function buildSupportTeamInviteHtml(payload: {
                 </tr>
                 <tr>
                   <td align="center" style="padding-top:14px;font-size:10.5px;color:#ffffff;">
-                    Keep these credentials secure and do not share them outside the Cikka team.
+                    ${b?.note || "Keep these credentials secure and do not share them outside the Cikka team."}
                   </td>
                 </tr>
               </table>
@@ -807,7 +820,7 @@ export function buildSupportTeamInviteHtml(payload: {
           <tr>
             <td align="center" style="padding:18px 36px 28px 36px;">
               <p style="margin:0;font-size:21px;line-height:1.38;font-weight:500;letter-spacing:-0.025em;color:#09090b;max-width:470px;">
-                Cikka Support makes sure every ticket is acknowledged, <span style="color:#a1a1aa;">assigned automatically.</span> Sign in with your email and password <span style="color:#a1a1aa;">to start resolving.</span>
+                ${b?.statementHtml || 'Cikka Support makes sure every ticket is acknowledged, <span style="color:#a1a1aa;">assigned automatically.</span> Sign in with your email and password <span style="color:#a1a1aa;">to start resolving.</span>'}
               </p>
             </td>
           </tr>
@@ -819,7 +832,7 @@ export function buildSupportTeamInviteHtml(payload: {
                 <tr>
                   <td align="left" valign="middle" style="color:#ffffff;font-size:12px;line-height:1.45;">
                     <strong style="font-weight:600;">Ready to get started, ${safeName}?</strong><br/>
-                    <span style="color:#a1a1aa;font-size:11px;">Role: ${safeRole} &middot; Cikka Support CRM</span>
+                    <span style="color:#a1a1aa;font-size:11px;">Role: ${safeRole} &middot; ${productName}</span>
                   </td>
                   <td align="right" valign="middle">
                     <a href="${safeUrl}" style="display:inline-block;background-color:#ffffff;color:#09090b;font-size:11.5px;font-weight:600;text-decoration:none;padding:9px 18px;border-radius:9999px;">Get Started</a>
@@ -836,6 +849,26 @@ export function buildSupportTeamInviteHtml(payload: {
 </html>`;
 
   return { subject, html };
+}
+
+/** KYC Operations Portal invite — same template as the Support CRM invite, KYC branding. */
+export async function sendKycPortalInviteEmail(payload: { to: string; name: string; role: string; password: string; loginUrl: string; isReset?: boolean }) {
+  const { subject, html } = buildSupportTeamInviteHtml({
+    ...payload,
+    brand: {
+      brandName: "Cikka KYC",
+      productName: "Cikka KYC Operations",
+      subject: payload.isReset ? "Your Cikka KYC Portal password was reset" : "You've been invited to the Cikka KYC Portal",
+      headline: payload.isReset ? "Your KYC Portal<br/>credentials updated" : "Welcome to Cikka<br/>KYC Operations",
+      subline: payload.isReset
+        ? "An administrator reset your password. Sign in below; you'll confirm with your authenticator app."
+        : "Review PAN submissions, export TRACES batches and reconcile results in one secure place.",
+      statementHtml:
+        'Sign in with the email and temporary password below, <span style="color:#a1a1aa;">then scan the QR code with Google Authenticator or any authenticator app.</span> Every sign-in after that needs a 6-digit code <span style="color:#a1a1aa;">from that app.</span>',
+      note: "Temporary password. Keep it private; access to this portal is audited.",
+    },
+  });
+  return sendResendMail({ to: payload.to, subject, html, templateName: "kyc_portal_invite" });
 }
 
 export async function sendSupportTeamInviteEmail(payload: {
