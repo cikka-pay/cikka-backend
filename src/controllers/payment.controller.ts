@@ -237,7 +237,14 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
         (acc: any, p: any) => {
-          const itemGsv = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
+            ? explicitSubtotal
+            : (p?.itemsTotal ?? p?.subtotal) !== undefined
+              ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+              : (rawOrderTotal > 11.79 + expressFee
+                  ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+                  : rawOrderTotal);
           if (itemGsv <= 0) return acc;
           const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
           return {
@@ -883,7 +890,14 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
         (acc: any, p: any) => {
-          const itemGsv = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+          const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
+            ? explicitSubtotal
+            : (p?.itemsTotal ?? p?.subtotal) !== undefined
+              ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+              : (rawOrderTotal > 11.79 + expressFee
+                  ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+                  : rawOrderTotal);
           if (itemGsv <= 0) return acc;
           const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
           return {
