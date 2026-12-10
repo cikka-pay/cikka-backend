@@ -1,4 +1,3 @@
-import axios from "axios";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { razorpayService } from "./razorpay.service";
@@ -134,6 +133,11 @@ export const razorpayTokenService = {
   }) {
     if (!params.customerId || !params.customerId.startsWith("cust_")) return [];
     const tokens = await razorpayService.fetchCustomerTokens(params.customerId);
+    console.log("[Razorpay syncCustomerTokens]", {
+      customerId: params.customerId,
+      tokenCount: tokens.length,
+      tokens: tokens.map((t: any) => ({ id: t?.id, last4: t?.card?.last4 })),
+    });
     if (!tokens.length) return [];
 
     const cleanPhone = params.phone ? String(params.phone).replace(/\D/g, "").slice(-10) : null;
@@ -201,128 +205,128 @@ export const razorpayTokenService = {
   }) {
     if (!params.paymentId || !params.paymentId.startsWith("pay_")) return null;
     const details = await razorpayService.fetchPaymentDetails(params.paymentId);
-      if (!details || details.method !== "card") {
-        return null;
+    if (!details || details.method !== "card") {
+      return null;
+    }
+
+    const customerId = details.customer_id ? String(details.customer_id) : null;
+    const last4 = String(details.card?.last4 || "").slice(-4);
+    let tokenId = details.token_id ? String(details.token_id) : "";
+
+    // Fallback: Razorpay may attach the token to the customer before/without populating payment.token_id
+    if (!tokenId && customerId && customerId.startsWith("cust_") && last4) {
+      const custTokens = await razorpayService.fetchCustomerTokens(customerId);
+      const matched = custTokens.find(
+        (t: any) =>
+          t?.id &&
+          String(t.id).startsWith("token_") &&
+          String(t?.card?.last4 || "").slice(-4) === last4
+      );
+      if (matched?.id) {
+        tokenId = String(matched.id);
       }
+    }
 
-      const customerId = details.customer_id ? String(details.customer_id) : null;
-      const last4 = String(details.card?.last4 || "").slice(-4);
-      let tokenId = details.token_id ? String(details.token_id) : "";
+    if (!tokenId || !last4) {
+      return null;
+    }
 
-      // Fallback: Razorpay may attach the token to the customer before/without populating payment.token_id
-      if (!tokenId && customerId && customerId.startsWith("cust_") && last4) {
-        const custTokens = await razorpayService.fetchCustomerTokens(customerId);
-        const matched = custTokens.find(
-          (t: any) =>
-            t?.id &&
-            String(t.id).startsWith("token_") &&
-            String(t?.card?.last4 || "").slice(-4) === last4
-        );
-        if (matched?.id) {
-          tokenId = String(matched.id);
-        }
-      }
+    const cleanPhone = params.phone ? String(params.phone).replace(/\D/g, "").slice(-10) : undefined;
+    const bankName = details.card?.issuer || "Card";
+    const cardNetwork = details.card?.network || "Visa";
+    const cardType = details.card?.type || "credit";
+    const expiryMonth = details.card?.expiry_month ? String(details.card.expiry_month) : undefined;
+    const expiryYear = details.card?.expiry_year ? String(details.card.expiry_year).slice(-2) : undefined;
 
-      if (!tokenId || !last4) {
-        return null;
-      }
+    const hadDefault = await revokeLegacyFakeTokens({
+      userId: params.userId,
+      phone: cleanPhone || params.phone,
+      last4,
+    });
 
-      const cleanPhone = params.phone ? String(params.phone).replace(/\D/g, "").slice(-10) : undefined;
-      const bankName = details.card?.issuer || "Card";
-      const cardNetwork = details.card?.network || "Visa";
-      const cardType = details.card?.type || "credit";
-      const expiryMonth = details.card?.expiry_month ? String(details.card.expiry_month) : undefined;
-      const expiryYear = details.card?.expiry_year ? String(details.card.expiry_year).slice(-2) : undefined;
+    const existing = await prisma.userSavedCard.findUnique({
+      where: { razorpayTokenId: tokenId },
+    });
 
-      const hadDefault = await revokeLegacyFakeTokens({
-        userId: params.userId,
-        phone: cleanPhone || params.phone,
-        last4,
-      });
-
-      const existing = await prisma.userSavedCard.findUnique({
-        where: { razorpayTokenId: tokenId },
-      });
-
-      if (existing) {
-        return prisma.userSavedCard.update({
-          where: { id: existing.id },
-          data: {
-            userId: existing.userId || params.userId || null,
-            phone: existing.phone || cleanPhone || null,
-            razorpayCustomerId: customerId || existing.razorpayCustomerId,
-            status: "ACTIVE",
-            ...(hadDefault ? { isDefault: true } : {}),
-          },
-        });
-      }
-
-      return prisma.userSavedCard.create({
+    if (existing) {
+      return prisma.userSavedCard.update({
+        where: { id: existing.id },
         data: {
-          userId: params.userId || null,
-          phone: cleanPhone || null,
-          razorpayCustomerId: customerId,
-          razorpayTokenId: tokenId,
-          bankName,
-          cardNetwork,
-          cardType,
-          last4,
-          cardholderName: params.cardholderName || "Cikka Member",
-          expiryMonth: expiryMonth || null,
-          expiryYear: expiryYear || null,
-          isDefault: hadDefault,
+          userId: existing.userId || params.userId || null,
+          phone: existing.phone || cleanPhone || null,
+          razorpayCustomerId: customerId || existing.razorpayCustomerId,
           status: "ACTIVE",
+          ...(hadDefault ? { isDefault: true } : {}),
         },
       });
-    },
+    }
+
+    return prisma.userSavedCard.create({
+      data: {
+        userId: params.userId || null,
+        phone: cleanPhone || null,
+        razorpayCustomerId: customerId,
+        razorpayTokenId: tokenId,
+        bankName,
+        cardNetwork,
+        cardType,
+        last4,
+        cardholderName: params.cardholderName || "Cikka Member",
+        expiryMonth: expiryMonth || null,
+        expiryYear: expiryYear || null,
+        isDefault: hadDefault,
+        status: "ACTIVE",
+      },
+    });
+  },
 
   /**
    * 3. Tokenize & Save New Card (RBI CoF compliant - No raw PAN stored)
    */
   async saveCardToken(data: SaveTokenDTO) {
-      const phone = data.phone || "9876549812";
-      const customerId = data.razorpayCustomerId || (await this.getOrCreateCustomer(phone));
+    const phone = data.phone || "9876549812";
+    const customerId = data.razorpayCustomerId || (await this.getOrCreateCustomer(phone));
 
-      const tokenId = data.razorpayTokenId || `token_hq_${Date.now()}_${data.last4}`;
+    const tokenId = data.razorpayTokenId || `token_hq_${Date.now()}_${data.last4}`;
 
-      if (data.isDefault) {
-        await prisma.userSavedCard.updateMany({
-          where: { phone },
-          data: { isDefault: false },
-        });
-      }
-
-      const saved = await prisma.userSavedCard.create({
-        data: {
-          phone,
-          userId: data.userId || null,
-          razorpayCustomerId: customerId,
-          razorpayTokenId: tokenId,
-          bankName: data.bankName,
-          cardNetwork: data.cardNetwork,
-          cardType: data.cardType || "credit",
-          last4: data.last4,
-          cardholderName: data.cardholderName || "Cikka Member",
-          expiryMonth: data.expiryMonth || "12",
-          expiryYear: data.expiryYear || "29",
-          isDefault: Boolean(data.isDefault),
-          status: "ACTIVE",
-        },
+    if (data.isDefault) {
+      await prisma.userSavedCard.updateMany({
+        where: { phone },
+        data: { isDefault: false },
       });
+    }
 
-      return saved;
-    },
+    const saved = await prisma.userSavedCard.create({
+      data: {
+        phone,
+        userId: data.userId || null,
+        razorpayCustomerId: customerId,
+        razorpayTokenId: tokenId,
+        bankName: data.bankName,
+        cardNetwork: data.cardNetwork,
+        cardType: data.cardType || "credit",
+        last4: data.last4,
+        cardholderName: data.cardholderName || "Cikka Member",
+        expiryMonth: data.expiryMonth || "12",
+        expiryYear: data.expiryYear || "29",
+        isDefault: Boolean(data.isDefault),
+        status: "ACTIVE",
+      },
+    });
+
+    return saved;
+  },
 
   /**
    * 4. Revoke / Delete Card Token
    */
   async deleteCardToken(id: string, owner: { userId: string; phone: string | null }) {
-      const ownerWhere = owner.phone
-        ? { OR: [{ userId: owner.userId }, { userId: null, phone: owner.phone }] }
-        : { userId: owner.userId };
-      return prisma.userSavedCard.updateMany({
-        where: { AND: [{ id }, ownerWhere] },
-        data: { status: "REVOKED" },
-      });
-    },
-  };
+    const ownerWhere = owner.phone
+      ? { OR: [{ userId: owner.userId }, { userId: null, phone: owner.phone }] }
+      : { userId: owner.userId };
+    return prisma.userSavedCard.updateMany({
+      where: { AND: [{ id }, ownerWhere] },
+      data: { status: "REVOKED" },
+    });
+  },
+};
