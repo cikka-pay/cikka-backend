@@ -7,6 +7,7 @@ import {
   payWithCard,
   verifyCardOtp,
   razorpayCustomCallback,
+  getOrderPaymentStatus,
 } from "../controllers/payment.controller";
 import { optionalUserAuth } from "../middleware/auth.middleware";
 
@@ -35,5 +36,8 @@ router.post("/process-custom-payment", processCustomPayment);
 // Redirect callback for Razorpay Custom Checkout in WebView (redirect: true)
 router.post("/custom-callback", razorpayCustomCallback);
 router.get("/custom-callback", razorpayCustomCallback);
+
+// Poll payment status for an order (UPI intent return-to-app flow)
+router.get("/order-status/:orderId", getOrderPaymentStatus);
 
 export default router;

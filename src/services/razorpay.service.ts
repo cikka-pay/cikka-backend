@@ -33,6 +33,30 @@ export interface RazorpayOrderResult {
 
 export const razorpayService = {
   /**
+   * Looks up whether an order has a successful payment (used for UPI intent, where the
+   * checkout page can't hand the result back to the app). Returns a server-signed
+   * triple that the normal verify-payment pipeline accepts, or the current status.
+   */
+  async getOrderPaymentStatus(orderId: string): Promise<
+    | { status: "paid"; razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string }
+    | { status: "failed" | "pending" }
+  > {
+    const { client, key_secret } = getRazorpayClient();
+    const result: any = await (client.orders as any).fetchPayments(orderId);
+    const items: any[] = Array.isArray(result?.items) ? result.items : [];
+    const paid = items.find((p) => p.status === "captured" || p.status === "authorized");
+    if (paid) {
+      const razorpay_signature = crypto
+        .createHmac("sha256", key_secret)
+        .update(`${orderId}|${paid.id}`)
+        .digest("hex");
+      return { status: "paid", razorpay_order_id: orderId, razorpay_payment_id: paid.id, razorpay_signature };
+    }
+    if (items.length > 0 && items.every((p) => p.status === "failed")) return { status: "failed" };
+    return { status: "pending" };
+  },
+
+  /**
    * Create an Actual Live Razorpay Order via official SDK
    * Minimum amount: 100 paise (₹1)
    */

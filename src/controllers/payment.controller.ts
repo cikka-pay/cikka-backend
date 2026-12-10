@@ -1142,3 +1142,17 @@ export const razorpayCustomCallback = asyncHandler(async (req: Request, res: Res
 </body>
 </html>`);
 });
+
+
+/**
+ * GET /api/payment/order-status/:orderId
+ * Lets the app confirm a UPI intent payment after returning from the UPI app.
+ */
+export const getOrderPaymentStatus = asyncHandler(async (req: Request, res: Response) => {
+  const orderId = String(req.params.orderId || "");
+  if (!/^order_[A-Za-z0-9]+$/.test(orderId)) {
+    return res.status(400).json({ success: false, message: "Invalid order id" });
+  }
+  const result = await razorpayService.getOrderPaymentStatus(orderId);
+  return res.json({ success: true, ...result });
+});
