@@ -205,6 +205,14 @@ export const razorpayTokenService = {
   }) {
     if (!params.paymentId || !params.paymentId.startsWith("pay_")) return null;
     const details = await razorpayService.fetchPaymentDetails(params.paymentId);
+    console.log("[Razorpay Payment Details]", {
+      paymentId: params.paymentId,
+      method: details?.method || null,
+      status: details?.status || null,
+      rzpCustomerId: details?.customer_id || null,
+      rzpTokenId: details?.token_id || null,
+      last4: details?.card?.last4 || null,
+    });
     if (!details || details.method !== "card") {
       return null;
     }
