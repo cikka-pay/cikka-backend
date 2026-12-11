@@ -1481,3 +1481,44 @@ model KycAuditLog {
   @@index([action])
   @@map("kyc_audit_logs")
 }
+
+// ============================================================
+// REWARD CONTROL PLANE — versioned Cikka Mall / Cikka Pay reward config
+// Edited from the Founder Note dashboard. Published versions are immutable.
+// ============================================================
+
+model RewardConfigVersion {
+  id            String    @id @default(uuid())
+  version       Int       @unique
+  status        String // DRAFT | PENDING_APPROVAL | SCHEDULED | PUBLISHED | ARCHIVED
+  config        Json
+  checksum      String
+  changeNote    String    @default("")
+  effectiveFrom DateTime?
+  createdById   String
+  createdByEmail String?
+  approvedById  String?
+  publishedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@map("reward_config_versions")
+}
+
+model RewardConfigAudit {
+  id         String   @id @default(uuid())
+  versionId  String?
+  version    Int?
+  adminId    String
+  adminEmail String?
+  action     String // CREATE_DRAFT | EDIT_DRAFT | SUBMIT | PUBLISH | SCHEDULE | ROLLBACK | DISCARD | KILL_SWITCH | SEED
+  summary    String
+  diff       Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("reward_config_audit")
+}

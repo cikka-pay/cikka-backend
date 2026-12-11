@@ -64,4 +64,22 @@ router.get("/resend/preview/:templateId", adminResend.getTemplatePreviewHandler)
 import { broadcastUserNotificationHandler } from "../controllers/user-notification.controller";
 router.post("/user-notifications/broadcast", broadcastUserNotificationHandler);
 
+// Reward Control Plane — Founder Note dashboard (Cikka Mall + Cikka Pay reward logic)
+import * as rewardsCfg from "../controllers/admin-rewards-config.controller";
+router.get("/rewards/config/live", rewardsCfg.getLive);
+router.get("/rewards/config/versions", rewardsCfg.listVersions);
+router.get("/rewards/config/versions/:id", rewardsCfg.getVersion);
+router.post("/rewards/config/drafts", rewardsCfg.createDraft);
+router.put("/rewards/config/drafts/:id", rewardsCfg.updateDraft);
+router.delete("/rewards/config/drafts/:id", rewardsCfg.discardDraft);
+router.post("/rewards/config/versions/:id/publish", rewardsCfg.publishVersion);
+router.post("/rewards/config/versions/:id/rollback", rewardsCfg.rollbackVersion);
+router.post("/rewards/config/kill-switch", rewardsCfg.setKillSwitch);
+router.post("/rewards/config/simulate", rewardsCfg.simulate);
+router.post("/rewards/calculate", rewardsCfg.calculate);
+router.get("/rewards/audit", rewardsCfg.listAudit);
+router.get("/rewards/sellers", rewardsCfg.listSellers);
+router.put("/rewards/sellers/:id/special", rewardsCfg.setSpecialSeller);
+router.get("/rewards/analytics", rewardsCfg.analytics);
+
 export default router;
