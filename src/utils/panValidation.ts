@@ -20,7 +20,7 @@ export const PAN_ERROR_MESSAGES: Record<PanErrorCode, string> = {
   DOB_INVALID: "Enter a valid date of birth (DD/MM/YYYY).",
   DOB_UNDERAGE: "You must be at least 21 years old (born in 2005 or earlier) to use Cikka.",
   PAN_INVALID_FORMAT: "Enter a valid 10-character personal PAN (e.g. ABCDE1234F).",
-  PAN_NOT_INDIVIDUAL: "Only individual personal PAN cards (4th letter 'P') are allowed.",
+  PAN_NOT_INDIVIDUAL: "Please enter a valid personal PAN.",
   PAN_SURNAME_MISMATCH:
     "Your PAN's 5th letter doesn't match your Last Name. Enter your name exactly as printed on your PAN.",
   PAN_INVALID_SEQUENCE: "Please enter a valid PAN number.",
@@ -46,16 +46,16 @@ const SOFT_FLAG_DIGITS = new Set([
 ]);
 
 export interface PanFormInput {
-  firstName: string;
-  lastName: string;
+  firstName?: string;
+  lastName?: string;
   /** "DD/MM/YYYY" */
   dob: string;
   pan: string;
 }
 
 export interface NormalizedPanForm {
-  firstName: string;
-  lastName: string;
+  firstName?: string;
+  lastName?: string;
   pan: string;
   /** UTC midnight of the birth date */
   dateOfBirth: Date;
@@ -104,8 +104,11 @@ export function checkPanForm(input: PanFormInput, now: Date = new Date()): PanCh
   const lastName = String(input.lastName || "").trim().replace(/\s+/g, " ");
   const pan = String(input.pan || "").trim().toUpperCase();
 
-  if (!firstName || !/^[A-Za-z][A-Za-z .'-]*$/.test(firstName)) return fail("NAME_REQUIRED", "firstName");
-  if (!lastName || !/^[A-Za-z][A-Za-z .'-]*$/.test(lastName)) return fail("NAME_REQUIRED", "lastName");
+  // Names are optional: the app now sends PAN + DOB only and the name arrives later from the
+  // first card bill fetch. Older app builds that still send names keep the full checks.
+  const hasName = Boolean(firstName || lastName);
+  if (hasName && (!firstName || !/^[A-Za-z][A-Za-z .'-]*$/.test(firstName))) return fail("NAME_REQUIRED", "firstName");
+  if (hasName && (!lastName || !/^[A-Za-z][A-Za-z .'-]*$/.test(lastName))) return fail("NAME_REQUIRED", "lastName");
 
   const dob = parseDob(input.dob);
   if (!dob) return fail("DOB_INVALID", "dob");
@@ -120,7 +123,7 @@ export function checkPanForm(input: PanFormInput, now: Date = new Date()): PanCh
   if (pan[3] !== "P") return fail("PAN_NOT_INDIVIDUAL", "pan");
 
   // Rule 3: 5th character is the initial of the surname as printed on the PAN.
-  if (pan[4] !== lastName[0].toUpperCase()) return fail("PAN_SURNAME_MISMATCH", "pan");
+  if (hasName && pan[4] !== lastName[0].toUpperCase()) return fail("PAN_SURNAME_MISMATCH", "pan");
 
   // Rule 4: 0000 is never issued.
   const digits = pan.slice(5, 9);

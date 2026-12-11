@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
-import { recordPanSubmission } from "../kyc/kycService";
+import { attachNameFromCardBill, recordPanSubmission } from "../kyc/kycService";
 import { checkPanForm, hashPan, maskPan, PAN_ERROR_MESSAGES } from "../utils/panValidation";
 
 /**
@@ -24,7 +24,8 @@ const recordFailure = (keys: string[], now: number) => {
 
 /**
  * POST /api/kyc/submit-pan
- * Body: { firstName, lastName, dob: "DD/MM/YYYY", pan }
+ * Body: { dob: "DD/MM/YYYY", pan } (firstName/lastName optional — the name normally arrives
+ * later from the first card bill fetch, see attachNameFromCardBill)
  * Local 0ms PAN gate (format, individual, surname initial, 0000, duplicate) + DOB (21+).
  * Does NOT call any paid PAN API and does NOT touch rewards/wallet.
  */
@@ -75,14 +76,15 @@ export const submitPan = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
-  const fullName = `${value.firstName} ${value.lastName}`;
+  const hasName = Boolean(value.lastName);
+  const nameData = hasName
+    ? { firstName: value.firstName, lastName: value.lastName, name: `${value.firstName} ${value.lastName}` }
+    : {};
   try {
     const user = await prisma.user.update({
       where: { id: userId },
       data: {
-        firstName: value.firstName,
-        lastName: value.lastName,
-        name: fullName,
+        ...nameData,
         dateOfBirth: value.dateOfBirth,
         panNumber: value.pan, // encrypted at rest by the Prisma field-encryption extension
         panHash,
@@ -97,8 +99,8 @@ export const submitPan = asyncHandler(async (req: Request, res: Response) => {
     try {
       await recordPanSubmission({
         userId,
-        firstName: value.firstName,
-        lastName: value.lastName,
+        firstName: value.firstName || "",
+        lastName: value.lastName || "",
         dateOfBirth: value.dateOfBirth,
         pan: value.pan,
         panHash,
@@ -139,4 +141,25 @@ export const submitPan = asyncHandler(async (req: Request, res: Response) => {
     }
     throw err;
   }
+});
+
+/**
+ * POST /api/kyc/attach-name
+ * Body: { name } — the cardholder name returned by the first card's Setu bill fetch (the app
+ * fetches through the headless Setu WebView, so the backend never sees that response).
+ * Only fills a PAN submission that is still waiting for a name; otherwise a no-op.
+ */
+export const attachCardName = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, message: "Please log in again to continue." });
+    return;
+  }
+  const name = String(req.body?.name || "").trim().slice(0, 80);
+  if (!name || /^cikka member$/i.test(name)) {
+    res.status(400).json({ success: false, message: "Name is required." });
+    return;
+  }
+  const attached = await attachNameFromCardBill(userId, name);
+  res.status(200).json({ success: true, attached });
 });

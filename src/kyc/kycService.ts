@@ -15,7 +15,7 @@ export const JOINER_BONUS_PAISE = 5000; // ₹50
 export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
 export const MAX_PAN_ATTEMPTS = 3;
 
-export type SubmissionStatus = "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
+export type SubmissionStatus = "NAME_PENDING" | "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 export const formatDob = (d: Date) => `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
@@ -46,6 +46,8 @@ export async function recordPanSubmission(input: {
       attempt: previous + 1,
       firstName: input.firstName,
       lastName: input.lastName,
+      // No name yet (PAN + DOB only): wait for the cardholder name from the first card bill fetch.
+      status: input.lastName ? "PENDING_REVIEW" : "NAME_PENDING",
       dateOfBirth: input.dateOfBirth,
       pan: input.pan,
       panHash: input.panHash,
@@ -266,3 +268,59 @@ export async function importTracesResult(
 }
 
 export const sha256Hex = (buf: Buffer | string) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/* ─────────────── name from the first card bill fetch ─────────────── */
+
+/** "RAHUL KUMAR SHARMA" → { firstName: "Rahul Kumar", lastName: "Sharma" }. Last word = surname. */
+export function splitCardholderName(raw: string): { firstName: string; lastName: string } | null {
+  const cleaned = String(raw || "")
+    .replace(/^(MR|MRS|MS|MISS|DR|SHRI|SMT)\.?\s+/i, "")
+    .replace(/[^A-Za-z .'-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  const title = (w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const parts = cleaned.split(" ").map(title);
+  if (parts.length === 1) return { firstName: parts[0], lastName: parts[0] };
+  return { firstName: parts.slice(0, -1).join(" "), lastName: parts[parts.length - 1] };
+}
+
+/**
+ * Reads the cardholder name returned by the (unchanged) card bill fetch and attaches it to a
+ * PAN submission that is still waiting for a name. Read-only with respect to the bill fetch;
+ * callers must swallow errors so the fetch is never affected.
+ */
+export async function attachNameFromCardBill(userId: string, customerName?: string | null): Promise<boolean> {
+  if (!customerName) return false;
+  const pending = await prisma.panSubmission.findFirst({
+    where: { userId, status: "NAME_PENDING" },
+    orderBy: { submittedAt: "desc" },
+    select: { id: true, pan: true, riskReasons: true },
+  });
+  if (!pending) return false;
+  const name = splitCardholderName(customerName);
+  if (!name) return false;
+
+  const reasons = Array.isArray(pending.riskReasons) ? (pending.riskReasons as string[]) : [];
+  // PAN rule: 5th character = surname initial. A mismatch is flagged for review, never blocked.
+  const pan = String(pending.pan || "").toUpperCase();
+  if (pan.length === 10 && pan[4] !== name.lastName[0].toUpperCase() && !reasons.includes("NAME_INITIAL_MISMATCH")) {
+    reasons.push("NAME_INITIAL_MISMATCH");
+  }
+
+  await prisma.panSubmission.update({
+    where: { id: pending.id },
+    data: {
+      firstName: name.firstName,
+      lastName: name.lastName,
+      status: "PENDING_REVIEW",
+      riskFlag: reasons.length > 0,
+      riskReasons: reasons.length ? reasons : undefined,
+    },
+  });
+  await prisma.user.update({
+    where: { id: userId },
+    data: { firstName: name.firstName, lastName: name.lastName, name: `${name.firstName} ${name.lastName}` },
+  });
+  return true;
+}

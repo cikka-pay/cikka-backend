@@ -76,3 +76,18 @@ describe("CSV", () => {
     expect(mapTracesStatus("Valid", "Inoperative")).toBe("INOPERATIVE");
   });
 });
+
+import { splitCardholderName } from "../../kyc/kycService";
+import { checkPanForm } from "../../utils/panValidation";
+
+describe("name from card bill", () => {
+  it("uses the last word as surname", () => {
+    expect(splitCardholderName("MR RAHUL KUMAR SHARMA")).toEqual({ firstName: "Rahul Kumar", lastName: "Sharma" });
+    expect(splitCardholderName("  priya  ")).toEqual({ firstName: "Priya", lastName: "Priya" });
+    expect(splitCardholderName("")).toBeNull();
+  });
+  it("accepts PAN + DOB without a name", () => {
+    const r = checkPanForm({ pan: "ABCPS1234K", dob: "01/01/1990" });
+    expect(r.ok).toBe(true);
+  });
+});
