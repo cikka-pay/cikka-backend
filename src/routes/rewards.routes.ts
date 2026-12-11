@@ -1,3 +1,4 @@
+import { getPublicConfig, quoteRewards } from "../controllers/admin-rewards-config.controller";
 import { Router } from "express";
 import {
   initiateRedemption,
@@ -11,9 +12,13 @@ import { requireUserAuth } from "../middleware/auth.middleware";
 const router = Router();
 
 // Rewards touch the user's CI Points wallet: always require the user JWT.
+// Public reward config (ETag-cached by the app, no login needed)
+router.get("/config", getPublicConfig);
+
 router.use(requireUserAuth);
 
 // CI Points Balance inquiry
+router.post("/quote", quoteRewards); // authoritative reward preview (logged-in users)
 router.get("/balance", getUserRewardBalance);
 router.get("/user/balance", getUserRewardBalance);
 

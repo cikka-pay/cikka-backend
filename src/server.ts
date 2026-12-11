@@ -6,6 +6,7 @@ import { initReturnSLACron } from "./cron/return-sla.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
 import { HubbleRestClient } from "./services/hubble-rest.service";
+import { RewardsConfigService } from "./services/rewardsConfig.service";
 
 const port = parseInt(process.env.PORT as string, 10) || 4000;
 
@@ -30,6 +31,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   initOrderSLACron();
 
   // Start async job queue + workers (pg-boss)
+  RewardsConfigService.init().catch((err) => console.error("❌ [rewards-config] init failed:", err));
   startJobs().catch((err) => console.error("❌ [jobs] failed to start:", err));
 
   // Pre-warm live Hubble catalog cache so frontend coupon requests return in <20ms

@@ -24,6 +24,7 @@ import cardsRoutes from "./cards.routes";
 import paymentRoutes from "./payment.routes";
 import reviewsRoutes from "./reviews.routes";
 import rewardsRoutes from "./rewards.routes";
+import adminRewardsRoutes from "./adminRewards.routes";
 import shipwayRoutes from "./shipway.routes";
 import whatsappRoutes from "./whatsapp.routes";
 import userAddressRoutes from "./user-address.routes";
@@ -50,6 +51,8 @@ router.use("/uploads", uploadsRouter);
 // Email notification routes
 router.use("/email", emailRoutes);
 
+// Founder Note Rewards Logic Management Admin Endpoints
+router.use("/admin/rewards", adminRewardsRoutes);
 // Admin Routes (Confidential Seller Dashboard Admin)
 router.use("/admin", adminRoutes);
 

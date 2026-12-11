@@ -15,6 +15,9 @@
  *        • Purchased via Cikka Pay: Brand discount (1% - 5%) + CI points earned on net payable.
  */
 
+import { calcMallRewards, calcPayRewards, type PayCategory } from "../rewards/rewardCalc";
+import { RewardsConfigService } from "./rewardsConfig.service";
+
 export interface MallProductRewards {
   orderAmount: number;
   cashbackEarned: number;
@@ -84,73 +87,22 @@ export class RewardsCalcService {
     orderAmount: number,
     isSpecialSeller: boolean = false,
     customRewardRatePercent?: number
-  ): MallProductRewards & { rewardRatePercent?: number; rewardRupees?: number } {
-    const total = Math.max(0, Number(orderAmount) || 0);
-    if (total <= 0) {
-      return {
-        orderAmount: 0,
-        cashbackEarned: 0,
-        cashbackRange: [0, 0],
-        isSpecialSeller: Boolean(isSpecialSeller),
-        cashbackMultiplier: isSpecialSeller ? 2 : 1,
-        ciPointsEarned: 0,
-        effectiveSavings: 0,
-        status: "PENDING_DELIVERY_WINDOW",
-      };
-    }
-
-    let baseCashback = 2;
-    let baseRange: [number, number] = [1, 2];
-
-    if (total <= 100) {
-      baseCashback = 2;
-      baseRange = [1, 2];
-    } else if (total <= 500) {
-      baseCashback = 7;
-      baseRange = [6, 8];
-    } else if (total <= 2000) {
-      baseCashback = 12;
-      baseRange = [10, 15];
-    } else if (total <= 5000) {
-      baseCashback = 21;
-      baseRange = [17, 25];
-    } else {
-      // ₹5,000 - ₹15,000+
-      baseCashback = 30;
-      baseRange = [30, 30];
-    }
-
-    const multiplier = isSpecialSeller ? 2 : 1;
-    const finalCashback = baseCashback * multiplier;
-    const finalRange: [number, number] = [
-      baseRange[0] * multiplier,
-      baseRange[1] * multiplier,
-    ];
-
-    // Match Cikka Mall unit economics & HTML simulator:
-    //   • Special Seller: 25% of GSV * 6 CI Points/₹ (unless customRewardRatePercent provided)
-    //   • Normal Seller:  8.5% of GSV * 6 CI Points/₹ (unless customRewardRatePercent provided)
-    const rewardRatePercent =
-      customRewardRatePercent !== undefined && customRewardRatePercent >= 0
-        ? Number(customRewardRatePercent)
-        : isSpecialSeller
-        ? 25
-        : 8.5;
-    const rewardRate = rewardRatePercent / 100;
-    const rewardRupees = Math.round((total * rewardRate + Number.EPSILON) * 100) / 100;
-    const ciPointsEarned = Math.floor(rewardRupees * this.CI_POINTS_PER_RUPEE);
-
+  ): MallProductRewards & { rewardRatePercent?: number; rewardRupees?: number; configVersion?: number } {
+    // Values come from the live reward config (Founder Note dashboard → reward_config_versions).
+    const r = calcMallRewards(RewardsConfigService.current(), orderAmount, Boolean(isSpecialSeller), customRewardRatePercent);
     return {
-      orderAmount: total,
-      cashbackEarned: finalCashback,
-      cashbackRange: finalRange,
-      isSpecialSeller: Boolean(isSpecialSeller),
-      cashbackMultiplier: multiplier,
-      ciPointsEarned,
-      effectiveSavings: finalCashback + Math.round(ciPointsEarned * 0.25),
+      orderAmount: r.orderAmount,
+      cashbackEarned: r.cashbackEarned,
+      cashbackRange: r.cashbackRange,
+      isSpecialSeller: r.isSpecialSeller,
+      cashbackMultiplier: r.cashbackMultiplier,
+      ciPointsEarned: r.ciPointsEarned,
+      // INVARIANT: 6 CI Points = ₹1 (previously mis-valued at ₹0.25/pt)
+      effectiveSavings: r.effectiveSavings,
       status: "PENDING_DELIVERY_WINDOW",
-      rewardRatePercent,
-      rewardRupees,
+      rewardRatePercent: r.rewardRatePercent,
+      rewardRupees: r.rewardRupees,
+      configVersion: RewardsConfigService.currentMeta().version,
     };
   }
 
@@ -170,9 +122,9 @@ export class RewardsCalcService {
   static calculateCikkaPayRewards(
     _seedKey: string,
     billAmount: number,
-    _isUtility: boolean
-  ): { ciPointsEarned: number; cashbackEarned: number; cashbackPaise: number; tier: string; slabId: string; hasCashback: boolean } {
-    const res = this.calculateBillPaymentRewards(billAmount);
+    isUtility: boolean
+  ): { ciPointsEarned: number; cashbackEarned: number; cashbackPaise: number; tier: string; slabId: string; hasCashback: boolean; configVersion: number } {
+    const res = calcPayRewards(RewardsConfigService.current(), billAmount, isUtility ? "utility" : "credit_card");
     return {
       ciPointsEarned: res.ciPointsEarned,
       cashbackEarned: res.cashbackEarned,
@@ -180,61 +132,19 @@ export class RewardsCalcService {
       tier: res.tier,
       slabId: res.tier,
       hasCashback: res.cashbackEarned > 0,
+      configVersion: RewardsConfigService.currentMeta().version,
     };
   }
 
-  static calculateBillPaymentRewards(billAmount: number): BillPaymentRewards {
-    const total = Math.max(0, Number(billAmount) || 0);
-    if (total <= 0) {
-      return {
-        billAmount: 0,
-        cashbackEarned: 0,
-        cashbackRange: [0, 0],
-        ciPointsEarned: 0,
-        tier: "STANDARD",
-      };
-    }
-
-    let cashbackEarned = 2;
-    let cashbackRange: [number, number] = [2, 2];
-
-    if (total < 100) {
-      cashbackEarned = 2;
-      cashbackRange = [2, 2];
-    } else if (total <= 500) {
-      cashbackEarned = 5;
-      cashbackRange = [4, 6];
-    } else if (total <= 3500) {
-      cashbackEarned = 10;
-      cashbackRange = [10, 11];
-    } else if (total <= 10000) {
-      cashbackEarned = 15;
-      cashbackRange = [15, 16];
-    } else if (total <= 50000) {
-      cashbackEarned = 17;
-      cashbackRange = [17, 18];
-    } else if (total <= 100000) {
-      cashbackEarned = 19;
-      cashbackRange = [19, 20];
-    } else {
-      // > ₹100,000
-      cashbackEarned = 22;
-      cashbackRange = [22, 22];
-    }
-
-    // 1 CI Point per ₹10 paid (10% standard rate)
-    const ciPointsEarned = Math.round(total * 0.1);
-
-    let tier: "STANDARD" | "PREMIUM" | "VIP" = "STANDARD";
-    if (total >= 50000) tier = "VIP";
-    else if (total >= 20000) tier = "PREMIUM";
-
+  /** Bill payment rewards from the live config (credit-card slabs unless `category` = utility). */
+  static calculateBillPaymentRewards(billAmount: number, category: PayCategory = "credit_card"): BillPaymentRewards {
+    const r = calcPayRewards(RewardsConfigService.current(), billAmount, category);
     return {
-      billAmount: total,
-      cashbackEarned,
-      cashbackRange,
-      ciPointsEarned,
-      tier,
+      billAmount: r.billAmount,
+      cashbackEarned: r.cashbackEarned,
+      cashbackRange: r.cashbackRange,
+      ciPointsEarned: r.ciPointsEarned,
+      tier: r.tier,
     };
   }
 
@@ -328,7 +238,7 @@ export class RewardsCalcService {
    *   boostPct = ((1 / (1 - c2)) - 1) * 100
    *   mallCikkaGain = round2(24.99 + 0.0175 * mallMaxProductValue)
    */
-  static calculateMallRedemptionPower(points: number, mallCommissionPercent: number = 22) {
+  static calculateMallRedemptionPower(points: number, mallCommissionPercent: number = RewardsConfigService.current().mall.redemptionMallCommissionPercent) {
     const pts = Math.max(0, Math.floor(Number(points) || 0));
     const c2 = Math.min(0.99, Math.max(0, Number(mallCommissionPercent) / 100));
     const mallMaxProductValue = Math.floor((pts / (this.CI_POINTS_PER_RUPEE * (1 - c2))) * 100) / 100;
