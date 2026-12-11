@@ -1320,3 +1320,190 @@ model ProductReview {
   @@index([productId, createdAt])
   @@map("ProductReview")
 }
+
+// ============================================================
+// KYC OPERATIONS PORTAL — PAN submissions, TRACES batches, portal users, audit
+// ============================================================
+
+/// One row per PAN entry from the app (re-submissions create a new row).
+model PanSubmission {
+  id              String    @id @default(uuid())
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  batchId         String
+  batch           KycBatch  @relation(fields: [batchId], references: [id])
+  attempt         Int       @default(1)
+  firstName       String
+  lastName        String
+  dateOfBirth     DateTime  @db.Date
+  /// Encrypted at rest by the Prisma field-encryption extension
+  pan             String
+  panHash         String
+  panMasked       String
+  riskFlag        Boolean   @default(false)
+  riskReasons     Json?
+  /// PENDING_REVIEW | REVIEWED | EXPORTED | VERIFIED | ACTION_REQUIRED | REJECTED
+  status          String    @default("PENDING_REVIEW")
+  /// VALID | INVALID | INOPERATIVE | NAME_MISMATCH | DOB_MISMATCH | UNKNOWN
+  tracesResult    String?
+  tracesReason    String?
+  notes           String?
+  submittedAt     DateTime  @default(now())
+  reviewedAt      DateTime?
+  reviewedBy      String?
+  exportedAt      DateTime?
+  verifiedAt      DateTime?
+  resultAt        DateTime?
+  bonusCreditedAt DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  @@index([batchId, status])
+  @@index([status, submittedAt])
+  @@index([panHash])
+  @@index([userId])
+  @@map("pan_submissions")
+}
+
+/// IST time window: B1 06:00-11:59, B2 12:00-17:59, B3 18:00-23:59, B4 00:00-05:59
+model KycBatch {
+  id           String          @id // e.g. 2026-12-11-B1 (IST date)
+  date         String // YYYY-MM-DD (IST)
+  slot         Int
+  windowStart  DateTime
+  windowEnd    DateTime
+  exportedAt   DateTime?
+  exportedBy   String?
+  lastResultAt DateTime?
+  createdAt    DateTime        @default(now())
+  submissions  PanSubmission[]
+
+  @@index([date])
+  @@map("kyc_batches")
+}
+
+model KycPortalUser {
+  id             String             @id @default(uuid())
+  email          String             @unique
+  name           String
+  passwordHash   String
+  /// KYC_VIEWER | KYC_REVIEWER | KYC_ADMIN
+  role           String             @default("KYC_VIEWER")
+  isActive       Boolean            @default(true)
+  /// Encrypted at rest (field encryption extension)
+  totpSecret     String?
+  totpEnabled    Boolean            @default(false)
+  /// Last accepted TOTP time-step (rejects replay of the same code)
+  lastTotpStep   Int?
+  failedAttempts Int                @default(0)
+  lockedUntil    DateTime?
+  lastLoginAt    DateTime?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  sessions       KycPortalSession[]
+
+  @@map("kyc_portal_users")
+}
+
+/// Refresh-token sessions (only the SHA-256 of the token is stored).
+model KycPortalSession {
+  id        String        @id @default(uuid())
+  userId    String
+  user      KycPortalUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String        @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  ip        String?
+  userAgent String?
+  createdAt DateTime      @default(now())
+
+  @@index([userId])
+  @@map("kyc_portal_sessions")
+}
+
+model KycExport {
+  id        String   @id @default(uuid())
+  batchId   String
+  scope     String // pending | all
+  rowCount  Int
+  createdBy String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("kyc_exports")
+}
+
+model TracesUpload {
+  id               String   @id @default(uuid())
+  fileName         String
+  fileSha256       String
+  batchId          String?
+  uploadedBy       String
+  rows             Int
+  verified         Int
+  failed           Int
+  unmatched        Int
+  alreadyProcessed Int
+  errors           Json?
+  uploadedAt       DateTime @default(now())
+
+  @@index([uploadedAt])
+  @@map("traces_uploads")
+}
+
+/// Append-only audit trail of every portal action.
+model KycAuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  actorEmail String?
+  action     String
+  targetType String?
+  targetId   String?
+  ip         String?
+  detail     String?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action])
+  @@map("kyc_audit_logs")
+}
+
+// ============================================================
+// REWARD CONTROL PLANE — versioned Cikka Mall / Cikka Pay reward config
+// Edited from the Founder Note dashboard. Published versions are immutable.
+// ============================================================
+
+model RewardConfigVersion {
+  id            String    @id @default(uuid())
+  version       Int       @unique
+  status        String // DRAFT | PENDING_APPROVAL | SCHEDULED | PUBLISHED | ARCHIVED
+  config        Json
+  checksum      String
+  changeNote    String    @default("")
+  effectiveFrom DateTime?
+  createdById   String
+  createdByEmail String?
+  approvedById  String?
+  publishedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@map("reward_config_versions")
+}
+
+model RewardConfigAudit {
+  id         String   @id @default(uuid())
+  versionId  String?
+  version    Int?
+  adminId    String
+  adminEmail String?
+  action     String // CREATE_DRAFT | EDIT_DRAFT | SUBMIT | PUBLISH | SCHEDULE | ROLLBACK | DISCARD | KILL_SWITCH | SEED
+  summary    String
+  diff       Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("reward_config_audit")
+}
