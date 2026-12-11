@@ -214,7 +214,7 @@ export async function getPublicConfig(req: Request, res: Response) {
   const meta = RewardsConfigService.currentMeta();
   const etag = `"rc-${meta.version}-${meta.checksum.slice(0, 16)}"`;
   res.setHeader("ETag", etag);
-  res.setHeader("Cache-Control", "public, max-age=60");
+  res.setHeader("Cache-Control", "no-cache"); // always revalidate so dashboard changes show up at once
   if (req.headers["if-none-match"] === etag) {
     res.status(304).end();
     return;
