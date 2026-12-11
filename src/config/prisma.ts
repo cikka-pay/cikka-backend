@@ -26,6 +26,8 @@ const ENCRYPTED_JSON_FIELDS = new Set(["panData", "bankData", "rawResponse"]);
 /** Model-specific columns with generic names. */
 const MODEL_STRING_FIELDS: Record<string, Set<string>> = {
   PanVerificationRecord: new Set(["pan"]),
+  PanSubmission: new Set(["pan"]),
+  KycPortalUser: new Set(["totpSecret"]),
 };
 
 const WRITE_OPS = new Set([

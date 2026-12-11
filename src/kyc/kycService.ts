@@ -1,0 +1,268 @@
+/**
+ * KYC lifecycle: app submission → batch → (export) → TRACES result → verified / action required
+ * → joiner bonus (₹50 cashback + 300 CI Points, exactly once) → in-app notification.
+ */
+import crypto from "crypto";
+import { prisma } from "../config/prisma";
+import { WalletTxType } from "../generated/prisma/client";
+import { walletService } from "../services/wallet.service";
+import { createUserNotificationSafely } from "../utils/userNotifications";
+import { maskPan } from "../utils/panValidation";
+import { ensureBatchAt } from "./batch";
+import { detectColumns, mapTracesStatus, OUTCOME_REASON, parseCsv, TracesOutcome } from "./tracesCsv";
+
+export const JOINER_BONUS_PAISE = 5000; // ₹50
+export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
+export const MAX_PAN_ATTEMPTS = 3;
+
+export type SubmissionStatus = "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
+
+const pad = (n: number) => String(n).padStart(2, "0");
+export const formatDob = (d: Date) => `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
+export const maskPhone = (p?: string | null) => {
+  const digits = String(p || "").replace(/\D/g, "").slice(-10);
+  return digits.length === 10 ? `+91 ${digits.slice(0, 2)}XXXXXX${digits.slice(8)}` : null;
+};
+
+/* ─────────────── app side: record a submission ─────────────── */
+
+export async function recordPanSubmission(input: {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  dateOfBirth: Date;
+  pan: string;
+  panHash: string;
+  riskFlag: boolean;
+  riskReasons: string[];
+}) {
+  const now = new Date();
+  const batchId = await ensureBatchAt(now);
+  const previous = await prisma.panSubmission.count({ where: { userId: input.userId } });
+  const submission = await prisma.panSubmission.create({
+    data: {
+      userId: input.userId,
+      batchId,
+      attempt: previous + 1,
+      firstName: input.firstName,
+      lastName: input.lastName,
+      dateOfBirth: input.dateOfBirth,
+      pan: input.pan,
+      panHash: input.panHash,
+      panMasked: maskPan(input.pan),
+      riskFlag: input.riskFlag,
+      riskReasons: input.riskReasons.length ? input.riskReasons : undefined,
+      submittedAt: now,
+    },
+  });
+  await prisma.user.update({ where: { id: input.userId }, data: { kycStatus: "pending", kycReason: null } });
+  return submission;
+}
+
+/** How many PAN attempts the user has left (only counts once they've been asked to re-submit). */
+export async function remainingAttempts(userId: string): Promise<number> {
+  const used = await prisma.panSubmission.count({ where: { userId } });
+  return Math.max(0, MAX_PAN_ATTEMPTS - used);
+}
+
+/* ─────────────── bonus ─────────────── */
+
+/**
+ * Credits ₹50 + 300 CI once per user. Safe to call repeatedly: each ledger entry has a fixed
+ * idempotency key and `joinerBonusCreditedAt` is only set after both succeed.
+ */
+export async function creditJoinerBonus(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { joinerBonusCreditedAt: true, kycStatus: true } });
+  if (!user || user.kycStatus !== "verified") return false;
+  if (user.joinerBonusCreditedAt) return false;
+
+  await walletService.creditCash(userId, JOINER_BONUS_PAISE, WalletTxType.EARN_CASHBACK, {
+    idempotencyKey: `JOINER_BONUS_CASH:${userId}`,
+    description: "KYC verified — joining cashback",
+    skipNotification: true,
+  });
+  await walletService.creditPoints(userId, JOINER_BONUS_POINTS, WalletTxType.EARN_SIGNUP, {
+    idempotencyKey: `JOINER_BONUS_POINTS:${userId}`,
+    description: "KYC verified — Welcome Bonus",
+    skipNotification: true,
+  });
+
+  // Only the first caller to flip the flag sends the notification.
+  const flipped = await prisma.user.updateMany({
+    where: { id: userId, joinerBonusCreditedAt: null },
+    data: { joinerBonusCreditedAt: new Date() },
+  });
+  if (flipped.count === 1) {
+    await prisma.panSubmission.updateMany({
+      where: { userId, status: "VERIFIED", bonusCreditedAt: null },
+      data: { bonusCreditedAt: new Date() },
+    });
+    await createUserNotificationSafely({
+      userId,
+      category: "rewards",
+      title: "Your KYC is verified 🎉",
+      body: `₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited to your Rewards Wallet.`,
+      screen: "wallet",
+      actionLabel: "View wallet",
+      metadata: { type: "KYC_VERIFIED" },
+    });
+  }
+  return flipped.count === 1;
+}
+
+/** Retries bonuses for verified users whose credit didn't finish (e.g. a crash mid-way). */
+export async function sweepPendingBonuses(limit = 200): Promise<number> {
+  const users = await prisma.user.findMany({
+    where: { kycStatus: "verified", joinerBonusCreditedAt: null },
+    select: { id: true },
+    take: limit,
+  });
+  let n = 0;
+  for (const u of users) {
+    try {
+      if (await creditJoinerBonus(u.id)) n++;
+    } catch (err: any) {
+      console.error(`[KYC] bonus retry failed for ${u.id}: ${err?.message}`);
+    }
+  }
+  return n;
+}
+
+/* ─────────────── apply a result to one submission ─────────────── */
+
+/**
+ * Applies a TRACES (or manual) outcome. Guarded so a submission that already reached a final
+ * state is never processed twice — re-uploading the same file is a no-op.
+ * Returns "applied" | "already" | "superseded".
+ */
+export async function applyOutcome(
+  submissionId: string,
+  outcome: TracesOutcome,
+  reason: string | null,
+  actor: string
+): Promise<"applied" | "already" | "superseded"> {
+  const sub = await prisma.panSubmission.findUnique({ where: { id: submissionId } });
+  if (!sub) return "already";
+  if (sub.status === "VERIFIED" || sub.status === "ACTION_REQUIRED" || sub.status === "REJECTED") return "already";
+
+  // A newer submission from the same user replaces this one.
+  const newer = await prisma.panSubmission.findFirst({
+    where: { userId: sub.userId, submittedAt: { gt: sub.submittedAt } },
+    select: { id: true },
+  });
+  if (newer) return "superseded";
+
+  const now = new Date();
+  if (outcome === "VALID") {
+    const updated = await prisma.$transaction(async (tx) => {
+      const r = await tx.panSubmission.updateMany({
+        where: { id: sub.id, status: { notIn: ["VERIFIED", "ACTION_REQUIRED", "REJECTED"] } },
+        data: { status: "VERIFIED", tracesResult: "VALID", tracesReason: reason, verifiedAt: now, resultAt: now, reviewedBy: sub.reviewedBy ?? actor },
+      });
+      if (r.count !== 1) return false;
+      await tx.user.update({
+        where: { id: sub.userId },
+        data: { kycStatus: "verified", kycReason: null, kycVerifiedAt: now, panVerified: true },
+      });
+      return true;
+    });
+    if (!updated) return "already";
+    try {
+      await creditJoinerBonus(sub.userId);
+    } catch (err: any) {
+      // Verified state is committed; the sweep retries the bonus.
+      console.error(`[KYC] bonus credit failed for ${sub.userId} (will retry): ${err?.message}`);
+    }
+    return "applied";
+  }
+
+  const userReason = reason || OUTCOME_REASON[outcome as Exclude<TracesOutcome, "VALID">] || OUTCOME_REASON.UNKNOWN;
+  const r = await prisma.panSubmission.updateMany({
+    where: { id: sub.id, status: { notIn: ["VERIFIED", "ACTION_REQUIRED", "REJECTED"] } },
+    data: { status: "ACTION_REQUIRED", tracesResult: outcome, tracesReason: userReason, resultAt: now },
+  });
+  if (r.count !== 1) return "already";
+  await prisma.user.update({ where: { id: sub.userId }, data: { kycStatus: "action_required", kycReason: userReason } });
+  const left = await remainingAttempts(sub.userId);
+  await createUserNotificationSafely({
+    userId: sub.userId,
+    category: "account",
+    title: "Action needed on your KYC",
+    body: left > 0 ? `${userReason} You can update your PAN details in the app.` : userReason,
+    metadata: { type: "KYC_ACTION_REQUIRED" },
+  });
+  return "applied";
+}
+
+/* ─────────────── TRACES result import ─────────────── */
+
+export interface ImportSummary {
+  rows: number;
+  verified: number;
+  failed: number;
+  unmatched: number;
+  alreadyProcessed: number;
+  errors: { row: number; message: string }[];
+}
+
+export async function importTracesResult(
+  csvText: string,
+  opts: { batchId?: string | null; actor: string; hashPan: (pan: string) => string }
+): Promise<ImportSummary> {
+  const table = parseCsv(csvText);
+  const summary: ImportSummary = { rows: 0, verified: 0, failed: 0, unmatched: 0, alreadyProcessed: 0, errors: [] };
+  if (table.length < 2) {
+    summary.errors.push({ row: 0, message: "The file has no data rows." });
+    return summary;
+  }
+  const cols = detectColumns(table[0]);
+  if (!cols) {
+    summary.errors.push({ row: 1, message: "Couldn't find a PAN column and a Status column in the header row." });
+    return summary;
+  }
+
+  for (let i = 1; i < table.length; i++) {
+    const rowNo = i + 1;
+    const row = table[i];
+    summary.rows++;
+    const pan = String(row[cols.pan] || "").trim().toUpperCase();
+    if (!/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan)) {
+      summary.errors.push({ row: rowNo, message: "Missing or malformed PAN" });
+      summary.unmatched++;
+      continue;
+    }
+    const outcome = mapTracesStatus(row[cols.status] || "", cols.remarks >= 0 ? row[cols.remarks] || "" : "");
+    if (outcome === "UNKNOWN") {
+      summary.errors.push({ row: rowNo, message: `Unrecognised status "${String(row[cols.status] || "").slice(0, 40)}" — left for manual review` });
+      summary.unmatched++;
+      continue;
+    }
+
+    // Match by submission id if the file carries it, otherwise by PAN hash (latest open submission).
+    const subId = cols.submissionId >= 0 ? String(row[cols.submissionId] || "").trim() : "";
+    const panHash = opts.hashPan(pan);
+    const where: any = subId
+      ? { id: subId, panHash }
+      : { panHash, ...(opts.batchId ? { batchId: opts.batchId } : {}) };
+    const sub = await prisma.panSubmission.findFirst({ where, orderBy: { submittedAt: "desc" } });
+    if (!sub) {
+      summary.unmatched++;
+      summary.errors.push({ row: rowNo, message: "No matching submission for this PAN" + (opts.batchId ? " in the selected batch" : "") });
+      continue;
+    }
+
+    const reason = cols.remarks >= 0 ? String(row[cols.remarks] || "").trim().slice(0, 300) || null : null;
+    try {
+      const res = await applyOutcome(sub.id, outcome, outcome === "VALID" ? reason : null, opts.actor);
+      if (res === "applied") {
+        if (outcome === "VALID") summary.verified++;
+        else summary.failed++;
+      } else summary.alreadyProcessed++;
+    } catch (err: any) {
+      summary.errors.push({ row: rowNo, message: `Failed to apply: ${err?.message || "error"}` });
+    }
+  }
+  return summary;
+}
+
+export const sha256Hex = (buf: Buffer | string) => crypto.createHash("sha256").update(buf).digest("hex");

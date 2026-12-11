@@ -1881,9 +1881,15 @@ export class HubbleRestClient {
 
     this.lastAuthAttemptTime = now;
 
-    // Attempt login with candidate clientId and secret pairs
+    // Attempt login with candidate clientId and secret pairs.
+    // Every attempt's result is kept (by env var NAME, never the value) so a later
+    // wrong secret can't hide the real reason, e.g. "network not whitelisted".
+    const secretName = (v: string) =>
+      ['HUBBLE_REST_CLIENT_SECRET', 'HUBBLE_APP_SECRET', 'HUBBLE_SECRET'].filter((k) => process.env[k] === v).join('/') || 'secret';
+    const attempts: string[] = [];
     for (const clientId of candidateClientIds) {
       for (const secret of candidateSecrets) {
+        const label = `${clientId === process.env.HUBBLE_CLIENT_ID ? 'HUBBLE_CLIENT_ID' : clientId} + ${secretName(secret)}`;
         try {
           const response = await this.hubbleFetch('/v1/partners/auth/login', {
             method: 'POST',
@@ -1903,23 +1909,17 @@ export class HubbleRestClient {
           } else {
             const errText = await response.text();
             const cleanErr = this.sanitizeUpstreamErrorText(response.status, errText);
-            if (process.env.HUBBLE_DEBUG === 'true') {
-              console.warn(`[HubbleRestClient] Auth attempt (${clientId}) failed (${response.status}): ${cleanErr}`);
-            }
-            this.lastAuthError = cleanErr;
+            attempts.push(`${label}: HTTP ${response.status} ${cleanErr}`);
           }
         } catch (err: any) {
-          this.lastAuthError = err.message;
-          if (process.env.HUBBLE_DEBUG === 'true') {
-            console.warn(`[HubbleRestClient] Connection error (${clientId}): ${err.message}`);
-          }
+          attempts.push(`${label}: connection error ${err.message}`);
         }
       }
     }
 
-    const allowFallback = process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback';
-    if (!allowFallback && process.env.HUBBLE_DEBUG === 'true') {
-      console.warn(`[HubbleRestClient] Live Hubble auth unavailable: ${this.lastAuthError}`);
+    if (attempts.length > 0) {
+      this.lastAuthError = attempts.join(' | ');
+      console.warn(`[HubbleRestClient] Hubble login failed (${this.getBaseUrl()}): ${this.lastAuthError}`);
     }
     return '';
   }

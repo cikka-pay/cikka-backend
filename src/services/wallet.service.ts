@@ -39,6 +39,8 @@ export interface LedgerEntryInput {
   description?: string;
   expiresAt?: Date;
   notificationMeta?: WalletNotificationMeta;
+  /** Skip the per-entry wallet notification (caller sends its own combined one). Default false. */
+  skipNotification?: boolean;
 }
 
 export interface LedgerResult {
@@ -263,6 +265,7 @@ export const walletService = {
       description,
       expiresAt,
       notificationMeta,
+      skipNotification = false,
     } = input;
 
     // Validate — exactly one dimension must be non-zero
@@ -391,7 +394,7 @@ export const walletService = {
     // 3. In-app notification — written AFTER the ledger transaction commits. Inside the
     // transaction a failed insert would abort the whole Postgres transaction and lose the
     // wallet entry; out here a failure only loses the notification.
-    try {
+    if (!skipNotification) try {
       const newCiPoints = result.wallet.ciPoints;
       const newCashPaise = result.wallet.cashPaise;
       let notifTitle = "Wallet Updated";

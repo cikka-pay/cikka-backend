@@ -8,6 +8,8 @@ declare global {
       seller?: { id: string, teamMemberId?: string, role?: string };
       user?: { id: string };
       admin?: { id: string, email: string, role: string };
+      /** Signed-in KYC Operations Portal user */
+      kycUser?: { id: string, email: string, name: string, role: "KYC_VIEWER" | "KYC_REVIEWER" | "KYC_ADMIN" };
     }
   }
 }
