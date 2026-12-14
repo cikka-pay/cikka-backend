@@ -15,6 +15,19 @@ export function findSlab(slabs: CashbackSlab[], amount: number): CashbackSlab {
   return found;
 }
 
+/**
+ * Linear value inside a slab: `lo` at the slab's start, `hi` at its end, rounded to a whole number.
+ * The open-ended last slab scales from its start up to 2× its start, then stays at `hi`.
+ * Keep identical in Founder note/src/rewards/calc.ts and cikka-app/src/constants/cikkaPayRewards.ts.
+ */
+export function scaleInSlab(slab: CashbackSlab, amount: number, lo: number, hi: number): number {
+  if (hi <= lo) return Math.round(lo);
+  const end = slab.max ?? slab.min * 2;
+  const span = end - slab.min;
+  const frac = span > 0 ? Math.min(1, Math.max(0, (amount - slab.min) / span)) : 0;
+  return Math.round(lo + frac * (hi - lo));
+}
+
 // ─── Cikka Mall ────────────────────────────────────────────────────────────────
 
 export interface MallRewardsResult {
@@ -107,6 +120,17 @@ export function calcPayRewards(cfg: RewardConfig, billAmount: number, category: 
   const slab = findSlab(ch.slabs, total);
   const tier =
     total >= cfg.pay.tierThresholds.vip ? "VIP" : total >= cfg.pay.tierThresholds.premium ? "PREMIUM" : "STANDARD";
+
+  if (ch.slabMode === "scale" && slab.ciPointsMin !== undefined && slab.ciPointsMax !== undefined) {
+    return {
+      billAmount: total,
+      cashbackEarned: scaleInSlab(slab, total, slab.cashbackMin, slab.cashbackMax),
+      cashbackRange: [slab.cashbackMin, slab.cashbackMax],
+      ciPointsEarned: scaleInSlab(slab, total, slab.ciPointsMin, slab.ciPointsMax),
+      tier,
+      rewardsDisabled: false,
+    };
+  }
 
   return {
     billAmount: total,

@@ -1,6 +1,7 @@
 import { BbpsTxnStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
+import { RewardsConfigService } from "./rewardsConfig.service";
 import { awardReferralBonusIfEligible } from "./referral.service";
 import { walletService } from "./wallet.service";
 
@@ -104,8 +105,13 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
 
   const label = txn.billerName ? ` to ${txn.billerName}` : "";
 
-  // Utility Bills below ₹50: 15 CI Points (0 cashback), max 2 transactions per user
-  if (isUtility && amountNum < 50 && rolled.ciPointsEarned > 0) {
+  // Payments below ₹50: limited number of rewarded payments per user, counted per bill type
+  // (official table: 2 for credit card and 2 for utility).
+  const payCfg = RewardsConfigService.current().pay;
+  const below50Limit = isUtility
+    ? payCfg.utility.maxRewardedBelow50PerUser ?? 2 // utility always had a limit of 2
+    : payCfg.creditCard.maxRewardedBelow50PerUser ?? null;
+  if (below50Limit !== null && amountNum < 50 && rolled.ciPointsEarned > 0) {
     const priorBelow50 = await prisma.bbpsTransaction.findMany({
       where: {
         userId: txn.userId,
@@ -117,13 +123,13 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
     const priorUtilityBelow50Count = priorBelow50.filter((row) => {
       const rowKeys = getCandidateKeys(row);
       if (rowKeys.some((k) => candidates.includes(k))) return false;
-      return isUtilityBillCategory(row.category, row.billerName);
+      return isUtilityBillCategory(row.category, row.billerName) === isUtility;
     }).length;
-    if (priorUtilityBelow50Count >= 2) {
+    if (priorUtilityBelow50Count >= below50Limit) {
       return {
         cashbackEarned: 0,
         ciPointsEarned: 0,
-        slabId: "U0_LIMIT_REACHED",
+        slabId: isUtility ? "U0_LIMIT_REACHED" : "S0_LIMIT_REACHED",
         hasCashback: false,
       };
     }
