@@ -165,6 +165,8 @@ export async function verifyUserOtpService(
   let isExistingUser = false;
   let isVerified = false;
   let referralApplied = false;
+  // NONE | APPLIED | INVALID (no such code / own code) | NOT_ELIGIBLE (existing or already-referred user)
+  let referralStatus: "NONE" | "APPLIED" | "INVALID" | "NOT_ELIGIBLE" = "NONE";
   let updatedUser = {
     id: `user_${Date.now()}`,
     phone,
@@ -208,6 +210,9 @@ export async function verifyUserOtpService(
 
     // Apply referral attribution ONLY for brand-new users who have not registered/completed onboarding before
     const cleanRef = String(referralCodeRaw || '').trim().toUpperCase();
+    if (cleanRef) {
+      referralStatus = isExistingUser || dbUser.referredById ? "NOT_ELIGIBLE" : "INVALID"; // upgraded to APPLIED below
+    }
     if (!isExistingUser && !dbUser.referredById && cleanRef && cleanRef !== dbUser.referralCode) {
       const referrer = await prisma.user.findFirst({
         where: {
@@ -227,6 +232,7 @@ export async function verifyUserOtpService(
           data: { referredById: referrer.id },
         });
         referralApplied = true;
+        referralStatus = "APPLIED";
       }
     }
 
@@ -274,6 +280,7 @@ export async function verifyUserOtpService(
     isExistingUser,
     isVerified,
     referralApplied,
+    referralStatus,
   };
 }
 
