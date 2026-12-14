@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { ensureReferralCode } from "../services/referral.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { AUTH_ERRORS } from "../constants/errors";
 import {
@@ -52,6 +53,7 @@ export const userVerifyOtp = asyncHandler(async (req: Request, res: Response) =>
       isExistingUser: result.isExistingUser,
       isVerified: result.isVerified,
       referralApplied: result.referralApplied,
+      referralStatus: result.referralStatus,
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || AUTH_ERRORS.INVALID_OTP });
@@ -72,7 +74,9 @@ export const getUserMe = asyncHandler(async (req: Request, res: Response) => {
 
   try {
     const user = await getUserProfileService(userId);
-    res.status(200).json({ user });
+    // Always return the user's real referral code (older accounts may not have one yet).
+    const referralCode = await ensureReferralCode(userId).catch(() => null);
+    res.status(200).json({ user: user ? { ...user, referralCode } : user });
   } catch (err: any) {
     res.status(404).json({ error: err.message || AUTH_ERRORS.USER_NOT_FOUND });
   }
@@ -103,4 +107,3 @@ export const customerSendOtp = userSendOtp;
 export const customerResendOtp = userResendOtp;
 export const customerVerifyOtp = userVerifyOtp;
 export const getCustomerMe = getUserMe;
-

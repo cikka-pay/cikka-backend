@@ -16,6 +16,9 @@ export const otpSchema = z.object({
   otp: z
     .string({ message: AUTH_ERRORS.PHONE_AND_OTP_REQUIRED })
     .min(1, AUTH_ERRORS.PHONE_AND_OTP_REQUIRED),
+  // Optional referral code from an invite link / manual entry. Must be declared here:
+  // validate() replaces req.body with the parsed object, so undeclared keys are dropped.
+  referralCode: z.string().trim().max(32).optional(),
 });
 
 export const resendOtpSchema = z.object({

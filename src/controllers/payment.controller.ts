@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { awardReferralBonusIfEligible } from "../services/referral.service";
 import { Request, Response } from "express";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
@@ -290,6 +291,12 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
 
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
+
+  // Referral: a referred friend's first paid Mall order also counts as their "first payment"
+  // (same once-only guard as BBPS bill pay).
+  if (req.user?.id && processedOrders.length > 0) {
+    await awardReferralBonusIfEligible(req.user.id).catch(() => {});
+  }
 
   // Sync any newly tokenised Razorpay card (token_...) if customer_id + save: 1 was used
   let savedCard: any = null;
