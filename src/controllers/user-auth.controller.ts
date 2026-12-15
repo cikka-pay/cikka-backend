@@ -14,12 +14,17 @@ import {
  */
 export const userSendOtp = asyncHandler(async (req: Request, res: Response) => {
   const { phone: phoneRaw } = req.body;
-  const { otp, isDev, isExistingUser, isVerified } = await sendUserOtpService(phoneRaw);
+  const result: any = await sendUserOtpService(phoneRaw);
+  const { otp, isDev, isExistingUser, isVerified } = result;
 
   res.status(200).json({
-    message: "OTP sent successfully to mobile app user",
+    message: result.viaAlternate
+      ? `This is an alternate number. We sent the OTP to your registered number ${result.otpSentTo}.`
+      : "OTP sent successfully to mobile app user",
     isExistingUser,
     isVerified,
+    // Alternate-number login: the app shows "OTP sent to your registered number +91 98XXXXXX12".
+    ...(result.viaAlternate && { viaAlternate: true, otpSentTo: result.otpSentTo }),
     ...(isDev && { devOtp: otp }),
   });
 });

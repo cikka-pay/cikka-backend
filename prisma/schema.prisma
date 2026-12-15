@@ -78,6 +78,7 @@ enum WalletTxType {
   DEBIT_ADMIN // Manual admin debit (fraud reversal)
   CASHBACK_REDEEM // Cash balance applied to an order
   EARN_BBPS // CI Points earned on a BBPS bill payment (behind BBPS_REWARDS_ENABLED)
+  EARN_BOOST // Extra CI Points from the one-time profile-completion reward boost
   DEBIT_BBPS // CI Points reversed when a BBPS bill payment is refunded
 }
 
@@ -546,6 +547,12 @@ model Return {
   status       ReturnStatus @default(REQUESTED)
   refundAmount Decimal      @db.Decimal(10, 2)
 
+  // Reverse pickup booked with Shipway (see shipwayService.createReversePickup)
+  reverseAwb            String?
+  reverseCourier        String?
+  reverseLabelUrl       String?
+  reverseShipwayOrderId String? @unique // Shipway order_id of the return shipment (RET-...)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -617,6 +624,21 @@ model User {
   kycVerifiedAt         DateTime?
   /// Set once the ₹50 + 300 CI joiner bonus has been credited (idempotent guard)
   joinerBonusCreditedAt DateTime?
+
+  // Complete-profile (gates the joiner bonus together with TRACES verification)
+  /// Second login number. Logging in with it sends the OTP to `phone` (the main number).
+  alternatePhone           String?   @unique
+  alternatePhoneVerifiedAt DateTime?
+  /// Encrypted at rest (field encryption extension). Never returned unmasked.
+  aadhaarNumber            String?
+  /// HMAC of the normalized Aadhaar — blocks the same Aadhaar on two accounts.
+  aadhaarHash              String?   @unique
+  /// Set when every required profile item is filled in.
+  profileCompletedAt       DateTime?
+  /// One-time reward boost on the next Cikka Pay / Cikka Mall earn (granted on profile completion).
+  rewardBoostGrantedAt     DateTime?
+  rewardBoostUsedAt        DateTime?
+  rewardBoostUsedRef       String?
   panSubmissions        PanSubmission[]
 
   // Cikka Vault & Wallet Balances

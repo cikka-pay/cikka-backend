@@ -2,11 +2,11 @@ import crypto from "crypto";
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
+import { cancelOrderBySeller } from "./orders.controller";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
 import {
   inferIndianStateFromPincode,
   isGenericCarrierDisplayLabel,
-  resolveOrderExpressMode,
   shipwayService,
 } from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
@@ -222,21 +222,35 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
     // Step 1: Request Carrier Booking & AWB from Shipway
     const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
     const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-    const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "122008";
-    const toPincode = order.pincode || "400001";
-    const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity}, Pincode: ${toPincode}` : "Delivery Address");
-    const toPhone = order.customerPhone || "9876549812";
-    const toEmail = order.customerEmail || "customer@cikka.club";
-    const isExpressOrder = resolveOrderExpressMode(order);
+    // Real data only: no default pincodes, phones or addresses. If anything is missing we don't book.
+    const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "";
+    const toPincode = order.pincode || "";
+    const toAddress = order.shippingAddress || "";
+    const toPhone = order.customerPhone || "";
+    const toEmail = order.customerEmail || "";
+    const missing = [
+      !fromPincode && "seller pickup pincode",
+      !toPincode && "buyer pincode",
+      !toAddress && "buyer address",
+      !toPhone && "buyer phone",
+    ].filter(Boolean);
+    if (missing.length > 0) {
+      await metaWhatsAppService.sendTextMessage(
+        sellerPhone,
+        `Order #${order.orderNumber} could not be booked with the courier: missing ${missing.join(", ")}. The order is still pending. Please contact Cikka support.`
+      );
+      res.status(200).json({ success: false, message: `Missing ${missing.join(", ")}` });
+      return;
+    }
     const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
     let assignedAwb = order.trackingNumber;
-    let assignedCourier = isGenericCarrierDisplayLabel(order.courier)
-      ? isExpressOrder
-        ? "Delhivery Express Air (24-48h)"
-        : "Delhivery (0.5kg)"
-      : order.courier || "Delhivery (0.5kg)";
+    // The real courier comes from Shipway's booking response.
+    let assignedCourier = isGenericCarrierDisplayLabel(order.courier) ? "" : order.courier || "";
     let labelUrl: string | null = null;
+    let shipwayOrderId: string | undefined;
+    let shipwayShipmentId: string | undefined;
+    let bookingError: string | null = null;
 
     try {
       const pushRes = await shipwayService.pushOrderData({
@@ -245,13 +259,12 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
         customer_email: toEmail,
         customer_phone: toPhone,
         delivery_address: toAddress,
-        city: order.customerCity || "Mumbai",
+        city: order.customerCity || "",
         state: toState,
         pincode: toPincode,
         pickup_pincode: fromPincode,
         warehouse_id: sellerWh?.warehouseId,
         return_warehouse_id: sellerWh?.warehouseId,
-        shipping_mode: isExpressOrder ? "express_24_48h" : "standard",
         total_amount: Number(order.totalAmount),
         carrier_name: isGenericCarrierDisplayLabel(order.courier) ? undefined : assignedCourier,
         products: order.items?.map((it) => ({
@@ -262,19 +275,28 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
         })),
       });
 
-      if (pushRes && pushRes.awb_number) {
+      if (pushRes && pushRes.status === "success" && pushRes.awb_number) {
         assignedAwb = pushRes.awb_number;
         assignedCourier = pushRes.carrier_name || assignedCourier;
-        labelUrl = pushRes.label_url || `https://app.shipway.com/label/${encodeURIComponent(assignedAwb)}`;
+        labelUrl = pushRes.label_url || null;
+        shipwayOrderId = pushRes.shipway_order_id;
+        shipwayShipmentId = pushRes.shipway_shipment_id;
       } else {
-        // Fallback AWB if Shipway returns mock or pending assignment
-        assignedAwb = `DEL-${Date.now().toString().slice(-8)}`;
-        labelUrl = `https://app.shipway.com/label/${encodeURIComponent(assignedAwb)}`;
+        bookingError = (pushRes as any)?.message || (pushRes as any)?.error || "The courier did not assign a tracking number.";
       }
     } catch (swErr: any) {
       console.error(`[Shipway Error during WhatsApp Pack]:`, swErr.message);
-      assignedAwb = `DEL-${Date.now().toString().slice(-8)}`;
-      labelUrl = `https://app.shipway.com/label/${encodeURIComponent(assignedAwb)}`;
+      bookingError = swErr.message || "Courier booking failed.";
+    }
+
+    // Never mark PACKED with an invented tracking number: leave the order PENDING and tell the seller.
+    if (bookingError || !assignedAwb) {
+      await metaWhatsAppService.sendTextMessage(
+        sellerPhone,
+        `Order #${order.orderNumber} could not be booked with the courier (${bookingError || "no tracking number"}). It is still pending. Please try PACK again in a few minutes or use the Seller Dashboard.`
+      );
+      res.status(200).json({ success: false, message: bookingError || "No AWB assigned" });
+      return;
     }
 
     // Step 2: Update Order in Database
@@ -284,6 +306,9 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
         status: OrderStatus.PACKED,
         trackingNumber: assignedAwb,
         courier: assignedCourier,
+        ...(shipwayOrderId && { shipwayOrderId }),
+        ...(shipwayShipmentId && { shipwayShipmentId }),
+        ...(labelUrl && { shippingLabelUrl: labelUrl }),
         whatsappActionAt: new Date(),
         whatsappActionTaken: "PACK",
       },
@@ -310,7 +335,7 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
       orderNumber: order.orderNumber,
       awbNumber: assignedAwb,
       courierName: assignedCourier,
-      labelUrl: labelUrl || `https://app.shipway.com/label/${encodeURIComponent(assignedAwb)}`,
+      labelUrl: labelUrl || `https://seller.cikka.club/api/shipway/label/${order.id}/print`,
     });
 
     console.log(`[Meta WhatsApp Pack Order Completed] Order #${order.orderNumber} packed, AWB: ${assignedAwb}`);
@@ -342,20 +367,16 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
       return;
     }
 
-    // Update order status to CANCELLED
+    // Full seller cancellation: Shipway cancel, buyer refund, points/cashback reversal, strike.
+    const result = await cancelOrderBySeller(order, "Cancelled by seller via WhatsApp");
+    if (!result.ok) {
+      await metaWhatsAppService.sendTextMessage(sellerPhone, `Order #${order.orderNumber} could not be cancelled: ${result.error}`);
+      res.status(200).json({ success: false, message: result.error });
+      return;
+    }
     await prisma.order.update({
       where: { id: order.id },
-      data: {
-        status: OrderStatus.CANCELLED,
-        whatsappActionAt: new Date(),
-        whatsappActionTaken: "CANCEL",
-      },
-    });
-
-    // Cancel any associated settlement
-    await prisma.settlement.updateMany({
-      where: { orderId: order.id, status: "PENDING" },
-      data: { transferStatus: "FAILED" },
+      data: { whatsappActionAt: new Date(), whatsappActionTaken: "CANCEL" },
     }).catch(() => {});
 
     // Create in-app seller notification

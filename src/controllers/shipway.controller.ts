@@ -4,13 +4,14 @@ import {
   SHIPWAY_STATUS_MAP,
   inferIndianStateFromPincode,
   isGenericCarrierDisplayLabel,
-  resolveOrderExpressMode,
 } from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
+import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
+import { canTransition, startDeliveryHold } from "../services/orderStatusMachine";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
 
 /**
@@ -38,7 +39,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
-  const { orderId, carrierId, carrierName, shippingMode } = req.body;
+  const { orderId, carrierId, carrierName } = req.body;
 
   if (!orderId) {
     res.status(400).json({ success: false, error: "orderId is required" });
@@ -76,8 +77,6 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
   const toPhone = order.customerPhone || "";
   const toEmail = order.customerEmail || "customer@cikka.club";
 
-  const isExpressOrder = resolveOrderExpressMode(order, shippingMode);
-  const resolvedShippingMode: "standard" | "express_24_48h" = isExpressOrder ? "express_24_48h" : "standard";
   const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
   // Use seller-requested carrier, order's pre-selected carrier (excluding generic UI labels), or optimal carrier
@@ -99,8 +98,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
       fromPincode,
       toPincode,
       "prepaid",
-      0.5,
-      resolvedShippingMode
+      0.5
     );
   }
 
@@ -111,7 +109,6 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     carrier_id: selectedCarrier?.carrier_id,
     warehouse_id: sellerWh?.warehouseId,
     return_warehouse_id: sellerWh?.warehouseId,
-    shipping_mode: resolvedShippingMode,
     customer_name: order.customerName,
     customer_email: toEmail,
     customer_phone: toPhone,
@@ -240,29 +237,18 @@ export const bookReversePickup = asyncHandler(async (req: Request, res: Response
     return;
   }
 
-  // Seller warehouse pickup destination
-  const pickupAddress = returnRecord.order?.seller?.onboarding?.pickupAddress as any;
-  const warehousePincode = pickupAddress?.pincode || "122008";
-  const warehouseCity = pickupAddress?.city || "Gurugram";
-
-  const reverseResult = await shipwayService.createReversePickup({
-    returnId: returnRecord.id,
-    orderId: returnRecord.order.orderNumber,
-    customerName: returnRecord.order.customerName,
-    customerPhone: "9876543210",
-    customerAddress: `Customer Residence, ${returnRecord.order.customerCity || "City"}`,
-    customerCity: returnRecord.order.customerCity || "",
-    customerState:
-      (returnRecord.order as any).shippingState ||
-      inferIndianStateFromPincode((returnRecord.order as any).shippingPincode, returnRecord.order.customerCity),
-    customerPincode: (returnRecord.order as any).shippingPincode || "400001",
-    warehousePincode,
-    warehouseCity,
-    productName: returnRecord.product?.name || "Returned Item",
-    productSku: returnRecord.product?.sku || "SKU-N/A",
-    refundAmount: Number(returnRecord.refundAmount),
-    carrierName: carrierName || "Delhivery Reverse",
-  });
+  let reverseResult: Awaited<ReturnType<typeof bookReturnPickup>>;
+  try {
+    reverseResult = await bookReturnPickup(returnRecord, returnRecord.order);
+  } catch (err: any) {
+    res.status(err instanceof ReversePickupError ? 400 : 502).json({
+      success: false,
+      code: "REVERSE_PICKUP_FAILED",
+      error: err.message || "Could not book the return pickup.",
+    });
+    return;
+  }
+  void carrierName;
 
   // Update return status
   const updatedReturn = await prisma.return.update({
@@ -670,7 +656,6 @@ export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
     state,
     pincode,
     total_amount,
-    shipping_mode,
   } = req.body;
 
   if (!order_id) {
@@ -690,7 +675,6 @@ export const pushOrder = asyncHandler(async (req: Request, res: Response) => {
     state,
     pincode,
     total_amount,
-    shipping_mode,
   });
 
   res.status(200).json({
@@ -721,63 +705,68 @@ export const getShipmentDetails = asyncHandler(async (req: Request, res: Respons
 
   const cleanId = String(orderId).replace(/^#/, "").trim();
 
-  // Check if order exists in DB
-  const existingOrder = await prisma.order.findFirst({
+  const order = await prisma.order.findFirst({
     where: {
       OR: [{ orderNumber: cleanId }, { orderNumber: `#${cleanId}` }, { id: cleanId }, { trackingNumber: cleanId }],
     },
-    select: { id: true, status: true, trackingNumber: true, courier: true, customerName: true },
+    select: {
+      id: true,
+      orderNumber: true,
+      status: true,
+      trackingNumber: true,
+      courier: true,
+      userId: true,
+      sellerId: true,
+      shipwayOrderId: true,
+    },
   });
 
-  // If order is still PENDING, do NOT mark as shipped!
-  // It MUST stay in PENDING so the seller can click 'Pack Order' in the dashboard!
-  if (existingOrder && existingOrder.status === OrderStatus.PENDING) {
+  // Access control: only the buyer who placed the order or the seller fulfilling it.
+  // A missing and a foreign order look the same, so order numbers can't be probed.
+  const isOwner =
+    Boolean(order) &&
+    ((req.user?.id && order!.userId === req.user.id) || (req.seller?.id && order!.sellerId === req.seller.id));
+  if (!order || !isOwner) {
+    res.status(404).json({ success: false, error: "Order not found" });
+    return;
+  }
+
+  // READ-ONLY: this endpoint never writes to the database. Status/AWB changes come only from the
+  // authenticated Shipway webhook and from the seller's pack/dispatch actions.
+  const dbView = {
+    order_status: order.status,
+    awbno: order.trackingNumber || "",
+    carrier: order.courier || "",
+  };
+
+  // Not handed to Shipway yet: report the real DB state, no invented scans.
+  if (!order.trackingNumber && !order.shipwayOrderId) {
     res.status(200).json({
       success: true,
-      status: "Success",
+      status: "NotShipped",
       response: {
-        current_status: "Order Placed",
-        current_status_code: "PLCD",
-        carrier: existingOrder.courier || "Delhivery Express Air (0.5kg)",
-        customer_name: existingOrder.customerName || "Customer",
-        scans: [
-          {
-            status: "Order Placed by Customer",
-            location: "Cikka Mall Marketplace",
-            timestamp: new Date().toISOString(),
-            time: "Just Now",
-            remarks: "Order placed. Awaiting seller packaging and AWB generation from dashboard.",
-          },
-        ],
+        current_status: order.status === OrderStatus.CANCELLED ? "Cancelled" : order.status === OrderStatus.PACKED ? "Packed" : "Order Placed",
+        current_status_code: "",
+        ...dbView,
+        scans: [],
       },
     });
     return;
   }
 
-  const result = await shipwayService.getOrderShipmentDetails(orderId as string);
-
-  // Sync live tracking status to the database order record ONLY IF order has already been packed/shipped
-  const liveAwb = result?.response?.awbno;
-  const liveCarrier = result?.response?.carrier;
-  const liveStatusCode = result?.response?.current_status_code;
-  const mappedStatus = liveStatusCode ? mapShipwayToPrismaStatus(liveStatusCode) : null;
-
-  if (existingOrder && existingOrder.status !== OrderStatus.PENDING) {
-    if (mappedStatus || (liveAwb && !liveAwb.startsWith("AWB-") && !liveAwb.startsWith("R-SW"))) {
-      prisma.order.update({
-        where: { id: existingOrder.id },
-        data: {
-          ...(liveAwb && { trackingNumber: liveAwb }),
-          ...(liveCarrier && { courier: liveCarrier }),
-          ...(mappedStatus && { status: mappedStatus }),
-        },
-      }).catch((e) => console.warn(`[Order Tracking Sync Notice]: ${e.message}`));
-    }
-  }
+  const lookupId = order.trackingNumber || order.shipwayOrderId || order.orderNumber;
+  const result = await shipwayService.getOrderShipmentDetails(lookupId);
 
   res.status(200).json({
     success: true,
-    ...result,
+    status: result.status,
+    response: {
+      ...result.response,
+      // The saved AWB/courier are authoritative; Shipway's live values only fill gaps.
+      awbno: order.trackingNumber || result.response?.awbno || "",
+      carrier: result.response?.carrier || order.courier || "",
+      order_status: order.status,
+    },
   });
 });
 
@@ -810,7 +799,13 @@ export const deleteWebhooks = asyncHandler(async (req: Request, res: Response) =
  */
 export const handleWebhook = asyncHandler(async (req: Request, res: Response) => {
   const payload = req.body || {};
-  console.log("[Shipway Webhook Received Raw Payload]:", JSON.stringify(payload, null, 2));
+  // Log ids and status codes only (the raw payload carries customer name, phone and address).
+  console.log(
+    "[Shipway Webhook]",
+    (Array.isArray(payload.status_feed) ? payload.status_feed : [payload])
+      .map((i: any) => `${i?.order_id}:${i?.current_status || i?.status_code}`)
+      .join(", ")
+  );
 
   const feedItems: any[] = Array.isArray(payload.status_feed)
     ? payload.status_feed
@@ -840,53 +835,89 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
         },
       });
 
+      // Return (reverse pickup) shipments are booked as RET-<id>: update the Return, not an Order.
+      if (!dbOrder && String(order_id).startsWith("RET-")) {
+        const ret = await prisma.return.findUnique({
+          where: { reverseShipwayOrderId: String(order_id) },
+          include: { order: { select: { id: true, orderNumber: true, sellerId: true } } },
+        });
+        if (ret) {
+          const awbChanged = Boolean(awbno && awbno !== ret.reverseAwb);
+          await prisma.return.update({
+            where: { id: ret.id },
+            data: { ...(awbno && { reverseAwb: awbno }), ...(carrier && { reverseCourier: carrier }) },
+          });
+          await prisma.notification.create({
+            data: {
+              sellerId: ret.order.sellerId,
+              type: NotificationType.ORDER,
+              title: `Return Pickup Update: Order #${ret.order.orderNumber}`,
+              body: `Return shipment status: "${current_status_desc || statusMeta.description}".${awbChanged ? ` Reverse AWB: ${awbno}` : ""}`,
+              metadata: { returnId: ret.id, orderId: ret.order.id, shipwayStatus: current_status, awbno },
+            },
+          }).catch(() => {});
+          processedOrders.push(String(order_id));
+        }
+        continue;
+      }
+
+      // NDR (failed delivery attempt, Shipway codes SHNDR*): status stays SHIPPED; alert seller + buyer.
+      if (dbOrder && /^SHNDR/i.test(String(current_status))) {
+        const reasonText = current_status_desc || statusMeta.description || "Delivery attempt failed";
+        await prisma.notification.create({
+          data: {
+            sellerId: dbOrder.sellerId,
+            type: NotificationType.ORDER,
+            title: `Delivery attempt failed: #${dbOrder.orderNumber}`,
+            body: `${reasonText}. Choose Re-attempt or RTO from the order page (NDR action).`,
+            metadata: { orderId: dbOrder.id, orderNumber: dbOrder.orderNumber, shipwayStatus: current_status, awbno },
+          },
+        }).catch(() => {});
+        if (dbOrder.userId) {
+          await createUserNotificationSafely({
+            userId: dbOrder.userId,
+            category: "orders",
+            title: "We missed you",
+            body: `The courier couldn't deliver order #${dbOrder.orderNumber} (${reasonText}). They'll try again.`,
+            screen: "orders",
+            params: { highlightOrderId: dbOrder.id, orderNumber: dbOrder.orderNumber },
+            actionLabel: "Track Order",
+          }).catch(() => null);
+        }
+        processedOrders.push(dbOrder.orderNumber);
+        continue;
+      }
+
       if (dbOrder) {
-        const isDelivered = mappedStatus === OrderStatus.DELIVERED;
+        // Ignore events that would move the order backwards or out of a final state.
+        if (mappedStatus && !canTransition(dbOrder.status, mappedStatus)) {
+          console.warn(`[Shipway Webhook] #${dbOrder.orderNumber}: ignored ${dbOrder.status} → ${mappedStatus} (${current_status})`);
+          continue;
+        }
+        const statusChanged = Boolean(mappedStatus && mappedStatus !== dbOrder.status);
+        const awbChanged = Boolean(awbno && awbno !== dbOrder.trackingNumber);
+        // Duplicate delivery of an event we already applied: nothing to do, no duplicate notifications.
+        if (!statusChanged && !awbChanged) {
+          processedOrders.push(dbOrder.orderNumber);
+          continue;
+        }
+
+        const isDelivered = mappedStatus === OrderStatus.DELIVERED && statusChanged;
         const deliveredAt = isDelivered ? (dbOrder.deliveredAt || new Date()) : undefined;
 
         await prisma.order.update({
           where: { id: dbOrder.id },
           data: {
-            ...(mappedStatus && { status: mappedStatus }),
+            ...(statusChanged && { status: mappedStatus! }),
             ...(awbno && { trackingNumber: awbno }),
             ...(carrier && { courier: carrier }),
             ...(deliveredAt && { deliveredAt }),
           },
         });
 
-        // If delivered, calculate strict T+7 hold countdown starting from the actual delivery date
+        // Delivered: start the T+7 hold for THIS order's settlement only.
         if (isDelivered && deliveredAt) {
-          const holdUntil = new Date(deliveredAt.getTime() + 7 * 86400000);
-
-          // Find matching settlements for this order
-          const matchingSettlements = await prisma.settlement.findMany({
-            where: {
-              OR: [
-                { orderNumber: dbOrder.orderNumber },
-                { orderId: dbOrder.id },
-                { sellerId: dbOrder.sellerId, transferStatus: "ON_HOLD" },
-              ],
-            },
-          });
-
-          for (const s of matchingSettlements) {
-            await prisma.settlement.update({
-              where: { id: s.id },
-              data: {
-                holdUntil,
-                payoutDate: holdUntil,
-                orderId: dbOrder.id,
-                orderNumber: dbOrder.orderNumber,
-              },
-            }).catch(() => {});
-
-            // Update live hold timestamp on Razorpay Route if transfer exists
-            if (s.razorpayTransferId) {
-              await razorpayRouteService.updateTransferHoldUntil(s.razorpayTransferId, holdUntil).catch((rzpErr) => {
-                console.warn(`[Shipway Webhook] Could not update Razorpay transfer hold for #${dbOrder.orderNumber}:`, rzpErr.message);
-              });
-            }
-          }
+          const holdUntil = await startDeliveryHold(dbOrder, deliveredAt);
 
           await prisma.notification.create({
             data: {
@@ -940,8 +971,12 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
  * GET /api/shipway/rates
  */
 export const getCarrierRates = asyncHandler(async (req: Request, res: Response) => {
-  const fromPincode = (req.query.fromPincode as string) || "122008";
-  const toPincode = (req.query.toPincode as string) || (req.query.pincode as string) || "110001";
+  const fromPincode = (req.query.fromPincode as string) || "";
+  const toPincode = (req.query.toPincode as string) || (req.query.pincode as string) || "";
+  if (!/^\d{6}$/.test(toPincode)) {
+    res.status(400).json({ success: false, error: "A valid 6-digit destination pincode is required" });
+    return;
+  }
   const paymentType = ((req.query.paymentType as string) || "prepaid").toLowerCase() as "prepaid" | "cod";
   const weight = parseFloat((req.query.weight as string) || "0.5");
 
@@ -967,7 +1002,11 @@ export const getCarriers = asyncHandler(async (req: Request, res: Response) => {
  * GET /api/shipway/pincode-serviceable
  */
 export const checkPincodeServiceable = asyncHandler(async (req: Request, res: Response) => {
-  const pincode = (req.query.pincode as string) || "110001";
+  const pincode = (req.query.pincode as string) || "";
+  if (!/^\d{6}$/.test(pincode)) {
+    res.status(400).json({ success: false, error: "A valid 6-digit pincode is required" });
+    return;
+  }
   const paymentType = ((req.query.paymentType as string) || "P").toUpperCase() as "P" | "C";
 
   const result = await shipwayService.checkPincodeServiceable(pincode, paymentType);
@@ -981,20 +1020,20 @@ export const checkPincodeServiceable = asyncHandler(async (req: Request, res: Re
  * GET /api/shipway/optimal-carrier
  */
 export const getOptimalCarrier = asyncHandler(async (req: Request, res: Response) => {
-  let fromPincode = (req.query.fromPincode as string) || "122008";
-  const toPincode = (req.query.toPincode as string) || (req.query.pincode as string) || "110001";
+  let fromPincode = (req.query.fromPincode as string) || "";
+  const toPincode = (req.query.toPincode as string) || (req.query.pincode as string) || "";
+  if (!/^\d{6}$/.test(toPincode)) {
+    res.status(400).json({ success: false, error: "A valid 6-digit destination pincode is required" });
+    return;
+  }
   const paymentType = ((req.query.paymentType as string) || "prepaid").toLowerCase() as "prepaid" | "cod";
   const weight = parseFloat((req.query.weight as string) || "0.5");
-  const isExpress = req.query.express === "true" || req.query.shippingMode === "express_24_48h";
-  const shippingMode = isExpress ? "express_24_48h" : "standard";
-
-  const optimal = await shipwayService.selectOptimalCarrier(fromPincode, toPincode, paymentType, weight, shippingMode);
+  const optimal = await shipwayService.selectOptimalCarrier(fromPincode, toPincode, paymentType, weight);
 
   res.status(200).json({
     success: true,
     origin_pincode: fromPincode,
     destination_pincode: toPincode,
-    shipping_mode: shippingMode,
     selected_carrier: optimal,
   });
 });

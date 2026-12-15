@@ -1,4 +1,5 @@
 import { BbpsTxnStatus, Prisma, WalletTxType } from "../generated/prisma/client";
+import { applyRewardBoost } from "./profileCompletion.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
 import { awardReferralBonusIfEligible } from "./referral.service";
@@ -134,6 +135,10 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
       idempotencyKey: `EARN_BBPS:${canonicalKey}`,
       description: `CI Points for bill payment${label} (${canonicalKey})`,
     });
+    // One-time profile-completion boost (no-op unless the user has an unused boost).
+    await applyRewardBoost(txn.userId, rolled.ciPointsEarned, `BBPS:${canonicalKey}`, `bill payment${label}`).catch((e: any) =>
+      console.error(`[Boost] BBPS boost failed for ${txn.userId}: ${e?.message}`)
+    );
   }
 
   const cashbackPaise = Math.round(rolled.cashbackEarned * 100);
@@ -180,6 +185,23 @@ export async function reverseBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<v
         } else {
           throw e;
         }
+      }
+    }
+
+    // Profile-completion boost points paid on this bill (if any) are reversed too.
+    const earnedBoost = await prisma.loyaltyLedger.findUnique({
+      where: { idempotencyKey: `EARN_BOOST:BBPS:${key}` },
+    });
+    if (earnedBoost && earnedBoost.pointsDelta > 0) {
+      try {
+        await walletService.debitPoints(earnedBoost.userId, earnedBoost.pointsDelta, WalletTxType.DEBIT_BBPS, {
+          idempotencyKey: `DEBIT_BOOST:BBPS:${key}`,
+          description: `Boost CI Points reversed: bill payment refunded (${key})`,
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!msg.includes("Insufficient")) throw e;
+        console.warn(`[BillPay rewards] Could not reverse ${earnedBoost.pointsDelta} boost pts for refunded txn ${key}: ${msg}`);
       }
     }
 

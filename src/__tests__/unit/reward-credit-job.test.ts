@@ -4,6 +4,7 @@ vi.mock("../../services/wallet.service", () => ({
   walletService: { creditPoints: vi.fn(), creditCash: vi.fn() },
 }));
 vi.mock("../../jobs", () => ({ jobQueue: { enqueue: vi.fn() } }));
+vi.mock("../../services/profileCompletion.service", () => ({ applyRewardBoost: vi.fn().mockResolvedValue(0) }));
 
 import { walletService } from "../../services/wallet.service";
 import { jobQueue } from "../../jobs";

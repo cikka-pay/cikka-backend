@@ -4,6 +4,9 @@ import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { config } from "../../config/env";
 import { OrderStatus } from "../../generated/prisma/client";
+import { shipwayService } from "../../services/shipway.service";
+import * as warehouseModule from "../../services/shipwayWarehouse.service";
+import * as ordersController from "../../controllers/orders.controller";
 
 describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
   const TEST_VERIFY_TOKEN = "test_meta_verify_token_123";
@@ -44,6 +47,9 @@ describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
       orderNumber,
       customerName: "Cikka Customer",
       customerCity: "Mumbai",
+      customerPhone: "9123456780",
+      shippingAddress: "21 Marine Drive, Mumbai",
+      pincode: "400020",
       totalAmount: 1999,
       status: OrderStatus.PENDING,
       trackingNumber: null,
@@ -66,6 +72,21 @@ describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
       ],
     };
 
+    // Shipway books the shipment and returns a real AWB (no network in tests).
+    vi.spyOn(warehouseModule, "ensureSellerShipwayWarehouse").mockResolvedValue({
+      warehouseId: "WH-1",
+      pickupPincode: "122008",
+      pickupCity: "Gurugram",
+      pickupState: "Haryana",
+      pickupAddressLine: "Plot 1",
+    } as any);
+    vi.spyOn(shipwayService, "pushOrderData").mockResolvedValue({
+      status: "success",
+      awb_number: "1234567890123",
+      carrier_name: "Delhivery",
+      label_url: "https://labels.example/1234567890123.pdf",
+      shipway_order_id: "SW-1",
+    } as any);
     const findFirstSpy = vi.spyOn(prisma.order, "findFirst").mockResolvedValue(mockOrder);
     const updateSpy = vi.spyOn(prisma.order, "update").mockResolvedValue({
       ...mockOrder,
@@ -154,6 +175,12 @@ describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
       status: OrderStatus.CANCELLED,
     });
     vi.spyOn(prisma.settlement, "updateMany").mockResolvedValue({ count: 1 });
+    // The WhatsApp button runs the full seller-cancellation path (refund, reversal, strike).
+    const cancelSpy = vi.spyOn(ordersController, "cancelOrderBySeller").mockResolvedValue({
+      ok: true,
+      order: { ...mockOrder, status: OrderStatus.CANCELLED },
+      strikes: 1,
+    } as any);
     vi.spyOn(prisma.notification, "create").mockResolvedValue({} as any);
 
     const metaWebhookPayload = {
@@ -193,14 +220,9 @@ describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.message).toContain("cancelled");
 
+    expect(cancelSpy).toHaveBeenCalledWith(expect.objectContaining({ id: mockOrder.id }), "Cancelled by seller via WhatsApp");
     expect(updateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "mock-order-id-meta-2" },
-        data: expect.objectContaining({
-          status: OrderStatus.CANCELLED,
-          whatsappActionTaken: "CANCEL",
-        }),
-      })
+      expect.objectContaining({ data: expect.objectContaining({ whatsappActionTaken: "CANCEL" }) })
     );
   });
 });

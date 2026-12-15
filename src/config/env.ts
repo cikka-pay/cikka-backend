@@ -127,3 +127,17 @@ export const config = {
 };
 
 
+
+// ── Production safety: Shipway must be live and authenticated ──────────────────
+// Fail the deploy instead of silently faking shipments or calling Shipway without credentials.
+if (config.isProduction) {
+  if (config.shipwayMockMode) {
+    throw new Error("[config] Shipway mock mode is not allowed in production (unset SHIPWAY_MOCK_MODE / SHIPWAY_MOCK / EXTERNAL_SERVICES_MODE=stub).");
+  }
+  if (!config.shipwayUsername || !config.shipwayLicenseKey) {
+    throw new Error("[config] SHIPWAY_USERNAME and SHIPWAY_LICENSE_KEY are required in production.");
+  }
+  if (!process.env.SHIPWAY_WEBHOOK_TOKEN) {
+    throw new Error("[config] SHIPWAY_WEBHOOK_TOKEN is required in production (Shipway status webhooks are rejected without it).");
+  }
+}

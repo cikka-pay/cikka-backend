@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
+import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
 import { Prisma, ReturnStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
 import { shipwayService, inferIndianStateFromPincode } from "../services/shipway.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
@@ -82,49 +83,31 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     return;
   }
 
-  // 1. If approved, trigger Shipway Reverse Logistics
+  // 1. If approved, book the return pickup with Shipway (real buyer + seller warehouse data).
+  //    If booking fails the return is NOT approved, so the seller can fix it and retry.
   let reverseDetails: any = null;
   if (status === "APPROVED") {
     try {
-      const pickupAddress = ret.order.seller?.onboarding?.pickupAddress as any;
-      const warehousePincode = pickupAddress?.pincode || "122008";
-      const warehouseCity = pickupAddress?.city || "Gurugram";
-
-      reverseDetails = await shipwayService.createReversePickup({
-        returnId: ret.id,
-        orderId: ret.order.orderNumber,
-        customerName: ret.order.customerName,
-        customerPhone: "9876543210",
-        customerAddress: `Customer Residence, ${ret.order.customerCity || "City"}`,
-        customerCity: ret.order.customerCity || "",
-        customerState:
-          (ret.order as any).shippingState ||
-          inferIndianStateFromPincode((ret.order as any).shippingPincode, ret.order.customerCity),
-        customerPincode: (ret.order as any).shippingPincode || "400001",
-        warehousePincode,
-        warehouseCity,
-        productName: ret.product.name,
-        productSku: ret.product.sku,
-        refundAmount: Number(ret.refundAmount),
-      });
-
-      // Notification to seller
-      await prisma.notification.create({
-        data: {
-          sellerId,
-          type: NotificationType.ORDER,
-          title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
-          body: `Return approved! Courier ${reverseDetails.courier} assigned. Reverse AWB: ${reverseDetails.reverseAwb}`,
-          metadata: {
-            returnId: ret.id,
-            orderId: ret.order.id,
-            reverseAwb: reverseDetails.reverseAwb,
-          },
-        },
-      }).catch(() => {});
+      reverseDetails = await bookReturnPickup(ret, ret.order);
     } catch (err: any) {
-      console.warn("[Shipway Reverse Booking Notice]:", err.message);
+      res.status(err instanceof ReversePickupError ? 400 : 502).json({
+        success: false,
+        code: "REVERSE_PICKUP_FAILED",
+        error: err.message || "Could not book the return pickup.",
+      });
+      return;
     }
+    await prisma.notification.create({
+      data: {
+        sellerId,
+        type: NotificationType.ORDER,
+        title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
+        body: `Return approved. ${reverseDetails.courier ? `Courier ${reverseDetails.courier}. ` : ""}${
+          reverseDetails.reverseAwb ? `Reverse AWB: ${reverseDetails.reverseAwb}` : "Tracking number will be assigned shortly."
+        }`,
+        metadata: { returnId: ret.id, orderId: ret.order.id, reverseAwb: reverseDetails.reverseAwb },
+      },
+    }).catch(() => {});
   }
 
   // 2. Automated Reverse Routing & Payout Clawback (Within 7-day hold window)
@@ -145,14 +128,7 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
           ],
         },
         orderBy: { createdAt: "desc" },
-      })) || (await prisma.settlement.findFirst({
-        where: {
-          sellerId,
-          transferStatus: "ON_HOLD",
-          razorpayTransferId: { not: null },
-        },
-        orderBy: { createdAt: "desc" },
-      }));
+      })); // never fall back to another order's settlement
 
       if (settlement && settlement.razorpayTransferId) {
         console.log(`[Return Clawback] Initiating reversal for transfer ${settlement.razorpayTransferId}`);
@@ -605,37 +581,30 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     data: { status: "EXCHANGE" as any },
   });
 
-  // 2. Trigger Shipway Reverse Courier for old parcel
+  // 2. Book the reverse pickup for the old parcel (real buyer + seller warehouse data)
   let reverseDetails: any = null;
   try {
-    const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
-    reverseDetails = await shipwayService.createReversePickup({
-      returnId: ret.id,
-      orderId: order.orderNumber,
-      customerName: order.customerName,
-      customerPhone: "9876543210",
-      customerAddress: `Customer Residence, ${order.customerCity || "City"}`,
-      customerCity: order.customerCity || "",
-      customerState:
-        (order as any).shippingState ||
-        inferIndianStateFromPincode((order as any).shippingPincode, order.customerCity),
-      customerPincode: (order as any).shippingPincode || "400001",
-      warehousePincode: pickupAddress?.pincode || "122008",
-      warehouseCity: pickupAddress?.city || "Gurugram",
-      productName: ret.product?.name || "Original Item",
-      productSku: ret.product?.sku,
-      refundAmount: delta < 0 ? Math.abs(delta) : 0,
-    });
+    reverseDetails = await bookReturnPickup(ret, order, { refundAmount: delta < 0 ? Math.abs(delta) : 0 });
   } catch (shipErr: any) {
-    console.warn("[Exchange Shipway Notice]:", shipErr.message);
+    // The exchange is already recorded; flag it loudly so ops can rebook the pickup.
+    console.error(`[Exchange] Return pickup NOT booked for #${order.orderNumber}: ${shipErr.message}`);
+    await prisma.notification.create({
+      data: {
+        sellerId: order.sellerId,
+        type: NotificationType.ORDER,
+        title: `Action needed: return pickup not booked #${order.orderNumber}`,
+        body: `Exchange recorded, but the pickup of the old item could not be booked: ${shipErr.message}`,
+        metadata: { returnId: ret.id, orderId: order.id },
+      },
+    }).catch(() => {});
   }
 
-  // 3. Locate active settlement on hold
+  // 3. Locate THIS order's settlement on hold (never another order's)
   const settlement = await prisma.settlement.findFirst({
     where: {
-      sellerId: order.sellerId,
       transferStatus: "ON_HOLD",
       razorpayTransferId: { not: null },
+      OR: [{ orderId: order.id }, { orderNumber: order.orderNumber }],
     },
     orderBy: { createdAt: "desc" },
   });

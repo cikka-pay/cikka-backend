@@ -44,8 +44,6 @@ export interface RewardsStoreRedemptionResult {
   ciPointsEarned: 0;
   customerPlatformFee: number;
   customerPlatformFeeGst: number;
-  expressDeliveryFee: number;
-  isExpress: boolean;
   totalPayableByCustomer: number;
 }
 
@@ -152,15 +150,11 @@ export class RewardsCalcService {
    * 3. REWARDS STORE PRODUCT REDEMPTION
    * STRICT POLICY: ZERO CASHBACK and ZERO CI POINTS EARNED.
    * Product value is sponsored 100% by Cikka Corporate Treasury against burned CI Points.
-   * Customer fees:
-   *   • Standard Delivery: Customer Platform Fee (₹9.99 + 18% GST = ₹11.79)
-   *   • Express 2-Day Delivery: ₹50.00 Express Fee + ₹11.79 Platform Fee = ₹61.79
-   * All customer fee revenue (₹11.79 or ₹61.79) is directly received by Cikka.
+   * Customer fee: Platform Fee (₹9.99 + 18% GST = ₹11.79), received directly by Cikka.
    */
   static calculateRewardsStoreRedemption(
     productValue: number,
-    customPointsRequired?: number,
-    isExpress: boolean = false
+    customPointsRequired?: number
   ): RewardsStoreRedemptionResult {
     const val = Math.max(0, Number(productValue) || 1000);
     // Standard conversion: 6 CI Points = ₹1 (AGENTS.md invariant) unless custom specified
@@ -172,8 +166,7 @@ export class RewardsCalcService {
     const customerPlatformFee = 9.99;
     const customerPlatformFeeGst = 1.8;
     const platformFeeTotal = 11.79;
-    const expressDeliveryFee = isExpress ? 50.0 : 0.0;
-    const totalPayableByCustomer = Number((platformFeeTotal + expressDeliveryFee).toFixed(2));
+    const totalPayableByCustomer = platformFeeTotal;
 
     return {
       productValue: val,
@@ -182,8 +175,6 @@ export class RewardsCalcService {
       ciPointsEarned: 0, // Strict rule: No new points generated on rewards burn
       customerPlatformFee,
       customerPlatformFeeGst,
-      expressDeliveryFee,
-      isExpress: Boolean(isExpress),
       totalPayableByCustomer,
     };
   }

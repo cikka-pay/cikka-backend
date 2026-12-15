@@ -18,6 +18,7 @@ export const DEFAULT_USER_NOTIFICATION_PREFERENCES: UserNotificationPreferences 
 
 export type NotificationTargetScreen =
   | "wallet"
+  | "complete-profile"
   | "orders"
   | "my-coupons"
   | "payment-history"

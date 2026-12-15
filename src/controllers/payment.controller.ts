@@ -1,6 +1,10 @@
 import crypto from "crypto";
+import { redeemMallCashback } from "../services/mallCashback.service";
 import { Request, Response } from "express";
 import { config } from "../config/env";
+import { orderSlaService } from "../services/order-sla.service";
+import { notifySellerNewOrder } from "../services/sellerOrderOps.service";
+import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { prisma } from "../config/prisma";
 import { NotificationType, OnboardingStatus, OrderStatus } from "../generated/prisma/client";
 import { jobQueue } from "../jobs";
@@ -9,7 +13,7 @@ import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
-import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
+import { calculateSettlementBreakdown, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
@@ -38,6 +42,17 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     res.status(400).json({
       success: false,
       error: "Amount in paise is required and must be a valid number",
+    });
+    return;
+  }
+
+  // Don't take money for an address we can't ship to (only blocks when Shipway clearly says no).
+  const deliveryPincode = String(req.body.pincode || "").trim();
+  if (/^\d{6}$/.test(deliveryPincode) && (await shipwayService.isPincodeServiceable(deliveryPincode)) === false) {
+    res.status(422).json({
+      success: false,
+      code: "PINCODE_NOT_SERVICEABLE",
+      error: `Sorry, we don't deliver to ${deliveryPincode} yet. Please choose another address.`,
     });
     return;
   }
@@ -234,6 +249,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   const authoritativeAmount = paidAmountPaise ?? amount; // body amount only in non-prod dev mocks
 
   const processedOrders = await executeOrderFulfillmentPipeline({
+    userId: req.user?.id,
     razorpay_order_id,
     razorpay_payment_id,
     customer_name,
@@ -247,8 +263,15 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     items: req.body.items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
     originPincode: req.body.originPincode,
-    delivery_option: req.body.delivery_option,
-    is_express: req.body.is_express || req.body.delivery_option === "express",
+  });
+
+  // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
+  const { cashbackUsed } = await redeemMallCashback({
+    userId: req.user?.id,
+    useCashback: req.body.use_cashback === true || req.body.use_cashback === "true",
+    items: req.body.items || req.body.cartItems,
+    paidAmountPaise,
+    processedOrders,
   });
 
   // Calculate earned Rewards for Cikka Mall Purchase (Cashback & CI Points) from the paid amount
@@ -257,10 +280,9 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
   const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
-  const expressFee = Boolean(req.body.is_express || req.body.delivery_option === "express") ? 50 : 0;
   const fallbackProductGsv = explicitSubtotal > 0
     ? explicitSubtotal
-    : (totalRupees > 11.79 + expressFee ? Math.round((totalRupees - 11.79 - expressFee) * 100) / 100 : totalRupees);
+    : (totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
@@ -270,8 +292,8 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
           ? explicitSubtotal
           : (p?.itemsTotal ?? p?.subtotal) !== undefined
             ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-            : (rawOrderTotal > 11.79 + expressFee
-              ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+            : (rawOrderTotal > 11.79
+              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
               : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
@@ -332,6 +354,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
         },
       }
       : {}),
+    cashback_used: cashbackUsed,
     cashback_earned: mallRewards.cashbackEarned,
     ci_points_earned: mallRewards.ciPointsEarned,
     is_special_seller: mallRewards.isSpecialSeller,
@@ -375,6 +398,7 @@ export async function enqueueMallRewardCredit(
 }
 
 export interface OrderFulfillmentParams {
+  userId?: string;
   razorpay_order_id: string;
   razorpay_payment_id: string;
   customer_name?: string;
@@ -389,8 +413,6 @@ export interface OrderFulfillmentParams {
   items?: any[];
   carrier_name?: string;
   originPincode?: string;
-  delivery_option?: "standard" | "express";
-  is_express?: boolean;
 }
 
 /**
@@ -427,13 +449,15 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     ];
   }
 
-  const destPincode = params.pincode || "400001";
-  const customerCity = params.city || "Mumbai";
+  // The buyer's real checkout address. No default pincode/city: a shipment to a made-up
+  // address is worse than a clear failure.
+  const destPincode = String(params.pincode || "").trim();
+  const customerCity = String(params.city || "").trim();
+  if (config.isProduction && (!/^\d{6}$/.test(destPincode) || !params.delivery_address)) {
+    throw new Error("A valid delivery address and 6-digit pincode are required to create the order.");
+  }
   const processedOrders: any[] = [];
 
-  const isExpress =
-    params.delivery_option === "express" ||
-    params.is_express === true;
 
   // Pre-resolve all items and merchants to identify distinct sellers in the cart
   const itemResolvedList: Array<{
@@ -450,46 +474,50 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
   const distinctSellerIds = new Set<string>();
 
   for (const item of rawItems) {
-    const name = item.name || item.productName || "Cikka Mall Product";
-    const isSneakers =
-      name.toLowerCase().includes("sneaker") ||
-      name.toLowerCase().includes("footwear") ||
-      name.toLowerCase().includes("nike");
-    const isLinen =
-      name.toLowerCase().includes("linen") || name.toLowerCase().includes("fabindia");
-
-    const category = isSneakers ? "Footwear" : isLinen ? "Apparel" : "Lifestyle";
-    const itemPickupPincode =
-      item.pickupPincode ||
-      item.originPincode ||
-      (isSneakers ? "122008" : isLinen ? "226005" : "122008");
-
-    const itemCarrier =
-      item.carrier ||
-      (isExpress
-        ? "Delhivery Express Air (24-48h)"
-        : isSneakers
-          ? "Xpressbees Express (0.5kg)"
-          : isLinen
-            ? "Delhivery Surface (0.5kg)"
-            : carrier_name || "Delhivery (0.5kg)");
-
-    // Prefer the catalogue price when the item references a real product.
     const refId = String(item.productId || item.id || "");
+    // The SKU's real seller and that seller's verified warehouse.
     const dbProduct = refId
-      ? await prisma.product.findUnique({ where: { id: refId }, select: { price: true } }).catch(() => null)
+      ? await prisma.product
+          .findUnique({
+            where: { id: refId },
+            select: { id: true, name: true, price: true, category: true, sellerId: true, seller: true },
+          })
+          .catch(() => null)
       : null;
-    const itemPrice = dbProduct
-      ? Number(dbProduct.price)
-      : Number(item.price) || (amount ? Number(amount) / (100 * rawItems.length) : 3499);
 
-    const seller = await findOrCreateSeller(itemPickupPincode, category);
-    if (!seller) {
-      throw new Error(`Unable to resolve merchant partner for pickup pincode ${itemPickupPincode}`);
+    let seller: any;
+    let productId: string;
+    let name: string;
+    let category: string;
+    let itemPickupPincode: string;
+    let itemPrice: number;
+
+    if (dbProduct?.seller) {
+      seller = dbProduct.seller;
+      productId = dbProduct.id;
+      name = dbProduct.name;
+      category = dbProduct.category || "Lifestyle";
+      itemPrice = Number(dbProduct.price);
+      const wh = await ensureSellerShipwayWarehouse(seller.id).catch(() => null);
+      itemPickupPincode = wh?.pickupPincode || "";
+    } else {
+      // Unknown product. Production refuses to guess a seller; dev/test keeps the legacy path so
+      // test checkouts with demo items still work.
+      if (config.isProduction) {
+        throw new Error(`Product ${refId || "(none)"} is not in the catalogue; cannot assign a seller.`);
+      }
+      name = item.name || item.productName || "Cikka Mall Product";
+      category = "Lifestyle";
+      itemPickupPincode = item.pickupPincode || item.originPincode || "";
+      itemPrice = Number(item.price) || (amount ? Number(amount) / (100 * rawItems.length) : 0);
+      seller = await findOrCreateSeller(itemPickupPincode || "000000", category);
+      if (!seller) throw new Error("Unable to resolve a seller for this item");
+      productId = await getOrCreateProductForSeller(seller.id, name, itemPrice, category);
     }
     distinctSellerIds.add(seller.id);
 
-    const productId = await getOrCreateProductForSeller(seller.id, name, itemPrice, category);
+    // Display label only; the real courier is chosen by Shipway when the seller packs.
+    const itemCarrier = "Standard Delivery";
 
     itemResolvedList.push({
       item,
@@ -516,48 +544,71 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     }
   }
 
-  // Determine Express Delivery Fee Split:
-  // Rule 1: Single order or multi-order SAME brand (distinctSellerIds.size <= 1):
-  //   User charged ₹50 -> Split ₹28 to seller, ₹22 to Cikka
-  // Rule 2: Multi-order DIFFERENT brands (distinctSellerIds.size > 1):
-  //   User charged ₹50 -> Split ₹0 to seller, whole ₹50 to Cikka; shipping cost of express delivery paid by seller
-  const isSameBrandExpress = isExpress && distinctSellerIds.size <= 1;
+
+  const orderSla = orderSlaService.calculateSlaDeadlines(new Date());
+
+  // ONE ORDER PER SELLER: items from the same seller ship together as a single order; each
+  // different seller gets its own order (own order id, own shipment, tracked separately).
+  // Order ids: <razorpayOrderId> for a single-seller cart, else <razorpayOrderId>-1, -2, ...
+  const sellerGroups: Array<typeof itemResolvedList> = [];
+  for (const r of itemResolvedList) {
+    const g = sellerGroups.find((grp) => grp[0].seller.id === r.seller.id);
+    if (g) g.push(r);
+    else sellerGroups.push([r]);
+  }
 
   let itemIdx = 1;
-  for (const resolved of itemResolvedList) {
-    const { item, name, category, itemPickupPincode, itemCarrier, itemPrice, seller, productId } = resolved;
+  for (const group of sellerGroups) {
+    const first = group[0];
+    const { category, itemPickupPincode, itemCarrier, seller } = first;
+    const name = group.length > 1 ? `${first.name} + ${group.length - 1} more` : first.name;
+    // Order value = sum of unit price × qty of this seller's items.
+    const itemPrice = round2(group.reduce((sum, r) => sum + r.itemPrice * Math.max(1, Number(r.item.qty) || 1), 0));
     const isPrimarySubOrder = itemIdx === 1;
 
     const itemOrderId =
-      rawItems.length > 1 ? `${razorpay_order_id}-${itemIdx}` : razorpay_order_id;
+      sellerGroups.length > 1 ? `${razorpay_order_id}-${itemIdx}` : razorpay_order_id;
 
     try {
+      const normalizedPhone = customer_phone
+        ? String(customer_phone).replace(/\D/g, "").slice(-10) || String(customer_phone).trim()
+        : null;
+
       // 3. Create Order & OrderItem in Prisma DB (PENDING seller packing)
       const createdOrder = await prisma.order.upsert({
         where: { orderNumber: itemOrderId },
         update: {
+          ...(params.userId ? { userId: params.userId } : {}),
+          ...(customer_email ? { customerEmail: customer_email } : {}),
+          ...(normalizedPhone ? { customerPhone: normalizedPhone } : {}),
+          ...(delivery_address ? { shippingAddress: delivery_address } : {}),
+          pincode: destPincode,
           totalAmount: Number(itemPrice),
-          trackingNumber: null,
-          courier: itemCarrier,
-          status: OrderStatus.PENDING,
+          // A replayed payment confirmation must never reset status/tracking of an existing order.
         },
         create: {
           sellerId: seller.id,
+          userId: params.userId || null,
           orderNumber: itemOrderId,
+          // Seller must pack by packDeadline; auto-cancel + full refund after cancellationDeadline.
+          packDeadline: orderSla.packDeadline,
+          cancellationDeadline: orderSla.cancellationDeadline,
           customerName: customer_name || "Cikka Mall Customer",
+          customerEmail: customer_email || null,
+          customerPhone: normalizedPhone,
           customerCity: `${customerCity} (${destPincode})`,
+          pincode: destPincode,
+          shippingAddress: delivery_address || null,
           totalAmount: Number(itemPrice),
           status: OrderStatus.PENDING,
           trackingNumber: null,
           courier: itemCarrier,
           items: {
-            create: [
-              {
-                productId,
-                quantity: item.qty || 1,
-                unitPrice: Number(itemPrice),
-              },
-            ],
+            create: group.map((r) => ({
+              productId: r.productId,
+              quantity: Math.max(1, Number(r.item.qty) || 1),
+              unitPrice: Number(r.itemPrice),
+            })),
           },
         },
         include: { items: true },
@@ -567,16 +618,15 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         `[Prisma DB Order Created] #${itemOrderId} (${name}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
       );
 
-      // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) with Express Split logic
+      // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) 
       const profile = await getSellerSettlementProfile(seller.id, category);
       const breakdown = calculateSettlementBreakdown(
         itemPrice,
         profile.customConfig,
         1,
         {
-          isExpress,
-          isSameBrandExpress,
-          isPrimarySubOrder,
+          // ₹11.79 buyer platform fee: once per cart, carried by the first seller order only.
+          includeCustomerPlatformFee: isPrimarySubOrder,
         }
       );
 
@@ -626,11 +676,6 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
               settlementCycle: profile.settlementCycle,
               grossSales: String(itemPrice),
               netPayable: String(netSellerPayout),
-              isExpress: String(isExpress),
-              isSameBrandExpress: String(isSameBrandExpress),
-              expressDeliveryFee: String(breakdown.expressDeliveryFee || 0),
-              expressSellerShare: String(breakdown.expressSellerShare || 0),
-              expressCikkaShare: String(breakdown.expressCikkaShare || 0),
             },
           });
         } catch (trfErr: any) {
@@ -709,6 +754,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           },
         },
       }).catch(() => { });
+
+      // WhatsApp alert to the seller with Pack Order / Cancel Order buttons (dashboard notice is above).
+      void notifySellerNewOrder(createdOrder.id, { dashboard: false });
 
       processedOrders.push({
         order_number: itemOrderId,
@@ -924,6 +972,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
 
   // Execute full fulfillment pipeline
   const processedOrders = await executeOrderFulfillmentPipeline({
+    userId: req.user?.id,
     razorpay_order_id: order_id,
     razorpay_payment_id: payment_id,
     customer_name,
@@ -936,8 +985,15 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     paidAmountPaise,
     items: items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
-    delivery_option: req.body.delivery_option,
-    is_express: req.body.is_express || req.body.delivery_option === "express",
+  });
+
+  // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
+  const { cashbackUsed } = await redeemMallCashback({
+    userId: req.user?.id,
+    useCashback: req.body.use_cashback === true || req.body.use_cashback === "true",
+    items: items || req.body.cartItems,
+    paidAmountPaise,
+    processedOrders,
   });
 
   const totalRupees = paidAmountPaise !== undefined
@@ -945,10 +1001,9 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
   const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
-  const expressFee = Boolean(req.body.is_express || req.body.delivery_option === "express") ? 50 : 0;
   const fallbackProductGsv = explicitSubtotal > 0
     ? explicitSubtotal
-    : (totalRupees > 11.79 + expressFee ? Math.round((totalRupees - 11.79 - expressFee) * 100) / 100 : totalRupees);
+    : (totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees);
   const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
@@ -958,8 +1013,8 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
           ? explicitSubtotal
           : (p?.itemsTotal ?? p?.subtotal) !== undefined
             ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-            : (rawOrderTotal > 11.79 + expressFee
-              ? Math.round((rawOrderTotal - 11.79 - expressFee) * 100) / 100
+            : (rawOrderTotal > 11.79
+              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
               : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
@@ -983,6 +1038,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     order_id,
     razorpay_signature: signature,
     message: "Bank 3DS OTP verified successfully! Order placed and fulfillment initiated.",
+    cashback_used: cashbackUsed,
     cashback_earned: mallRewards.cashbackEarned,
     ci_points_earned: mallRewards.ciPointsEarned,
     is_special_seller: mallRewards.isSpecialSeller,
