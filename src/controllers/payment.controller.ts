@@ -266,7 +266,6 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     originPincode: req.body.originPincode,
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
-    userId: (req as any).user?.id,
   });
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
@@ -425,8 +424,6 @@ export interface OrderFulfillmentParams {
   originPincode?: string;
   delivery_option?: "standard" | "express";
   is_express?: boolean;
-  /** Logged-in buyer — links the orders to their account (My Orders, address edits). */
-  userId?: string;
 }
 
 /**
@@ -1001,7 +998,6 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     carrier_name: req.body.carrier_name,
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
-    userId: (req as any).user?.id,
   });
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
