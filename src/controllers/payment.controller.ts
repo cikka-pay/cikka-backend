@@ -250,6 +250,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     originPincode: req.body.originPincode,
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
+    userId: (req as any).user?.id,
   });
 
   // Calculate earned Rewards for Cikka Mall Purchase (Cashback & CI Points) from the paid amount
@@ -398,6 +399,8 @@ export interface OrderFulfillmentParams {
   originPincode?: string;
   delivery_option?: "standard" | "express";
   is_express?: boolean;
+  /** Logged-in buyer — links the orders to their account (My Orders, address edits). */
+  userId?: string;
 }
 
 /**
@@ -553,6 +556,12 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           orderNumber: itemOrderId,
           customerName: customer_name || "Cikka Mall Customer",
           customerCity: `${customerCity} (${destPincode})`,
+          // Previously dropped: the courier label fell back to just "City (pincode)".
+          ...(params.userId ? { userId: params.userId } : {}),
+          shippingAddress: delivery_address ? String(delivery_address).slice(0, 1000) : null,
+          pincode: params.pincode ? String(params.pincode).replace(/\D/g, "").slice(0, 6) : null,
+          customerPhone: customer_phone ? String(customer_phone).replace(/\D/g, "").slice(-10) : null,
+          customerEmail: customer_email ? String(customer_email).slice(0, 200) : null,
           totalAmount: Number(itemPrice),
           status: OrderStatus.PENDING,
           trackingNumber: null,
@@ -945,6 +954,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     carrier_name: req.body.carrier_name,
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
+    userId: (req as any).user?.id,
   });
 
   const totalRupees = paidAmountPaise !== undefined

@@ -318,15 +318,25 @@ export const signinVerifyOtp = asyncHandler(async (req: Request, res: Response) 
   const { phone: phoneRaw, otp } = req.body;
   const { phone, phoneNumber } = normalizePhone(phoneRaw);
 
+  const onboardingLoginSelect = {
+    select: {
+      businessName: true,
+      logoUrl: true,
+      signatoryName: true,
+      merchantAgreementAccepted: true,
+      digitalSignature: true,
+    },
+  } as const;
+
   const seller = await prisma.seller.findUnique({
     where: { phone },
-    include: { onboarding: true },
+    include: { onboarding: onboardingLoginSelect },
   });
   const teamMembers = await prisma.teamMember.findMany({
     where: { phone, status: "ACTIVE" },
     include: {
       seller: {
-        include: { onboarding: true },
+        include: { onboarding: onboardingLoginSelect },
       },
     },
   });
@@ -422,6 +432,11 @@ export const signinVerifyOtp = asyncHandler(async (req: Request, res: Response) 
   const primaryAccount =
     accounts.find((a) => a.isOwner && a.onboardingStatus === "VERIFIED") ||
     accounts[0];
+
+  if (!primaryAccount) {
+    res.status(404).json({ success: false, error: AUTH_ERRORS.USER_NOT_FOUND });
+    return;
+  }
 
   const token = signToken(primaryAccount.sellerId, undefined, primaryAccount.teamMemberId);
 

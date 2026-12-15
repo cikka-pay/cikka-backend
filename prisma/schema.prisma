@@ -1522,3 +1522,20 @@ model RewardConfigAudit {
   @@index([createdAt])
   @@map("reward_config_audit")
 }
+
+/// History of customer delivery-address changes (made before the seller packs the order).
+/// One row per order per change; `checkoutRef` groups the orders changed together from one checkout.
+model OrderAddressChange {
+  id              String   @id @default(uuid())
+  orderId         String
+  orderNumber     String
+  checkoutRef     String
+  userId          String
+  oldAddress      Json
+  newAddress      Json
+  createdAt       DateTime @default(now())
+
+  @@index([orderId])
+  @@index([userId, createdAt])
+  @@map("order_address_changes")
+}

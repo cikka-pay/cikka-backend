@@ -543,6 +543,8 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         unitPrice: Number(it.unitPrice),
       })),
       canCancel: isPending || isPacked,
+      // Address can change only before the seller packs (no AWB yet). Server re-checks the whole checkout.
+      canEditAddress: isAddressEditable(o),
     };
   });
 
@@ -639,5 +641,184 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
     success: true,
     message: "Order cancelled successfully",
     order: updated,
+  });
+});
+
+// ─── Customer delivery-address change (before the seller packs) ─────────────────
+
+/** Max address changes per order. */
+export const MAX_ADDRESS_CHANGES_PER_ORDER = 2;
+
+/**
+ * Orders from one checkout share the Razorpay order id: "order_X" (single item) or
+ * "order_X-1", "order_X-2"… (one per item/seller). Other order sources stand alone.
+ */
+export function checkoutRefOf(orderNumber: string): string {
+  return /^order_[A-Za-z0-9]+-\d+$/.test(orderNumber) ? orderNumber.replace(/-\d+$/, "") : orderNumber;
+}
+
+/** An order's address can change only while it's PENDING and no courier is booked (no AWB). */
+export function isAddressEditable(o: { status: OrderStatus; trackingNumber: string | null }): boolean {
+  return o.status === OrderStatus.PENDING && !o.trackingNumber;
+}
+
+const addressInput = (body: any) => {
+  const s = (v: unknown, max: number) => String(v ?? "").trim().replace(/\s+/g, " ").slice(0, max);
+  const a = {
+    name: s(body?.name, 100),
+    phone: String(body?.phone ?? "").replace(/\D/g, "").slice(-10),
+    line: s(body?.line ?? body?.addressLine ?? body?.address, 300),
+    landmark: s(body?.landmark, 120),
+    city: s(body?.city, 80),
+    state: s(body?.state, 80),
+    pincode: String(body?.pincode ?? "").replace(/\D/g, ""),
+  };
+  const errors: string[] = [];
+  if (a.name.length < 2) errors.push("Enter the recipient's name");
+  if (!/^[6-9]\d{9}$/.test(a.phone)) errors.push("Enter a valid 10-digit mobile number");
+  if (a.line.length < 5) errors.push("Enter the full address (house, street, area)");
+  if (a.city.length < 2) errors.push("Enter the city");
+  if (a.state.length < 2) errors.push("Enter the state");
+  if (!/^[1-9]\d{5}$/.test(a.pincode)) errors.push("Enter a valid 6-digit pincode");
+  return { a, errors };
+};
+
+const formatAddress = (a: { line: string; landmark: string; city: string; state: string; pincode: string }) =>
+  [a.line, a.landmark && `Near ${a.landmark}`, a.city, `${a.state} - ${a.pincode}`].filter(Boolean).join(", ");
+
+/**
+ * PATCH /api/user-orders/:id/shipping-address
+ * Changes the delivery address of this order AND every other order from the same checkout.
+ * Allowed only while every one of them is still PENDING with no courier booked; once the seller
+ * packs (AWB + label generated) the user must contact support instead.
+ */
+export const updateUserOrderAddress = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+
+  const { a, errors } = addressInput(req.body);
+  if (errors.length) {
+    res.status(400).json({ success: false, error: errors[0], errors });
+    return;
+  }
+
+  const order = await prisma.order.findFirst({
+    where: { OR: [{ id: req.params.id }, { orderNumber: req.params.id }], userId },
+  });
+  if (!order) {
+    res.status(404).json({ success: false, error: "Order not found" });
+    return;
+  }
+
+  const checkoutRef = checkoutRefOf(order.orderNumber);
+  const group = await prisma.order.findMany({
+    where: {
+      userId,
+      status: { not: OrderStatus.CANCELLED },
+      OR: [{ orderNumber: checkoutRef }, { orderNumber: { startsWith: `${checkoutRef}-` } }],
+    },
+  });
+  const orders = group.length ? group : [order];
+
+  const locked = orders.filter((o) => !isAddressEditable(o));
+  if (locked.length) {
+    res.status(409).json({
+      success: false,
+      code: "ALREADY_PACKED",
+      error: "This order has already been packed by the seller, so the address can't be changed in the app. Please contact support.",
+      orders: locked.map((o) => o.orderNumber),
+    });
+    return;
+  }
+
+  const changesSoFar = await prisma.orderAddressChange.count({ where: { orderId: order.id } });
+  if (changesSoFar >= MAX_ADDRESS_CHANGES_PER_ORDER) {
+    res.status(429).json({
+      success: false,
+      code: "LIMIT_REACHED",
+      error: `You can change the delivery address only ${MAX_ADDRESS_CHANGES_PER_ORDER} times per order. Please contact support.`,
+    });
+    return;
+  }
+
+  // Shipway must be able to deliver to the new pincode.
+  const svc = await shipwayService.checkPincodeServiceable(a.pincode);
+  if (svc.status !== "success") {
+    res.status(503).json({ success: false, error: "Couldn't verify delivery to this pincode right now. Please try again." });
+    return;
+  }
+  const list = Array.isArray(svc.serviceability) ? svc.serviceability : [];
+  const deliverable = list.some((c: any) => c && c.serviceable !== false && c.prepaid !== false);
+  if (!deliverable) {
+    res.status(400).json({ success: false, code: "NOT_SERVICEABLE", error: `Sorry, we can't deliver to pincode ${a.pincode} yet.` });
+    return;
+  }
+
+  const shippingAddress = formatAddress(a);
+  const newAddress = { ...a, shippingAddress };
+  try {
+    await prisma.$transaction(async (tx) => {
+      for (const o of orders) {
+        // Conditional update: fails if the seller packed it in the meantime.
+        const { count } = await tx.order.updateMany({
+          where: { id: o.id, userId, status: OrderStatus.PENDING, trackingNumber: null },
+          data: {
+            shippingAddress,
+            pincode: a.pincode,
+            customerCity: `${a.city} (${a.pincode})`,
+            customerName: a.name,
+            customerPhone: a.phone,
+          },
+        });
+        if (count === 0) throw new Error("ALREADY_PACKED");
+        await tx.orderAddressChange.create({
+          data: {
+            orderId: o.id,
+            orderNumber: o.orderNumber,
+            checkoutRef,
+            userId,
+            oldAddress: {
+              name: o.customerName,
+              phone: o.customerPhone,
+              shippingAddress: o.shippingAddress,
+              pincode: o.pincode,
+              customerCity: o.customerCity,
+            },
+            newAddress,
+          },
+        });
+      }
+    });
+  } catch (err: any) {
+    if (err?.message === "ALREADY_PACKED") {
+      res.status(409).json({
+        success: false,
+        code: "ALREADY_PACKED",
+        error: "The seller just packed this order, so the address can't be changed in the app. Please contact support.",
+      });
+      return;
+    }
+    throw err;
+  }
+
+  await createUserNotificationSafely({
+    userId,
+    category: "orders",
+    title: "Delivery address updated",
+    body: `Your order${orders.length > 1 ? "s" : ""} will be delivered to ${a.city} - ${a.pincode}.`,
+    screen: "orders",
+    actionLabel: "View Order",
+    metadata: { type: "ORDER_ADDRESS_CHANGED", orderNumber: order.orderNumber, orderNumbers: orders.map((o) => o.orderNumber) },
+  }).catch(() => {});
+
+  res.json({
+    success: true,
+    shippingAddress,
+    pincode: a.pincode,
+    updatedOrders: orders.map((o) => o.orderNumber),
+    changesLeft: Math.max(0, MAX_ADDRESS_CHANGES_PER_ORDER - changesSoFar - 1),
   });
 });
