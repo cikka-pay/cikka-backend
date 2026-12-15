@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { cancelUserOrder, listUserOrders } from "../controllers/orders.controller";
+import { cancelUserOrder, listUserOrders, updateUserOrderAddress } from "../controllers/orders.controller";
 import { requireUserAuth } from "../middleware/auth.middleware";
 
 /**
@@ -15,5 +15,6 @@ router.get("/", listUserOrders);
 router.get("/user", listUserOrders);
 router.get("/my-orders", listUserOrders);
 router.post("/:id/cancel", cancelUserOrder);
+router.patch("/:id/shipping-address", updateUserOrderAddress);
 
 export default router;

@@ -264,6 +264,8 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     items: req.body.items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
     originPincode: req.body.originPincode,
+    delivery_option: req.body.delivery_option,
+    is_express: req.body.is_express || req.body.delivery_option === "express",
   });
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
@@ -420,6 +422,8 @@ export interface OrderFulfillmentParams {
   items?: any[];
   carrier_name?: string;
   originPincode?: string;
+  delivery_option?: "standard" | "express";
+  is_express?: boolean;
 }
 
 /**
@@ -605,7 +609,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           customerPhone: normalizedPhone,
           customerCity: `${customerCity} (${destPincode})`,
           pincode: destPincode,
-          shippingAddress: delivery_address || null,
+          shippingAddress: delivery_address ? String(delivery_address).slice(0, 1000) : null,
           totalAmount: Number(itemPrice),
           status: OrderStatus.PENDING,
           trackingNumber: null,
@@ -1010,6 +1014,8 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     paidAmountPaise,
     items: items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
+    delivery_option: req.body.delivery_option,
+    is_express: req.body.is_express || req.body.delivery_option === "express",
   });
   void amount; // client amount is never used
 

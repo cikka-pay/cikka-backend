@@ -6,6 +6,7 @@
  */
 
 import { Request, Response } from "express";
+import { lockProtectedOrdersAfterRedemption } from "../services/orderRewardLock.service";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 import { walletService } from "../services/wallet.service";
@@ -223,17 +224,30 @@ export const withdrawFunds = asyncHandler(async (req: Request, res: Response) =>
 
   const parse = WithdrawSchema.safeParse(req.body);
   if (!parse.success) {
-    res.status(400).json({ success: false, error: parse.error.flatten() });
+    const first = parse.error.issues[0];
+    res.status(400).json({
+      success: false,
+      error: first?.path?.[0] === "idempotency_key"
+        ? "Please update the app to withdraw."
+        : `Invalid withdrawal request${first?.message ? `: ${first.message}` : ""}`,
+      details: parse.error.flatten(),
+    });
     return;
   }
 
   const { type, amount, description, idempotency_key } = parse.data;
 
-  // Safeguard limits
-  if (type === "cashback" && amount > 25000) {
-    res.status(400).json({ success: false, error: "Maximum single withdrawal limit for cashback is ₹25,000" });
+  // Cashback is not withdrawable as cash: it's used as a discount at Cikka Mall checkout.
+  if (type === "cashback") {
+    res.status(400).json({
+      success: false,
+      code: "CASHBACK_NOT_WITHDRAWABLE",
+      error: "Cashback can't be withdrawn as cash. Use it as a discount at checkout.",
+    });
     return;
   }
+
+  // Safeguard limits
   if (type === "points" && amount > 100000) {
     res.status(400).json({ success: false, error: "Maximum single withdrawal limit for CI Points is 100,000 pts" });
     return;
@@ -242,25 +256,6 @@ export const withdrawFunds = asyncHandler(async (req: Request, res: Response) =>
   const idem = `WITHDRAW:${userId}:${idempotency_key}`;
 
   try {
-    if (type === "cashback") {
-      const amountPaise = Math.round(amount * 100);
-      const result = await walletService.debitCash(
-        userId,
-        amountPaise,
-        WalletTxType.CASHBACK_REDEEM,
-        {
-          idempotencyKey: idem,
-          description: formatCustomerLedgerDescription(description, WalletTxType.CASHBACK_REDEEM) || "Cashback Withdrawal",
-        }
-      );
-      res.status(200).json({
-        success: true,
-        type: "cashback",
-        withdrawn_rupees: amount,
-        balance_after_cash_rupees: result.balanceAfterPaise / 100,
-        balance_after_points: result.balanceAfterPoints,
-      });
-    } else {
       const points = Math.round(amount);
       const result = await walletService.debitPoints(
         userId,
@@ -271,14 +266,20 @@ export const withdrawFunds = asyncHandler(async (req: Request, res: Response) =>
           description: formatCustomerLedgerDescription(description, WalletTxType.REDEEM_REWARD) || "CI Points Redemption",
         }
       );
+      // Early redemption locks Return & Cancellation on orders still in transit / return window
+      // (the Wallet's caution sheet warns about this before confirming). Never blocks the redemption.
+      const lockedOrders = await lockProtectedOrdersAfterRedemption(userId).catch((e) => {
+        console.warn(`[Withdraw] reward lock failed for ${userId}:`, e?.message || e);
+        return [] as string[];
+      });
       res.status(200).json({
         success: true,
         type: "points",
+        locked_orders: lockedOrders,
         withdrawn_points: points,
         balance_after_points: result.balanceAfterPoints,
         balance_after_cash_rupees: result.balanceAfterPaise / 100,
       });
-    }
   } catch (err: any) {
     res.status(422).json({
       success: false,

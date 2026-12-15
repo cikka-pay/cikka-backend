@@ -419,6 +419,9 @@ model Order {
   whatsappActionTaken  String?
   packDeadline         DateTime?
   cancellationDeadline DateTime?
+  /// Set when the buyer redeemed CI Points while this order was in transit / in its return window.
+  /// Locks Return & Cancellation for this order (Replacement/Exchange stays available).
+  rewardLockedAt       DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1599,4 +1602,21 @@ model RewardHold {
   @@unique([userId, sessionId])
   @@index([userId, status])
   @@map("reward_holds")
+}
+
+/// History of customer delivery-address changes (made before the seller packs the order).
+/// One row per order per change; `checkoutRef` groups the orders changed together from one checkout.
+model OrderAddressChange {
+  id              String   @id @default(uuid())
+  orderId         String
+  orderNumber     String
+  checkoutRef     String
+  userId          String
+  oldAddress      Json
+  newAddress      Json
+  createdAt       DateTime @default(now())
+
+  @@index([orderId])
+  @@index([userId, createdAt])
+  @@map("order_address_changes")
 }
