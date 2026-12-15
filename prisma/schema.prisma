@@ -409,6 +409,9 @@ model Order {
   whatsappActionTaken  String?
   packDeadline         DateTime?
   cancellationDeadline DateTime?
+  /// Set when the buyer redeemed CI Points while this order was in transit / in its return window.
+  /// Locks Return & Cancellation for this order (Replacement/Exchange stays available).
+  rewardLockedAt       DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

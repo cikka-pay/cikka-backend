@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { prisma } from "../config/prisma";
 import { NotificationType, OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
@@ -579,7 +580,9 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         quantity: it.quantity,
         unitPrice: Number(it.unitPrice),
       })),
-      canCancel: isPending || isPacked,
+      canCancel: (isPending || isPacked) && !o.rewardLockedAt,
+      // Return & cancellation locked after an early CI Points redemption (server-side record).
+      rewardWithdrawn: Boolean(o.rewardLockedAt),
       // Address can change only before the seller packs (no AWB yet). Server re-checks the whole checkout.
       canEditAddress: isAddressEditable(o),
     };
@@ -830,6 +833,12 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
             ? "This order has already been dispatched and can no longer be cancelled. You can refuse delivery at the doorstep, or request a return within 7 days of delivery."
             : `Order cannot be cancelled in status ${order.status}`,
       });
+      return;
+    }
+
+    // CI Points were redeemed early while this order was protected → cancellation locked.
+    if (order.rewardLockedAt) {
+      res.status(403).json({ success: false, ...REWARD_LOCKED_ERROR });
       return;
     }
 

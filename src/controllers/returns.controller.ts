@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
@@ -299,6 +300,12 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
   }
   if (authUserPhone && order.user?.phone && order.user.phone !== authUserPhone && (!order.userId || order.userId !== authUserId)) {
     res.status(403).json({ error: "Unauthorized: You can only return your own orders" });
+    return;
+  }
+
+  // CI Points were redeemed early while this order was protected → Return/Cancellation locked.
+  if ((order as any).rewardLockedAt) {
+    res.status(403).json(REWARD_LOCKED_ERROR);
     return;
   }
 
