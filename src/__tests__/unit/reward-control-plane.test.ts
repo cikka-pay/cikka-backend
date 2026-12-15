@@ -52,13 +52,82 @@ describe("reward config v1 parity with legacy hard-coded logic", () => {
     }
   });
 
-  it("pay cashback, points & tier identical for every amount", () => {
+  // Cikka Pay (credit card AND utility) intentionally moved to the official 11-slab table.
+  it("utility bills use the same official table as credit cards", () => {
     for (const a of amounts) {
-      for (const cat of ["credit_card", "utility"] as const) {
-        const r = calcPayRewards(DEFAULT_REWARD_CONFIG, a, cat);
-        const l = legacyPay(a);
-        expect([a, r.cashbackEarned, r.ciPointsEarned, r.tier]).toEqual([a, l.cashback, l.points, l.tier]);
-      }
+      const u = calcPayRewards(DEFAULT_REWARD_CONFIG, a, "utility");
+      const c = calcPayRewards(DEFAULT_REWARD_CONFIG, a, "credit_card");
+      expect([a, u.cashbackEarned, u.ciPointsEarned]).toEqual([a, c.cashbackEarned, c.ciPointsEarned]);
+    }
+    const bill = calcPayRewards(DEFAULT_REWARD_CONFIG, 8211, "utility");
+    expect([bill.cashbackEarned, bill.ciPointsEarned]).toEqual([14, 151]);
+  });
+});
+
+describe("Cikka Pay credit card official table (scale mode)", () => {
+  const cc = (a: number) => {
+    const r = calcPayRewards(DEFAULT_REWARD_CONFIG, a, "credit_card");
+    return [r.cashbackEarned, r.ciPointsEarned];
+  };
+  it("matches the table at every slab start and end", () => {
+    const expected: Array<[number, number, number]> = [
+      [1, 0, 15], [10, 0, 15],
+      [11, 2, 15], [50, 5, 15],
+      [51, 5, 20], [100, 6, 20],
+      [101, 6, 45], [1000, 8, 55],
+      [1001, 10, 60], [5000, 11, 75],
+      [5001, 12, 100], [10000, 15, 180],
+      [10001, 16, 180], [25000, 18, 240],
+      [25001, 19, 240], [50000, 22, 310],
+      [50001, 23, 310], [75000, 30, 330],
+      [75001, 31, 330], [100000, 32, 360],
+      [100001, 33, 360], [200000, 34, 410], [1000000, 34, 410],
+    ];
+    for (const [a, cb, pts] of expected) expect([a, ...cc(a)]).toEqual([a, cb, pts]);
+  });
+  it("scales with the amount inside a slab (₹5,667 → ₹12 + 111 points)", () => {
+    expect(cc(5667)).toEqual([12, 111]);
+  });
+  it("paise amounts between slabs still get a slab", () => {
+    expect(cc(10.5)).toEqual([2, 15]);
+    expect(cc(100.5)).toEqual([6, 45]);
+  });
+  it("never decreases as the bill grows", () => {
+    let prev = [0, 0];
+    for (let a = 1; a <= 300000; a += a < 1000 ? 1 : 97) {
+      const cur = cc(a);
+      expect(cur[0]).toBeGreaterThanOrEqual(prev[0]);
+      expect(cur[1]).toBeGreaterThanOrEqual(prev[1]);
+      prev = cur;
+    }
+  });
+  it("a scale-mode slab without a points range is rejected", () => {
+    const bad = JSON.parse(JSON.stringify(DEFAULT_REWARD_CONFIG));
+    delete bad.pay.creditCard.slabs[3].ciPointsMax;
+    const v = validateRewardConfig(bad);
+    expect(v.ok).toBe(false);
+  });
+  it("older configs without the new fields stay valid and keep the legacy rule", () => {
+    const old = JSON.parse(JSON.stringify(DEFAULT_REWARD_CONFIG));
+    // A pre-table channel: the original 7 Cikka Pay slabs, no slabMode, no points ranges.
+    old.pay.creditCard = {
+      enabled: true, minAmount: 1, ciPointsPerRupeePaid: 0.1,
+      slabs: [
+        { min: 0, max: 99.99, cashbackMin: 2, cashbackMax: 2, cashbackDefault: 2 },
+        { min: 100, max: 500, cashbackMin: 4, cashbackMax: 6, cashbackDefault: 5 },
+        { min: 500.01, max: 3500, cashbackMin: 10, cashbackMax: 11, cashbackDefault: 10 },
+        { min: 3500.01, max: 10000, cashbackMin: 15, cashbackMax: 16, cashbackDefault: 15 },
+        { min: 10000.01, max: 50000, cashbackMin: 17, cashbackMax: 18, cashbackDefault: 17 },
+        { min: 50000.01, max: 100000, cashbackMin: 19, cashbackMax: 20, cashbackDefault: 19 },
+        { min: 100000.01, max: null, cashbackMin: 22, cashbackMax: 22, cashbackDefault: 22 },
+      ],
+    };
+    const v = validateRewardConfig(old);
+    expect(v.ok).toBe(true);
+    for (const amt of [5, 99, 500, 5667, 49611, 250000]) {
+      const r = calcPayRewards(old, amt, "credit_card");
+      const l = legacyPay(amt);
+      expect([amt, r.cashbackEarned, r.ciPointsEarned]).toEqual([amt, l.cashback, l.points]);
     }
   });
 });

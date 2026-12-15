@@ -320,8 +320,11 @@ export async function createUserNotificationSafely(
   try {
     const prefs = await getUserNotificationPreferences(input.userId);
     const metaType = String(input.metadata?.type || "").toUpperCase();
-    const isCampaign = Boolean(input.metadata?.isCampaign);
-    if (input.category === "bills" && metaType === "BILL_DUE" && !prefs.billReminders) {
+    // "Deals & Drops" toggle: Cikka Mall deals, offers & voucher drops (promotional campaigns).
+    const isCampaign = Boolean(input.metadata?.isCampaign) || metaType === "MALL_OFFER";
+    // "Bill & BBPS Updates" toggle: every bills-category update (due reminders, payment
+    // receipts, BBPS settlement status) — matches what the toggle promises in the app.
+    if (input.category === "bills" && !prefs.billReminders) {
       return null;
     }
     if (input.category === "orders" && !prefs.mallUpdates) {
