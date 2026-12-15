@@ -8,7 +8,7 @@ import {
   isGenericCarrierDisplayLabel,
   shipwayService,
 } from "../services/shipway.service";
-import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
+import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { razorpayService } from "../services/razorpay.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
@@ -295,7 +295,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
 
   // When seller packs or dispatches the order, request REAL carrier allocation & label from Shipway
   if ((status === "PACKED" || status === "SHIPPED") && !assignedAwb) {
-    const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
+    const sellerWh = await ensureOrderShipwayWarehouse(order).catch(() => null);
     const fromPincode = sellerWh?.pickupPincode || (order.seller?.onboarding?.pickupAddress as any)?.pincode || "";
     const toPincode = order.pincode || "";
     const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
@@ -598,7 +598,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
  * If the seller already packed the order, it is booked in Shipway: cancel it there first.
  * ok=false means Shipway refused (courier already picked it up) and the order must NOT be cancelled.
  */
-async function cancelInShipwayIfBooked(order: { orderNumber: string; status: OrderStatus; trackingNumber: string | null; shipwayOrderId: string | null }) {
+export async function cancelInShipwayIfBooked(order: { orderNumber: string; status: OrderStatus; trackingNumber: string | null; shipwayOrderId: string | null }) {
   const booked = order.status === OrderStatus.PACKED || Boolean(order.trackingNumber) || Boolean(order.shipwayOrderId);
   if (!booked) return { ok: true, message: "Not booked in Shipway" };
   return shipwayService.cancelOrder({ orderNumber: order.orderNumber, awb: order.trackingNumber });

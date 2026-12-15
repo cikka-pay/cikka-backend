@@ -62,6 +62,22 @@ export class RewardsCalcService {
   static readonly CI_POINTS_PER_RUPEE = 6;
   static readonly COUPON_CI_POINTS_PER_RUPEE = 6;
 
+  /** Seller commission used for C-Cart pricing: Special 42%, Normal 22%. */
+  static readonly NORMAL_SELLER_COMMISSION = 0.22;
+  static readonly SPECIAL_SELLER_COMMISSION = 0.42;
+
+  /**
+   * C-Cart: CI Points to redeem one unit of a Cikka Mall product worth `rupees`:
+   * ceil(6 × (1 − commission) × value) → 4.68 pts/₹ (Normal), 3.48 pts/₹ (Special).
+   * Same formula as the app (src/constants/rewards.ts calculateRewardProductPoints).
+   */
+  static calculateSellerProductPointsRequired(rupees: number, isSpecialSeller: boolean): number {
+    const v = Math.max(0, Number(rupees) || 0);
+    const c = isSpecialSeller ? RewardsCalcService.SPECIAL_SELLER_COMMISSION : RewardsCalcService.NORMAL_SELLER_COMMISSION;
+    const raw = RewardsCalcService.CI_POINTS_PER_RUPEE * (1 - c) * v;
+    return Math.ceil(Math.round(raw * 100) / 100);
+  }
+
   /** CI Points needed to redeem an item/coupon worth `rupees` (₹100 → 600 pts). */
   static calculateCouponPointsRequired(rupees: number): number {
     const r = Math.max(0, Number(rupees) || 0);

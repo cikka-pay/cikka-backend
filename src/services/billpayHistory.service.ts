@@ -27,6 +27,8 @@ export interface BillpayHistoryItem {
   disputeStatus: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Reward decided for this payment (null until the success webhook is processed). */
+  reward: { tier: string; cashback: number; ciPoints: number; showPopup: boolean } | null;
 }
 
 function money(v: BbpsTransaction["billAmount"]): string | null {
@@ -53,6 +55,15 @@ export function toBillpayHistoryItem(tx: BbpsTransaction): BillpayHistoryItem {
     disputeStatus: tx.disputeStatus,
     createdAt: tx.createdAt.toISOString(),
     updatedAt: tx.updatedAt.toISOString(),
+    reward: tx.rewardTier
+      ? {
+          tier: tx.rewardTier,
+          cashback: Number(((tx.rewardCashbackPaise ?? 0) / 100).toFixed(2)),
+          ciPoints: tx.rewardPoints ?? 0,
+          // 4th+ payment / over the ≤ ₹50 limit: receipt only, no rewards popup.
+          showPopup: (tx.rewardPoints ?? 0) > 0 || (tx.rewardCashbackPaise ?? 0) > 0,
+        }
+      : null,
   };
 }
 

@@ -6,7 +6,7 @@
  *    - Orders placed before 18:00 IST -> Deadline is 12:00 PM IST on the next calendar day.
  *    - Orders placed at or after 18:00 IST -> Deadline is 12:00 PM IST 2 days later.
  * 2. Cancellation Deadline:
- *    - Exactly 48 hours (2 days) after the Pack Deadline at 12:00 PM IST.
+ *    - Exactly 48 hours (2 days) after the order was placed.
  *    - If order remains unfulfilled by this timestamp, it is automatically cancelled,
  *      penalizing the seller's performance score.
  */
@@ -55,8 +55,8 @@ export const orderSlaService = {
     // Create base UTC timestamp for midnight IST of the target day, then add 12 hours - 5.5 hours
     const packTargetDate = new Date(Date.UTC(year, month, date + daysToAddForPack, 6, 30, 0, 0));
 
-    // Cancellation deadline is 2 days (48 hours) after packTargetDate
-    const cancelTargetDate = new Date(packTargetDate.getTime() + 2 * 24 * 60 * 60 * 1000);
+    // Auto-cancel deadline: 2 days (48 hours) after the order was placed.
+    const cancelTargetDate = new Date(createdAt.getTime() + 2 * 24 * 60 * 60 * 1000);
 
     return {
       packDeadline: packTargetDate,
@@ -89,7 +89,10 @@ export const orderSlaService = {
     const month = MONTH_NAMES[istDate.getUTCMonth()];
     const year = istDate.getUTCFullYear();
 
-    return `${month} ${day}, ${year}, at 12:00 PM`;
+    const h24 = istDate.getUTCHours();
+    const mins = String(istDate.getUTCMinutes()).padStart(2, "0");
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${month} ${day}, ${year}, at ${h12}:${mins} ${h24 < 12 ? "AM" : "PM"}`;
   },
 };
 

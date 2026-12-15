@@ -13,9 +13,9 @@ describe("Meta WhatsApp Cloud API Automation & SLA Calculation Tests", () => {
     expect(sla.packDeadline.toISOString()).toBe("2026-10-31T06:30:00.000Z");
     expect(sla.packDeadlineFormatted).toBe("12:00 PM on October 31, 2026");
 
-    // Cancellation deadline should be 48 hours later: November 2, 2026 at 12:00 PM IST (= 06:30 UTC)
-    expect(sla.cancellationDeadline.toISOString()).toBe("2026-11-02T06:30:00.000Z");
-    expect(sla.cancellationDeadlineFormatted).toBe("November 2, 2026, at 12:00 PM");
+    // Auto-cancel deadline = order time + 48h: November 1, 2026 at 2:00 PM IST
+    expect(sla.cancellationDeadline.toISOString()).toBe("2026-11-01T08:30:00.000Z");
+    expect(sla.cancellationDeadlineFormatted).toBe("November 1, 2026, at 2:00 PM");
   });
 
   it("should calculate correct deadlines for orders placed after 18:00 IST (adds +1 buffer day)", () => {
@@ -28,9 +28,9 @@ describe("Meta WhatsApp Cloud API Automation & SLA Calculation Tests", () => {
     expect(sla.packDeadline.toISOString()).toBe("2026-11-01T06:30:00.000Z");
     expect(sla.packDeadlineFormatted).toBe("12:00 PM on November 1, 2026");
 
-    // Cancellation deadline should be 48 hours later: November 3, 2026 at 12:00 PM IST (= 06:30 UTC)
-    expect(sla.cancellationDeadline.toISOString()).toBe("2026-11-03T06:30:00.000Z");
-    expect(sla.cancellationDeadlineFormatted).toBe("November 3, 2026, at 12:00 PM");
+    // Auto-cancel deadline = order time + 48h: November 1, 2026 at 8:00 PM IST
+    expect(sla.cancellationDeadline.toISOString()).toBe("2026-11-01T14:30:00.000Z");
+    expect(sla.cancellationDeadlineFormatted).toBe("November 1, 2026, at 8:00 PM");
   });
 
   it("should dispatch [URGENT] Meta WhatsApp order alert cleanly in mock/stub mode", async () => {

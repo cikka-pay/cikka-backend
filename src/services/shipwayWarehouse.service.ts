@@ -130,6 +130,65 @@ export async function ensureSellerShipwayWarehouse(sellerId: string): Promise<Re
   };
 }
 
+/**
+ * Pickup warehouse for an order: the SKU's own pickup warehouse when the seller set one,
+ * otherwise the seller's registered pickup address. The Shipway warehouse id is cached on the product.
+ */
+export async function ensureOrderShipwayWarehouse(order: { id: string; sellerId: string }): Promise<ResolvedSellerWarehouse> {
+  const item = await prisma.orderItem
+    .findFirst({ where: { orderId: order.id }, select: { product: { select: { id: true, pickupAddress: true } } } })
+    .catch(() => null);
+  const product = item?.product;
+  const pickup = (product?.pickupAddress as Record<string, any> | null) || null;
+  if (!product || !pickup?.pincode) return ensureSellerShipwayWarehouse(order.sellerId);
+
+  const pickupPincode = String(pickup.pincode).replace(/\D/g, "").slice(0, 6);
+  const pickupCity = String(pickup.city || "").trim();
+  const pickupState = String(pickup.state || "").trim() || inferIndianStateFromPincode(pickupPincode, pickupCity);
+  const pickupAddressLine = String(pickup.line1 || "").trim();
+  const base = { pickupPincode, pickupCity, pickupState, pickupAddressLine };
+
+  if (pickup.shipwayWarehouseId && pickup.shipwayWarehousePincode === pickupPincode) {
+    return { ...base, warehouseId: String(pickup.shipwayWarehouseId) };
+  }
+
+  const seller = await prisma.seller.findUnique({ where: { id: order.sellerId }, include: { onboarding: true } });
+  let warehouseId: string | undefined;
+  try {
+    const existing = await shipwayService.getWarehouses();
+    const match = (existing.warehouses || []).find((w: any) => {
+      const wPin = String(w.pincode || w.pin_code || w.zipcode || "").trim();
+      const wAddr = String(w.address || w.address_1 || "").toLowerCase();
+      return wPin === pickupPincode && wAddr.includes(pickupAddressLine.toLowerCase().slice(0, 10));
+    });
+    if (match?.warehouse_id || match?.id) warehouseId = String(match.warehouse_id || match.id);
+  } catch {
+    // fall through to create
+  }
+  if (!warehouseId) {
+    const created = await shipwayService.createWarehouse({
+      name: `${seller?.businessName || "Cikka Seller"} - ${pickupCity || pickupPincode}`,
+      contactName: seller?.onboarding?.signatoryName || seller?.businessName || "Seller",
+      phone: seller?.phone || "",
+      email: seller?.email || "",
+      address: pickupAddressLine,
+      city: pickupCity || pickupState || "India",
+      state: pickupState,
+      pincode: pickupPincode,
+    });
+    if (created.status === "success" && created.warehouseId) warehouseId = created.warehouseId;
+  }
+  if (warehouseId) {
+    await prisma.product
+      .update({
+        where: { id: product.id },
+        data: { pickupAddress: { ...pickup, shipwayWarehouseId: warehouseId, shipwayWarehousePincode: pickupPincode } },
+      })
+      .catch(() => {});
+  }
+  return { ...base, warehouseId };
+}
+
 export interface ResolvedDeliveryAddress {
   addressId?: string;
   customerName: string;

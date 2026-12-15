@@ -316,7 +316,16 @@ export const updateStep4 = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
   const data = req.body;
 
-  await onboardingService.getOrCreateOnboarding(sellerId);
+  const current = await onboardingService.getOrCreateOnboarding(sellerId);
+
+  // Verified only if this exact account + IFSC passed our own penny drop (/kyb/verify-bank).
+  // The client's bankVerified flag is ignored.
+  const prev = (await prisma.sellerOnboarding.findUnique({ where: { sellerId } }).catch(() => null)) || (current as any);
+  const sameAccount =
+    Boolean(prev?.bankVerified) &&
+    String(prev?.bankAccountNumber || "") === String(data.bankAccountNumber || "") &&
+    String(prev?.bankIfsc || "").toUpperCase() === String(data.bankIfsc || "").toUpperCase();
+  const bankVerified = sameAccount;
 
   const onboarding = await prisma.sellerOnboarding.upsert({
     where: { sellerId },
@@ -325,7 +334,7 @@ export const updateStep4 = asyncHandler(async (req: Request, res: Response) => {
       bankName: data.bankName,
       bankAccountNumber: data.bankAccountNumber,
       bankIfsc: data.bankIfsc,
-      bankVerified: data.bankVerified !== undefined ? Boolean(data.bankVerified) : true,
+      bankVerified,
       completedSteps: 4,
     },
     create: {
@@ -334,7 +343,7 @@ export const updateStep4 = asyncHandler(async (req: Request, res: Response) => {
       bankName: data.bankName,
       bankAccountNumber: data.bankAccountNumber,
       bankIfsc: data.bankIfsc,
-      bankVerified: data.bankVerified !== undefined ? Boolean(data.bankVerified) : true,
+      bankVerified,
       completedSteps: 4,
     },
   });

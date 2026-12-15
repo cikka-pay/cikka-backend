@@ -35,7 +35,7 @@ export interface SaveTokenDTO {
 
 const FAKE_TOKEN_PREFIX_RE = /^token_(hq|hdfc|icici|axis)_/;
 
-function isRealRazorpayToken(tokenId?: string | null): boolean {
+export function isRealRazorpayToken(tokenId?: string | null): tokenId is string {
   return Boolean(tokenId && /^token_/.test(tokenId) && !FAKE_TOKEN_PREFIX_RE.test(tokenId));
 }
 
@@ -328,13 +328,37 @@ export const razorpayTokenService = {
   /**
    * 4. Revoke / Delete Card Token
    */
-  async deleteCardToken(id: string, owner: { userId: string; phone: string | null }) {
+  /**
+   * Remove Card: revokes the card (and any other active record of the same card for this user)
+   * and deletes its real Razorpay token, so it is gone from Cikka Pay and Cikka Mall.
+   */
+  async deleteCardToken(id: string, owner: { userId: string; phone: string | null }, last4?: string) {
     const ownerWhere = owner.phone
       ? { OR: [{ userId: owner.userId }, { userId: null, phone: owner.phone }] }
       : { userId: owner.userId };
-    return prisma.userSavedCard.updateMany({
-      where: { AND: [{ id }, ownerWhere] },
+    const target =
+      (await prisma.userSavedCard.findFirst({ where: { AND: [{ id }, ownerWhere] } })) ||
+      (last4 ? await prisma.userSavedCard.findFirst({ where: { AND: [ownerWhere, { last4, status: "ACTIVE" }] } }) : null);
+    if (!target) return { count: 0, razorpayTokensDeleted: 0, razorpayTokensFailed: 0 };
+
+    const sameCard = await prisma.userSavedCard.findMany({
+      where: { AND: [ownerWhere, { last4: target.last4, status: "ACTIVE" }] },
+    });
+    const rows = [target, ...sameCard.filter((c) => c.id !== target.id)];
+
+    let razorpayTokensDeleted = 0;
+    let razorpayTokensFailed = 0;
+    for (const row of rows) {
+      if (isRealRazorpayToken(row.razorpayTokenId) && row.razorpayCustomerId?.startsWith("cust_")) {
+        const ok = await razorpayService.deleteCustomerToken(row.razorpayCustomerId, row.razorpayTokenId);
+        if (ok) razorpayTokensDeleted++;
+        else razorpayTokensFailed++;
+      }
+    }
+    const res = await prisma.userSavedCard.updateMany({
+      where: { id: { in: rows.map((r) => r.id) } },
       data: { status: "REVOKED" },
     });
+    return { count: res.count, razorpayTokensDeleted, razorpayTokensFailed };
   },
 };

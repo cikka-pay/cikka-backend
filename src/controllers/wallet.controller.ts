@@ -11,6 +11,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { walletService } from "../services/wallet.service";
 import { WalletTxType } from "../generated/prisma/client";
 import { z } from "zod";
+import { getHeldTotals } from "../services/rewardHold.service";
 import { formatCustomerLedgerDescription } from "../utils/ledgerDescription";
 
 const APP_RATING_REWARD_POINTS = 150;
@@ -27,12 +28,13 @@ export const getWalletBalance = asyncHandler(async (req: Request, res: Response)
     return;
   }
 
-  const [balance, ratingRewardEntry] = await Promise.all([
+  const [balance, ratingRewardEntry, held] = await Promise.all([
     walletService.getBalance(userId),
     prisma.loyaltyLedger.findUnique({
       where: { idempotencyKey: `APP_RATING:${userId}` },
       select: { id: true },
     }),
+    getHeldTotals(userId),
   ]);
   const appRatingClaimed = Boolean(ratingRewardEntry);
 
@@ -44,6 +46,11 @@ export const getWalletBalance = asyncHandler(async (req: Request, res: Response)
       ci_points: balance.ciPoints,
       cash_paise: balance.cashPaise,
       cash_rupees: balance.cashRupees,
+      // Rewards from payments Setu hasn't confirmed yet: shown, not spendable.
+      // ci_points / cash_* above stay the withdrawable balance.
+      held_points: held.heldPoints,
+      held_cash_paise: held.heldCashPaise,
+      held_cash_rupees: held.heldCashPaise / 100,
       lifetime_earned_points: balance.lifetimeEarnedPoints,
       lifetime_redeemed_points: balance.lifetimeRedeemedPoints,
       lifetime_earned_rupees: balance.lifetimeEarnedPaise / 100,

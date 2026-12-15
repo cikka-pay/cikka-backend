@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
-import { attachNameFromCardBill, recordPanSubmission } from "../kyc/kycService";
+import { attachNameFromCardBill, recordPanSubmission, MAX_PAN_ATTEMPTS, PanAttemptsExhaustedError } from "../kyc/kycService";
 import { checkPanForm, hashPan, maskPan, PAN_ERROR_MESSAGES } from "../utils/panValidation";
 
 /**
@@ -76,6 +76,31 @@ export const submitPan = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
+  // A PAN, once saved, is locked to the account. A DIFFERENT PAN is only accepted when KYC ops
+  // asked for a re-submission (ACTION_REQUIRED) and attempts remain. Same PAN = idempotent.
+  const me = await prisma.user.findUnique({ where: { id: userId }, select: { panHash: true } });
+  if (me?.panHash && me.panHash !== panHash) {
+    const latest = await prisma.panSubmission.findFirst({
+      where: { userId },
+      orderBy: { submittedAt: "desc" },
+      select: { status: true },
+    });
+    const attemptsUsed = await prisma.panSubmission.count({ where: { userId } });
+    if (latest?.status !== "ACTION_REQUIRED" || attemptsUsed >= MAX_PAN_ATTEMPTS) {
+      recordFailure(keys, now);
+      res.status(409).json({
+        success: false,
+        errorCode: attemptsUsed >= MAX_PAN_ATTEMPTS ? "PAN_ATTEMPTS_EXHAUSTED" : "PAN_ALREADY_SAVED",
+        field: "pan",
+        message:
+          attemptsUsed >= MAX_PAN_ATTEMPTS
+            ? "You have used all PAN attempts. Please contact Cikka support."
+            : "A PAN is already saved on your account. Contact Cikka support to change it.",
+      });
+      return;
+    }
+  }
+
   const hasName = Boolean(value.lastName);
   const nameData = hasName
     ? { firstName: value.firstName, lastName: value.lastName, name: `${value.firstName} ${value.lastName}` }
@@ -108,6 +133,15 @@ export const submitPan = asyncHandler(async (req: Request, res: Response) => {
         riskReasons,
       });
     } catch (e: any) {
+      if (e instanceof PanAttemptsExhaustedError) {
+        res.status(409).json({
+          success: false,
+          errorCode: "PAN_ATTEMPTS_EXHAUSTED",
+          field: "pan",
+          message: "You have used all PAN attempts. Please contact Cikka support.",
+        });
+        return;
+      }
       console.error(`[PAN] Failed to queue KYC submission for user ${userId}: ${e?.message}`);
     }
 

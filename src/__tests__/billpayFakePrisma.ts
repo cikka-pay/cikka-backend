@@ -1,12 +1,38 @@
 /**
  * Minimal in-memory stand-in for the Prisma models the BillPay webhook/history code uses.
- * Only equality `where` clauses (incl. null) and `orderBy: { createdAt }` are supported.
+ * Supports equality `where` clauses (incl. null), { not, in, lt, lte, gt, gte }, OR, and `orderBy: { createdAt }`.
  */
 
 type Row = Record<string, any>;
 
+const num = (x: any) => (x instanceof Date ? x.getTime() : x != null && typeof x === "object" && "toNumber" in x ? x.toNumber() : Number(x));
+
+function matchValue(actual: any, cond: any): boolean {
+  if (cond === null) return actual == null;
+  if (cond instanceof Date) return actual instanceof Date && actual.getTime() === cond.getTime();
+  if (cond && typeof cond === "object" && !Array.isArray(cond)) {
+    return Object.entries(cond).every(([op, v]) => {
+      switch (op) {
+        case "not": return v === null ? actual != null : !matchValue(actual, v);
+        case "in": return (v as any[]).includes(actual);
+        case "lt": return actual != null && num(actual) < num(v);
+        case "lte": return actual != null && num(actual) <= num(v);
+        case "gt": return actual != null && num(actual) > num(v);
+        case "gte": return actual != null && num(actual) >= num(v);
+        case "equals": return matchValue(actual, v);
+        default: throw new Error("fake prisma: unsupported operator " + op);
+      }
+    });
+  }
+  return actual === cond;
+}
+
 function matches(row: Row, where: Row = {}): boolean {
-  return Object.entries(where).every(([k, v]) => (v === null ? row[k] == null : row[k] === v));
+  return Object.entries(where).every(([k, v]) => {
+    if (k === "OR") return (v as Row[]).some((w) => matches(row, w));
+    if (k === "AND") return (v as Row[]).every((w) => matches(row, w));
+    return matchValue(row[k], v);
+  });
 }
 
 function uniqueError(field: string) {
@@ -87,6 +113,9 @@ export function createFakePrisma() {
         };
         db.txns.push(row);
         return { ...row };
+      },
+      async count({ where }: { where: Row }) {
+        return db.txns.filter((t) => matches(t, where)).length;
       },
       async updateMany({ where, data }: { where: Row; data: Row }) {
         const rows = db.txns.filter((t) => matches(t, where));

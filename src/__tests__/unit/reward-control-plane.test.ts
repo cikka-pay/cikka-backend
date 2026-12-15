@@ -53,15 +53,16 @@ describe("reward config v1 parity with legacy hard-coded logic", () => {
   });
 
   // Cikka Pay (credit card AND utility) intentionally moved to the official 11-slab table.
-  it("utility bills use the same official table as credit cards", () => {
-    for (const a of amounts) {
-      const u = calcPayRewards(DEFAULT_REWARD_CONFIG, a, "utility");
-      const c = calcPayRewards(DEFAULT_REWARD_CONFIG, a, "credit_card");
-      expect([a, u.cashbackEarned, u.ciPointsEarned]).toEqual([a, c.cashbackEarned, c.ciPointsEarned]);
-    }
+  it("utility bills use the official utility table (Table B), not the credit card table", () => {
     const bill = calcPayRewards(DEFAULT_REWARD_CONFIG, 8211, "utility");
-    expect([bill.cashbackEarned, bill.ciPointsEarned]).toEqual([14, 151]);
+    // Table B ₹4,000.01–₹9,000: ₹7–11 cashback, 75–90 CI Points
+    expect(bill.cashbackEarned).toBeGreaterThanOrEqual(7);
+    expect(bill.cashbackEarned).toBeLessThanOrEqual(11);
+    expect(bill.ciPointsEarned).toBeGreaterThanOrEqual(75);
+    expect(bill.ciPointsEarned).toBeLessThanOrEqual(90);
+    expect(calcPayRewards(DEFAULT_REWARD_CONFIG, 8211, "credit_card").ciPointsEarned).not.toBe(bill.ciPointsEarned);
   });
+
 });
 
 describe("Cikka Pay credit card official table (scale mode)", () => {

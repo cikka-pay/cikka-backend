@@ -28,6 +28,9 @@ export const REWARD_BOOST_MULTIPLIER = (() => {
 
 export const formatMultiplier = (m = REWARD_BOOST_MULTIPLIER) => `${Number(m.toFixed(2))}X`;
 
+/** What the app advertises for the boost (spec: "Up to 2X" display; REWARD_BOOST_MULTIPLIER is what is paid). */
+export const REWARD_BOOST_DISPLAY_LABEL = process.env.REWARD_BOOST_DISPLAY_LABEL || "Up to 2X";
+
 /* ─────────────── Aadhaar ─────────────── */
 
 export const normalizeAadhaar = (raw: string) => String(raw || "").replace(/\D/g, "");
@@ -103,12 +106,13 @@ export async function getProfileCompletion(userId: string) {
       state: (user.alternatePhoneVerifiedAt ? "done" : "missing") as ItemState,
       value: user.alternatePhoneVerifiedAt ? maskPhone(user.alternatePhone) : null,
       // Full number for the owner only (used by the card-add number picker).
-      phone: user.alternatePhoneVerifiedAt ? user.alternatePhone : null,
-      optional: true,
+      phone: user.alternatePhoneVerifiedAt ? user.alternatePhone : null,      optional: false,
     },
   };
 
-  const required = ["email", "address"] as const; // Aadhaar is no longer collected in the app
+  // Spec: PAN (TRACES) + Address + Alt Phone (+ email, which the app already collects).
+  // Aadhaar is in the spec but is not collected in the app, so it is not required here.
+  const required = ["email", "address", "alternatePhone"] as const;
   const userPartDone = required.every((k) => items[k].state === "done");
   const all = ["pan", "name", ...required] as const;
   const doneCount = all.filter((k) => items[k].state === "done").length;
@@ -127,6 +131,7 @@ export async function getProfileCompletion(userId: string) {
     boost: {
       multiplier: REWARD_BOOST_MULTIPLIER,
       label: formatMultiplier(),
+      displayLabel: REWARD_BOOST_DISPLAY_LABEL,
       granted: Boolean(user.rewardBoostGrantedAt),
       used: Boolean(user.rewardBoostUsedAt),
     },

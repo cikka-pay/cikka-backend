@@ -522,12 +522,36 @@ export const updateProductApproval = asyncHandler(async (req: Request, res: Resp
     res.status(400).json({ error: "Invalid status" });
     return;
   }
+  const reason = typeof rejectionReason === "string" ? rejectionReason.trim() : "";
+  if (status === "REJECTED" && reason.length < 5) {
+    res.status(400).json({ error: "A reason is required to decline a product" });
+    return;
+  }
+  if (status === "ACTIVE") {
+    const target = await prisma.product.findUnique({
+      where: { id },
+      select: { seller: { select: { isSuspended: true, onboardingStatus: true } } },
+    });
+    if (!target) {
+      res.status(404).json({ error: "Product not found" });
+      return;
+    }
+    if (target.seller?.isSuspended || target.seller?.onboardingStatus !== "VERIFIED") {
+      res.status(400).json({ error: "Seller is suspended or not KYB-verified; product can't go live" });
+      return;
+    }
+  }
+  const moderation = {
+    status,
+    rejectionReason: status === "REJECTED" ? reason.slice(0, 500) : null,
+    reviewedAt: new Date(),
+  };
 
   let product: any;
   try {
     product = await prisma.product.update({
       where: { id },
-      data: { status },
+      data: moderation,
     });
   } catch (err: any) {
     console.warn(`[updateProductApproval] Standard update failed, trying selective update:`, err?.message);
@@ -550,7 +574,7 @@ export const updateProductApproval = asyncHandler(async (req: Request, res: Resp
     : `Product Moderation Rejected: ${product.name}`;
   const body = status === "ACTIVE"
     ? `Your product "${product.name}" (SKU: ${product.sku}) has been approved and is now live on Cikka Mall.`
-    : `Your product "${product.name}" was rejected by moderation.${rejectionReason ? ` Notes: ${rejectionReason}` : ""}`;
+    : `Your product "${product.name}" was declined. Reason: ${reason}`;
 
   await prisma.notification.create({
     data: {
@@ -562,7 +586,7 @@ export const updateProductApproval = asyncHandler(async (req: Request, res: Resp
         productId: product.id,
         sku: product.sku,
         status,
-        rejectionReason: rejectionReason || null,
+        rejectionReason: status === "REJECTED" ? reason : null,
       },
     },
   }).catch(() => {});

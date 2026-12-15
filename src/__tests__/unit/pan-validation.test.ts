@@ -80,7 +80,7 @@ describe("PAN matrix", () => {
   });
 });
 
-describe("DOB rule (DD/MM/YYYY, year <= 2005, 21+)", () => {
+describe("DOB rule (DD/MM/YYYY, 18+)", () => {
   it("parses only real dates", () => {
     expect(parseDob("31/02/1999")).toBeNull();
     expect(parseDob("1999-02-01")).toBeNull();
@@ -93,21 +93,21 @@ describe("DOB rule (DD/MM/YYYY, year <= 2005, 21+)", () => {
     else throw new Error("should fail");
   });
 
-  it("rejects birth year after 2005", () => {
-    const r = run({ dob: "01/01/2006" });
+  it("rejects a future DOB", () => {
+    const r = run({ dob: "01/01/2030" });
+    if (!r.ok) expect(r.errorCode).toBe("DOB_INVALID");
+    else throw new Error("should fail");
+  });
+
+  it("rejects someone one day short of 18", () => {
+    const r = run({ dob: "12/12/2008" }); // turns 18 on 12 Dec 2026
     if (!r.ok) expect(r.errorCode).toBe("DOB_UNDERAGE");
     else throw new Error("should fail");
   });
 
-  it("rejects 2005 births who are not yet 21", () => {
-    const r = run({ dob: "31/12/2005" }); // turns 21 on 31 Dec 2026
-    if (!r.ok) expect(r.errorCode).toBe("DOB_UNDERAGE");
-    else throw new Error("should fail");
-  });
-
-  it("accepts someone who turned 21 today", () => {
-    expect(ageInYears(new Date(Date.UTC(2005, 11, 11)), NOW)).toBe(21);
-    expect(run({ dob: "11/12/2005" }).ok).toBe(true);
+  it("accepts someone who turned 18 today (no fixed birth-year cap)", () => {
+    expect(ageInYears(new Date(Date.UTC(2008, 11, 11)), NOW)).toBe(18);
+    expect(run({ dob: "11/12/2008" }).ok).toBe(true);
   });
 });
 

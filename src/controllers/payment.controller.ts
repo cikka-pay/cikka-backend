@@ -14,7 +14,7 @@ import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
-import { calculateSettlementBreakdown, round2 } from "../services/settlementCalculator.service";
+import { calculateSettlementBreakdown, DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
@@ -734,19 +734,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         } as any,
       });
 
-      // 8. In-App Notifications to Seller
-      await prisma.notification.create({
-        data: {
-          sellerId: seller.id,
-          type: NotificationType.ORDER,
-          title: `New Order: #${itemOrderId}`,
-          body: `New prepaid order for ${name} (₹${itemPrice.toFixed(2)}). Assigned to ${itemCarrier}. Please pack the order to generate shipping label.`,
-          metadata: {
-            orderNumber: itemOrderId,
-            courier: itemCarrier,
-          },
-        },
-      }).catch(() => { });
+      // 8. In-App Notifications to Seller (the new-order alert itself is sent below with SKU, qty and deadlines)
 
       await prisma.notification.create({
         data: {
@@ -762,8 +750,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         },
       }).catch(() => { });
 
-      // WhatsApp alert to the seller with Pack Order / Cancel Order buttons (dashboard notice is above).
-      void notifySellerNewOrder(createdOrder.id, { dashboard: false });
+      // Dashboard + WhatsApp alert: Order ID, qty, SKU, pack & auto-cancel deadlines, Pack / Cancel buttons.
+      void notifySellerNewOrder(createdOrder.id);
 
       processedOrders.push({
         order_number: itemOrderId,
@@ -917,6 +905,27 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   });
 });
 
+/** Catalogue price of a cart (variant price when set) + the platform fee, in paise. null = unknown product. */
+async function serverCartTotalPaise(rawItems: any): Promise<number | null> {
+  const list: any[] = Array.isArray(rawItems) ? rawItems : [];
+  if (list.length === 0) return null;
+  let rupees = 0;
+  for (const it of list) {
+    const id = String(it?.productId || it?.product_id || it?.id || "");
+    if (!id) return null;
+    const p = await prisma.product
+      .findUnique({ where: { id }, select: { price: true, variants: { select: { id: true, price: true } } } })
+      .catch(() => null);
+    if (!p) return null;
+    const vId = it?.variantId || it?.variant_id;
+    const v = vId ? p.variants.find((x) => x.id === vId) : null;
+    const qty = Math.max(1, Math.round(Number(it?.qty) || 1));
+    rupees += Number(v?.price ?? p.price) * qty;
+  }
+  const fee = round2(DEFAULT_SETTLEMENT_CONFIG.customerPlatformFee * (1 + DEFAULT_SETTLEMENT_CONFIG.gstRate / 100));
+  return Math.round((rupees + fee) * 100);
+}
+
 /**
  * POST /api/payment/verify-card-otp
  * Verifies the 6-digit Bank 3DS OTP entered by the user.
@@ -972,6 +981,15 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
       res.status(400).json({ success: false, verified: false, error: "Payment not confirmed" });
       return;
     }
+  } else {
+    // Simulated 3DS (non-production): there is no real payment, so the "paid" amount is the
+    // server price of the cart (catalogue price × qty + platform fee). The client amount is ignored.
+    const serverPaise = await serverCartTotalPaise(items || req.body.cartItems);
+    if (serverPaise === null) {
+      res.status(400).json({ success: false, verified: false, error: "Cart contains a product that is not in the catalogue" });
+      return;
+    }
+    paidAmountPaise = serverPaise;
   }
 
   // Generate authentic signature for order-payment confirmation
@@ -988,11 +1006,12 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     delivery_address,
     pincode,
     city,
-    amount: paidAmountPaise ?? amount,
+    amount: paidAmountPaise,
     paidAmountPaise,
     items: items || req.body.cartItems,
     carrier_name: req.body.carrier_name,
   });
+  void amount; // client amount is never used
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
   const { cashbackUsed } = await redeemMallCashback({

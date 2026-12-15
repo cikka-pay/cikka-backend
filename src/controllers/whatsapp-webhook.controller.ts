@@ -9,7 +9,7 @@ import {
   isGenericCarrierDisplayLabel,
   shipwayService,
 } from "../services/shipway.service";
-import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
+import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { config } from "../config/env";
 
@@ -220,7 +220,7 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
     }
 
     // Step 1: Request Carrier Booking & AWB from Shipway
-    const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
+    const sellerWh = await ensureOrderShipwayWarehouse(order).catch(() => null);
     const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
     // Real data only: no default pincodes, phones or addresses. If anything is missing we don't book.
     const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "";

@@ -16,6 +16,13 @@ export const JOINER_BONUS_PAISE = 5000; // ₹50
 export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
 export const MAX_PAN_ATTEMPTS = 3;
 
+export class PanAttemptsExhaustedError extends Error {
+  constructor() {
+    super("PAN_ATTEMPTS_EXHAUSTED");
+    this.name = "PanAttemptsExhaustedError";
+  }
+}
+
 export type SubmissionStatus = "NAME_PENDING" | "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -38,8 +45,32 @@ export async function recordPanSubmission(input: {
   riskReasons: string[];
 }) {
   const now = new Date();
-  const batchId = await ensureBatchAt(now);
+
+  // Same PAN re-submitted (e.g. user went back and corrected the DOB): update the open submission
+  // instead of creating a duplicate row. Once ops has exported/decided it, it's left untouched.
+  const open = await prisma.panSubmission.findFirst({
+    where: { userId: input.userId, panHash: input.panHash, status: { in: ["NAME_PENDING", "PENDING_REVIEW", "REVIEWED"] } },
+    orderBy: { submittedAt: "desc" },
+  });
+  if (open) {
+    const updated = await prisma.panSubmission.update({
+      where: { id: open.id },
+      data: {
+        dateOfBirth: input.dateOfBirth,
+        riskFlag: input.riskFlag,
+        riskReasons: input.riskReasons.length ? input.riskReasons : undefined,
+        ...(input.lastName ? { firstName: input.firstName, lastName: input.lastName } : {}),
+      },
+    });
+    await prisma.user.update({ where: { id: input.userId }, data: { kycStatus: "pending", kycReason: null } });
+    return updated;
+  }
+
   const previous = await prisma.panSubmission.count({ where: { userId: input.userId } });
+  if (previous >= MAX_PAN_ATTEMPTS) {
+    throw new PanAttemptsExhaustedError();
+  }
+  const batchId = await ensureBatchAt(now);
   const submission = await prisma.panSubmission.create({
     data: {
       userId: input.userId,

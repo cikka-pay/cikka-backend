@@ -11,6 +11,8 @@ import crypto from "crypto";
 import { prisma } from "../config/prisma";
 import {
   DEFAULT_REWARD_CONFIG,
+  CREDIT_CARD_TABLE_SLABS,
+  UTILITY_TABLE_SLABS,
   RewardConfig,
   validateRewardConfig,
 } from "../rewards/rewardConfig.schema";
@@ -136,6 +138,7 @@ export const RewardsConfigService = {
         });
         await audit({ id: "system", email: "system" }, "SEED", "Seeded version 1 from hard-coded defaults", { version: 1 });
       }
+      await upgradeUtilityTable();
       await this.refresh();
     } catch (err: any) {
       console.error("❌ [rewards-config] init failed, using built-in defaults:", err?.message || err);
@@ -423,6 +426,43 @@ export const RewardsConfigService = {
 };
 
 /** Flip `id` to PUBLISHED and archive the previously published version (single transaction). */
+/**
+ * One-time upgrade: older published configs pointed utility bills at the credit card table.
+ * If the published config still does, publish a new version with the official utility table (Table B).
+ */
+async function upgradeUtilityTable(): Promise<void> {
+  const row = await prisma.rewardConfigVersion.findFirst({ where: { status: "PUBLISHED" }, orderBy: { version: "desc" } });
+  if (!row) return;
+  const cfg = row.config as any;
+  if (JSON.stringify(cfg?.pay?.utility?.slabs) !== JSON.stringify(CREDIT_CARD_TABLE_SLABS)) return;
+
+  const next = {
+    ...cfg,
+    pay: { ...cfg.pay, utility: { ...cfg.pay.utility, slabs: UTILITY_TABLE_SLABS, slabMode: "scale" } },
+  };
+  const v = validateRewardConfig(next);
+  if (!v.ok) {
+    console.error("[rewards-config] utility table upgrade is invalid, not applied:", v.errors);
+    return;
+  }
+  const max = await prisma.rewardConfigVersion.findFirst({ orderBy: { version: "desc" }, select: { version: true } });
+  const version = (max?.version ?? row.version) + 1;
+  const created = await prisma.rewardConfigVersion.create({
+    data: {
+      version,
+      status: "DRAFT",
+      config: v.config as any,
+      checksum: checksumOf(v.config),
+      changeNote: "Utility bills use the official utility table (Table B) instead of the credit card table",
+      createdById: "system",
+      createdByEmail: "system",
+    },
+  });
+  await activate(created.id);
+  await audit({ id: "system", email: "system" }, "PUBLISH", "Published official utility reward table (Table B)", { versionId: created.id, version });
+  console.log("[rewards-config] published v" + version + ": utility table (Table B)");
+}
+
 async function activate(id: string) {
   await prisma.$transaction([
     prisma.rewardConfigVersion.updateMany({

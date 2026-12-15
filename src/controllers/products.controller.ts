@@ -6,6 +6,21 @@ import { walletService } from "../services/wallet.service";
 import { DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
+import { needsReReview, pickSellerProductFields } from "../services/productListing.service";
+
+const LIVE_STATUSES = ["ACTIVE", "INACTIVE", "OUT_OF_STOCK"];
+
+/** Only verified, non-suspended sellers can list SKUs. */
+async function assertSellerCanList(sellerId: string): Promise<string | null> {
+  const s = await prisma.seller.findUnique({
+    where: { id: sellerId },
+    select: { onboardingStatus: true, isSuspended: true },
+  });
+  if (!s) return "Seller not found";
+  if (s.isSuspended) return "Your seller account is suspended. You can't add or update products.";
+  if (s.onboardingStatus !== "VERIFIED") return "Complete KYB verification before adding products.";
+  return null;
+}
 
 async function getValidSellerId(req: Request): Promise<string> {
   const rawSellerId = req.seller?.id;
@@ -64,8 +79,9 @@ export const listProducts = asyncHandler(async (req: Request, res: Response) => 
   }
   // Case 3: Public Customer / Mobile App Mall (No Seller JWT attached)
   else {
-    // Condition: ONLY approved active products displayed in Cikka Mall
+    // Condition: ONLY admin-approved active products from active sellers displayed in Cikka Mall
     where.status = "ACTIVE";
+    where.seller = { isSuspended: false };
     if (sellerId) where.sellerId = sellerId;
   }
 
@@ -120,8 +136,16 @@ export const listProducts = asyncHandler(async (req: Request, res: Response) => 
 });
 
 export const getProduct = asyncHandler(async (req: Request, res: Response) => {
+  const where: Prisma.ProductWhereInput = { id: req.params.id };
+  if (!req.admin?.id) {
+    if (req.seller?.id) where.sellerId = req.seller.id;
+    else {
+      where.status = "ACTIVE";
+      where.seller = { isSuspended: false };
+    }
+  }
   const product = await prisma.product.findFirst({
-    where: { id: req.params.id },
+    where,
     include: {
       variants: true,
       seller: {
@@ -148,10 +172,35 @@ export const getProduct = asyncHandler(async (req: Request, res: Response) => {
 
 export const createProduct = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = await getValidSellerId(req);
-  const data = req.body;
+  const data = req.body || {};
+
+  if (!req.admin?.id) {
+    const blocked = await assertSellerCanList(sellerId);
+    if (blocked) {
+      res.status(403).json({ error: blocked });
+      return;
+    }
+  }
 
   // variants and legacy single imageUrl are handled safely
-  const { variants, imageUrl, ...productData } = data;
+  const { variants, imageUrl } = data;
+  let productData: Record<string, any>;
+  try {
+    productData = pickSellerProductFields(data);
+  } catch (e: any) {
+    res.status(400).json({ error: e?.message || "Invalid product details" });
+    return;
+  }
+  if (productData.weightGrams === undefined) {
+    res.status(400).json({ error: "Enter the product's actual weight in grams" });
+    return;
+  }
+  if (!productData.returnPolicy) {
+    res.status(400).json({ error: "Choose a return / exchange policy" });
+    return;
+  }
+  // A seller either keeps a draft or submits for review. Only admin approval makes a SKU live.
+  const initialStatus = data.status === "DRAFT" ? "DRAFT" : "PENDING_APPROVAL";
 
   let finalImageUrls = productData.imageUrls;
   if (!finalImageUrls && imageUrl) {
@@ -178,7 +227,7 @@ export const createProduct = asyncHandler(async (req: Request, res: Response) =>
       ...productData,
       imageUrls: finalImageUrls,
       brandName: finalBrandName,
-      status: 'PENDING_APPROVAL',
+      status: initialStatus,
       variants: variants && variants.length > 0 ? {
         create: variants.map((v: any) => ({
           typeName: v.typeName,
@@ -187,7 +236,7 @@ export const createProduct = asyncHandler(async (req: Request, res: Response) =>
           price: v.price,
         })),
       } : undefined,
-    },
+    } as Prisma.ProductUncheckedCreateInput,
     include: { variants: true },
   });
 
@@ -211,13 +260,31 @@ export const updateProduct = asyncHandler(async (req: Request, res: Response) =>
     whereClause.sellerId = req.seller!.id;
   }
 
-  const existing = await prisma.product.findFirst({ where: whereClause });
+  const existing = await prisma.product.findFirst({ where: whereClause, include: { variants: true } });
   if (!existing) {
     res.status(404).json({ error: "Product not found or not owned by seller" });
     return;
   }
 
-  const { variants, imageUrl, ...updateData } = data;
+  const { variants, imageUrl } = data;
+  let updateData: Record<string, any>;
+  if (isAdmin) {
+    // Admin edits go through as before (status changes use the approval endpoint).
+    const { variants: _v, imageUrl: _i, status: _s, sellerId: _sid, id: _id, ...rest } = data;
+    updateData = rest;
+  } else {
+    const blocked = await assertSellerCanList(existing.sellerId);
+    if (blocked) {
+      res.status(403).json({ error: blocked });
+      return;
+    }
+    try {
+      updateData = pickSellerProductFields(data);
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || "Invalid product details" });
+      return;
+    }
+  }
 
   if (imageUrl) {
     if (!updateData.imageUrls) {
@@ -274,9 +341,33 @@ export const updateProduct = asyncHandler(async (req: Request, res: Response) =>
         }
         updateData.status = existing.status;
       }
-    } else if (existing.status === "PENDING_APPROVAL" && updateData.status === "ACTIVE") {
-      // Do not allow sellers to self-approve a pending product directly
-      delete updateData.status;
+    }
+
+    // Status a seller can ask for. Nothing a seller sends ever makes a SKU live by itself.
+    const requested = String(data.status || "");
+    const isLive = LIVE_STATUSES.includes(existing.status);
+    if (isLive) {
+      const variantsChanged =
+        Array.isArray(variants) &&
+        JSON.stringify(variants.map((v: any) => [v.typeName, v.value]).sort()) !==
+          JSON.stringify(((existing as any).variants || []).map((v: any) => [v.typeName, v.value]).sort());
+      if (needsReReview(existing as any, updateData) || variantsChanged) {
+        // Material change to a live SKU → off the Mall until admin re-approves it.
+        updateData.status = "PENDING_APPROVAL";
+        updateData.rejectionReason = null;
+      } else if (requested === "INACTIVE" && existing.status === "ACTIVE") {
+        updateData.status = "INACTIVE"; // seller pauses the listing
+      } else if (requested === "ACTIVE" && existing.status === "INACTIVE") {
+        updateData.status = "ACTIVE"; // resume an already-approved listing
+      } else {
+        updateData.status = existing.status;
+      }
+    } else if (requested === "DRAFT") {
+      updateData.status = existing.status === "PENDING_APPROVAL" ? "PENDING_APPROVAL" : "DRAFT";
+    } else {
+      // DRAFT / REJECTED / PENDING → (re)submitted for review
+      updateData.status = "PENDING_APPROVAL";
+      updateData.rejectionReason = null;
     }
   }
 
@@ -418,6 +509,7 @@ export const listMallCatalogProducts = asyncHandler(async (req: Request, res: Re
 
   const where: Prisma.ProductWhereInput = {
     status: "ACTIVE", // Available in mall
+    seller: { isSuspended: false },
   };
 
   if (category && category !== "ALL") {

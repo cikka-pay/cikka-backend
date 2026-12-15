@@ -18,7 +18,7 @@ export type PanErrorCode =
 export const PAN_ERROR_MESSAGES: Record<PanErrorCode, string> = {
   NAME_REQUIRED: "Enter your First and Last Name as printed on your PAN card.",
   DOB_INVALID: "Enter a valid date of birth (DD/MM/YYYY).",
-  DOB_UNDERAGE: "You must be at least 21 years old (born in 2005 or earlier) to use Cikka.",
+  DOB_UNDERAGE: "You must be at least 18 years old to use Cikka.",
   PAN_INVALID_FORMAT: "Enter a valid 10-character personal PAN (e.g. ABCDE1234F).",
   PAN_NOT_INDIVIDUAL: "Please enter a valid personal PAN.",
   PAN_SURNAME_MISMATCH:
@@ -30,8 +30,7 @@ export const PAN_ERROR_MESSAGES: Record<PanErrorCode, string> = {
 /** Any valid PAN shape (individual or entity) — used to tell "entity PAN" apart from "garbage". */
 const GENERAL_PAN_REGEX = /^[A-Z]{3}[PCHFATBLJG][A-Z][0-9]{4}[A-Z]$/;
 
-export const MIN_AGE_YEARS = 21;
-export const MAX_BIRTH_YEAR = 2005;
+export const MIN_AGE_YEARS = 18;
 
 const SOFT_FLAG_PREFIXES = new Set([
   "AAA", "BBB", "CCC", "XXX", "YYY", "ZZZ",
@@ -114,7 +113,7 @@ export function checkPanForm(input: PanFormInput, now: Date = new Date()): PanCh
   if (!dob) return fail("DOB_INVALID", "dob");
   if (dob.getTime() > now.getTime()) return fail("DOB_INVALID", "dob");
   if (ageInYears(dob, now) > 120) return fail("DOB_INVALID", "dob");
-  if (dob.getUTCFullYear() > MAX_BIRTH_YEAR || ageInYears(dob, now) < MIN_AGE_YEARS) {
+  if (ageInYears(dob, now) < MIN_AGE_YEARS) {
     return fail("DOB_UNDERAGE", "dob");
   }
 

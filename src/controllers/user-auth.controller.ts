@@ -57,6 +57,7 @@ export const userVerifyOtp = asyncHandler(async (req: Request, res: Response) =>
       user: result.user,
       isExistingUser: result.isExistingUser,
       isVerified: result.isVerified,
+      onboardingStep: result.onboardingStep,
       referralApplied: result.referralApplied,
       referralStatus: result.referralStatus,
     });

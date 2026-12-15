@@ -2,7 +2,7 @@ import cron from "node-cron";
 import { prisma } from "../config/prisma";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
-import { settleOrderCancellation } from "../controllers/orders.controller";
+import { cancelInShipwayIfBooked, settleOrderCancellation } from "../controllers/orders.controller";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 import { applySellerStrike } from "../services/sellerOrderOps.service";
 
@@ -10,9 +10,9 @@ import { applySellerStrike } from "../services/sellerOrderOps.service";
  * Checks all PENDING orders and enforces SLA fulfillment rules:
  * 1. Warning Notice: When an order passes `packDeadline` without being packed,
  *    an urgent WhatsApp reminder is sent.
- * 2. Auto-Cancellation: When an order passes `cancellationDeadline` (packDeadline + 48 hours),
- *    it is automatically cancelled, the seller is penalized with an account strike, and
- *    the customer is protected with an automatic refund.
+ * 2. Auto-Cancellation: When an order passes `cancellationDeadline` (order time + 48 hours) and
+ *    still hasn't shipped (PENDING, or PACKED but never picked up), it is cancelled — in Shipway
+ *    first when it was booked — the seller gets a strike and the customer an automatic refund.
  */
 export async function checkAndEnforceOrderSLA() {
   const now = new Date();
@@ -24,7 +24,7 @@ export async function checkAndEnforceOrderSLA() {
   try {
     expiredOrders = await prisma.order.findMany({
       where: {
-        status: OrderStatus.PENDING,
+        status: { in: [OrderStatus.PENDING, OrderStatus.PACKED] },
         cancellationDeadline: {
           lte: now,
           not: null,
@@ -44,9 +44,19 @@ export async function checkAndEnforceOrderSLA() {
     console.log(`[Order SLA Cron] Auto-cancelling expired Order #${order.orderNumber} (Deadline: ${order.cancellationDeadline})`);
 
     try {
-      // A. Cancel atomically (skip if the seller packed it in the meantime).
+      // A0. Packed (booked in Shipway) but not shipped: cancel the shipment first. If Shipway refuses
+      //     (e.g. already picked up), leave the order alone; the next run retries.
+      if (order.status === OrderStatus.PACKED) {
+        const sw = await cancelInShipwayIfBooked(order);
+        if (!sw.ok) {
+          console.warn(`[Order SLA Cron] Shipway cancel failed for packed #${order.orderNumber}: ${sw.message}`);
+          continue;
+        }
+      }
+
+      // A. Cancel atomically (skip if it moved on — packed/shipped — in the meantime).
       const { count } = await prisma.order.updateMany({
-        where: { id: order.id, status: OrderStatus.PENDING },
+        where: { id: order.id, status: order.status },
         data: {
           status: OrderStatus.CANCELLED,
           whatsappActionAt: now,
@@ -81,7 +91,13 @@ export async function checkAndEnforceOrderSLA() {
 
       // C. Seller strike (3 strikes suspends the store) + dashboard notice.
       const seller = order.seller;
-      const newWarningCount = await applySellerStrike(seller.id, order.orderNumber, "Order not packed before the auto-cancel deadline");
+      const newWarningCount = await applySellerStrike(
+        seller.id,
+        order.orderNumber,
+        order.status === OrderStatus.PACKED
+          ? "Order packed but not handed to the courier before the auto-cancel deadline"
+          : "Order not packed before the auto-cancel deadline"
+      );
 
       // E. Send WhatsApp Notice to Seller
       const sellerPhone = seller.phone || (seller.onboarding as any)?.signatoryMobile;

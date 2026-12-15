@@ -27,6 +27,7 @@ import { Prisma, BbpsTxnStatus } from "../generated/prisma/client";
 import type { BbpsTransaction } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { creditBbpsSlabRewards, reverseBbpsSlabRewards } from "./billpayRewards.service";
+import { resolveBbpsRewardHold } from "./rewardHold.service";
 
 // ── Config (read lazily from env; wired into src/config/env.ts separately) ────────────
 
@@ -495,18 +496,22 @@ async function applyRewards(
   txn: Pick<
     BbpsTransaction,
     "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
-  >
+  > & { sessionId?: string | null }
 ): Promise<void> {
   if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return;
 
   if (event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
+    // Real credit first, then drop the hold, so the wallet total never dips in between.
     await creditBbpsSlabRewards(txn);
+    await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status);
     return;
   }
 
   if (event === "bill_payment_refunded" && txn.status === BbpsTxnStatus.REFUNDED) {
     await reverseBbpsSlabRewards(txn);
   }
+  // Failed / refunded: only the unconfirmed hold goes away; older balance is untouched.
+  await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status);
 }
 
 // ── Dispute events ────────────────────────────────────────────────────────────────────

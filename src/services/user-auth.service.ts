@@ -40,6 +40,9 @@ export function isDevBypassPhone(raw: string): boolean {
   );
 }
 
+/** OTP SMS is currently switched off; this is the only code that logs in. */
+export const OTP_BYPASS_CODE = "111111";
+
 export async function sendUserOtpService(phoneRaw: string) {
   const { phone } = normalizePhone(phoneRaw);
   const isBypassUser = isDevBypassPhone(phoneRaw) || isDevBypassPhone(phone);
@@ -51,7 +54,7 @@ export async function sendUserOtpService(phoneRaw: string) {
     pendingOtps.set(phone, { code: bypassOtp, expiresAt });
     console.log('\n' + '='.repeat(50));
     console.log(`  📱 CIKKA DEV BYPASS USER DETECTED (${phoneRaw})`);
-    console.log(`  Phone : ${phone}`);
+    console.log(`  Phone : ${maskPhone(phone)}`);
     console.log(`  ZERO REQUESTS TO MSG91 (Bypass active)`);
     console.log(`  OTP Bypass Code: ${bypassOtp}`);
     console.log(`  PAN Bypass Code: AAAAA1111A`);
@@ -123,7 +126,7 @@ export async function sendUserOtpService(phoneRaw: string) {
   // Log clearly that MSG91 is 100% bypassed
   console.log('\n' + '='.repeat(50));
   console.log(`  📱 CIKKA MOBILE APP USER AUTH (MSG91 100% BYPASSED)`);
-  console.log(`  Phone : ${phone}`);
+  console.log(`  Phone : ${maskPhone(phone)}`);
   console.log(`  OTP   : ${otp} (Zero MSG91 requests sent)`);
   console.log('='.repeat(50) + '\n');
 
@@ -144,7 +147,7 @@ export async function resendUserOtpService(phoneRaw: string, retryType: "text" |
 
   console.log('\n' + '='.repeat(50));
   console.log(`  📱 CIKKA MOBILE APP RESEND OTP (MSG91 100% BYPASSED)`);
-  console.log(`  Phone : ${phone}`);
+  console.log(`  Phone : ${maskPhone(phone)}`);
   console.log(`  OTP   : ${otp} (Zero MSG91 requests sent)`);
   console.log('='.repeat(50) + '\n');
 
@@ -166,25 +169,10 @@ export async function verifyUserOtpService(
   const { phone } = normalizePhone(phoneRaw);
   const pending = pendingOtps.get(phone);
 
-  const isDevCode =
-    ["111111", "123456", "1234", "1111", "000000", "482910"].includes(otp);
-
-  let isValid = false;
-
-  // 1. Any known dev bypass code
-  if (isDevCode) {
-    isValid = true;
-  }
-
-  // 2. Check in-memory pending OTP
+  // OTP SMS is switched off for now: the ONLY accepted bypass code is 111111.
+  // A real pending OTP (once SMS is switched back on) is still honoured.
+  let isValid = otp === OTP_BYPASS_CODE;
   if (!isValid && pending && isOtpValid(pending.code, otp, pending.expiresAt)) {
-    isValid = true;
-  }
-
-  // 3. In mobile app dev phase, accept any valid 4-6 digit numeric OTP gracefully
-  // Zero calls to MSG91 verify API!
-  if (!isValid && /^\d{4,6}$/.test(otp)) {
-    console.log(`[Dev Auth Notice] Accepting valid numeric OTP ${otp} (MSG91 verify bypassed) for ${phone}`);
     isValid = true;
   }
 
@@ -310,15 +298,32 @@ export async function verifyUserOtpService(
 
   // Generate Mobile App User Token with role "user" and audience "cikka-mobile-app"
   const token = signUserToken(updatedUser.id);
+  const onboardingStep = await getOnboardingStep(updatedUser.id).catch(() => "PAN_REQUIRED" as OnboardingStep);
 
   return {
     token,
-    user: updatedUser,
+    user: { ...updatedUser, onboardingStep },
+    onboardingStep,
     isExistingUser,
     isVerified,
     referralApplied,
     referralStatus,
   };
+}
+
+export type OnboardingStep = "PAN_REQUIRED" | "CARD_REQUIRED" | "DONE";
+
+/**
+ * Where the user is in mandatory onboarding (drives app routing after OTP and on cold start):
+ *  PAN_REQUIRED  – PAN + DOB not saved yet
+ *  CARD_REQUIRED – PAN saved, no credit card added yet (mandatory 1 card)
+ *  DONE          – both done → app home
+ */
+export async function getOnboardingStep(userId: string): Promise<OnboardingStep> {
+  const u = await prisma.user.findUnique({ where: { id: userId }, select: { panHash: true, dateOfBirth: true } });
+  if (!u?.panHash || !u.dateOfBirth) return "PAN_REQUIRED";
+  const cards = await prisma.userSavedCard.count({ where: { userId } });
+  return cards > 0 ? "DONE" : "CARD_REQUIRED";
 }
 
 export async function getUserProfileService(userId: string) {
@@ -442,8 +447,10 @@ export async function getUserProfileService(userId: string) {
     ? Math.max(user.wallet ? user.wallet.cashPaise / 100 : 0, 10000)
     : (user.wallet ? user.wallet.cashPaise / 100 : Number(user.cashbackBalance || 0));
 
+  const onboardingStep = await getOnboardingStep(user.id).catch(() => "PAN_REQUIRED" as OnboardingStep);
   return {
     ...user,
+    onboardingStep,
     ciPoints: effectiveCiPoints,
     cashbackBalance: effectiveCashback,
   };

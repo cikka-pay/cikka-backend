@@ -26,7 +26,16 @@ export async function notifySellerNewOrder(orderId: string, opts?: { dashboard?:
     const first = order.items[0]?.product;
     const productName = order.items.length > 1 ? `${first?.name || "Item"} + ${order.items.length - 1} more` : first?.name || "Item";
     const sku = order.items.map((it) => it.product?.sku).filter(Boolean).join(", ") || "N/A";
-    const sla = orderSlaService.calculateSlaDeadlines(order.createdAt);
+    const computed = orderSlaService.calculateSlaDeadlines(order.createdAt);
+    const sla = {
+      packDeadlineFormatted: order.packDeadline ? orderSlaService.formatPackDeadline(order.packDeadline) : computed.packDeadlineFormatted,
+      cancellationDeadlineFormatted: order.cancellationDeadline
+        ? orderSlaService.formatCancelDeadline(order.cancellationDeadline)
+        : computed.cancellationDeadlineFormatted,
+    };
+    const lineSummary = order.items
+      .map((it) => `${it.quantity} × ${it.product?.name || "Item"} (SKU ${it.product?.sku || "N/A"})`)
+      .join(", ");
 
     if (order.whatsappNotifiedAt) return; // already alerted (e.g. replayed payment confirmation)
 
@@ -36,8 +45,17 @@ export async function notifySellerNewOrder(orderId: string, opts?: { dashboard?:
           sellerId: order.sellerId,
           type: NotificationType.ORDER,
           title: `New Order: #${order.orderNumber}`,
-          body: `${qty} item(s): ${productName} (SKU ${sku}). Pack by ${sla.packDeadlineFormatted}; auto-cancels on ${sla.cancellationDeadlineFormatted}.`,
-          metadata: { orderNumber: order.orderNumber, orderId: order.id },
+          body: `Qty ${qty}: ${lineSummary}. Pack by ${sla.packDeadlineFormatted}. Auto-cancels ${sla.cancellationDeadlineFormatted} if not packed.`,
+          metadata: {
+            orderNumber: order.orderNumber,
+            orderId: order.id,
+            quantity: qty,
+            sku,
+            items: order.items.map((it) => ({ name: it.product?.name || null, sku: it.product?.sku || null, qty: it.quantity })),
+            packDeadline: order.packDeadline?.toISOString() || null,
+            cancellationDeadline: order.cancellationDeadline?.toISOString() || null,
+            actions: ["PACK_ORDER", "CANCEL_ORDER"],
+          },
         },
       })
       .catch(() => {});

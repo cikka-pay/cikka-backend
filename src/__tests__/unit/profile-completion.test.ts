@@ -96,8 +96,18 @@ describe("profile details", () => {
 describe("joiner bonus gate (TRACES verified + profile complete)", () => {
   const completeProfile = async () => {
     db.addresses.push({ userId: "u1" });
+    db.users[0].alternatePhone = "+919876543210";
+    db.users[0].alternatePhoneVerifiedAt = new Date();
     await updateProfileDetails("u1", { email: "a@b.com", aadhaar: VALID_AADHAAR });
   };
+
+  it("does not count the profile as complete without a verified alternate phone", async () => {
+    db.users[0].kycStatus = "verified";
+    db.addresses.push({ userId: "u1" });
+    await updateProfileDetails("u1", { email: "a@b.com" });
+    expect(db.users[0].profileCompletedAt).toBeFalsy();
+    expect(walletService.creditCash).not.toHaveBeenCalled();
+  });
 
   it("does not pay on TRACES verification alone", async () => {
     db.users[0].kycStatus = "verified";
@@ -166,9 +176,10 @@ describe("alternate number", () => {
 });
 
 describe("checklist", () => {
-  it("counts PAN + name + email + address", async () => {
+  it("counts PAN + name + email + address + alternate phone", async () => {
     const s = await getProfileCompletion("u1");
-    expect(s?.progress).toEqual({ done: 0, total: 4 });
+    expect(s?.progress).toEqual({ done: 0, total: 5 });
+    expect(s?.items.alternatePhone.optional).toBe(false);
     expect(s?.boost.label).toBe("1.3X");
   });
 });

@@ -1,4 +1,4 @@
-import { BbpsTxnStatus, Prisma, WalletTxType } from "../generated/prisma/client";
+import { BbpsTransaction, BbpsTxnStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { applyRewardBoost } from "./profileCompletion.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
@@ -12,6 +12,8 @@ export interface BbpsRewardSummary {
   slabId: string | null;
   hasCashback: boolean;
   alreadyCredited?: boolean;
+  tier?: BbpsRewardTier;
+  seq?: number;
 }
 
 export interface BbpsRewardTxnInput {
@@ -58,11 +60,207 @@ function getCandidateKeys(txn: Pick<BbpsRewardTxnInput, "setuOrderId" | "bbpsTxn
   return Array.from(seen);
 }
 
+// ─── Anti-splitting rules ──────────────────────────────────────────────────────
+//
+// Per bill/card, per cycle (calendar month, IST), counting successful payments in the order they are decided:
+//   1st        → full slab reward (Table A credit card / Table B utility)
+//   2nd & 3rd  → Tier-1 only: ₹0 cashback + 15 CI Points, whatever the amount
+//   4th+       → nothing (and the app shows the receipt only, no rewards popup)
+// Micro-payments (≤ ₹50): at most MICRO_REWARDED_LIMIT rewarded payments per user in total,
+// across credit cards and utilities combined.
+//
+// "Same bill/card" = same user + same biller + same registered mobile number (Setu's webhook carries
+// no card number / consumer number). Refunded or failed payments don't count.
+//
+// The decision is stored on the transaction row (rewardSeq / rewardTier / rewardPoints / rewardCashbackPaise)
+// under a per-user Postgres advisory lock, so two payments landing at the same moment can't both be "1st".
+
+export const TIER1_POINTS = 15;
+export const MICRO_PAYMENT_MAX_RUPEES = 50;
+export const MICRO_REWARDED_LIMIT = 2;
+
+export type BbpsRewardTier = "FULL" | "TIER1" | "NONE" | "MICRO_CAP";
+
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+/** Start/end (UTC instants) of the IST calendar month containing `at`. */
+export function istMonthWindow(at: Date): { start: Date; end: Date } {
+  const ist = new Date(at.getTime() + IST_OFFSET_MS);
+  const y = ist.getUTCFullYear();
+  const m = ist.getUTCMonth();
+  return {
+    start: new Date(Date.UTC(y, m, 1) - IST_OFFSET_MS),
+    end: new Date(Date.UTC(y, m + 1, 1) - IST_OFFSET_MS),
+  };
+}
+
+/** Pure decision for a payment, given how many payments on the same bill/card were already decided this cycle. */
+export function decideBbpsReward(params: {
+  amount: number;
+  isUtility: boolean;
+  priorSameBillCount: number;
+  priorMicroRewardedCount: number;
+  canonicalKey: string;
+}): { seq: number; tier: BbpsRewardTier; points: number; cashbackPaise: number; slabId: string | null } {
+  const seq = params.priorSameBillCount + 1;
+  if (seq >= 4) return { seq, tier: "NONE", points: 0, cashbackPaise: 0, slabId: null };
+  if (params.amount <= MICRO_PAYMENT_MAX_RUPEES && params.priorMicroRewardedCount >= MICRO_REWARDED_LIMIT) {
+    return { seq, tier: "MICRO_CAP", points: 0, cashbackPaise: 0, slabId: null };
+  }
+  if (seq >= 2) return { seq, tier: "TIER1", points: TIER1_POINTS, cashbackPaise: 0, slabId: "TIER1" };
+  const rolled = RewardsCalcService.calculateCikkaPayRewards(params.canonicalKey, params.amount, params.isUtility);
+  return {
+    seq,
+    tier: "FULL",
+    points: rolled.ciPointsEarned,
+    cashbackPaise: Math.round(rolled.cashbackEarned * 100),
+    slabId: rolled.slabId ?? null,
+  };
+}
+
+type DecidedRow = { rewardSeq: number | null; rewardTier: string | null; rewardPoints: number | null; rewardCashbackPaise: number | null };
+
+/** Runs `fn` while holding a per-user advisory lock (falls back to no lock where $transaction isn't available, e.g. tests). */
+async function withUserRewardLock<T>(userId: string, fn: (db: typeof prisma) => Promise<T>): Promise<T> {
+  const client = prisma as any;
+  if (typeof client.$transaction !== "function" || typeof client.$executeRaw !== "function") return fn(prisma);
+  return client.$transaction(
+    async (tx: any) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"bbps-reward:" + userId}))`;
+      return fn(tx);
+    },
+    { timeout: 20_000, maxWait: 20_000 }
+  );
+}
+
+/** Earlier decided, still-successful payments that the anti-splitting rules count against this one. */
+async function countPriorRewardedPayments(
+  db: typeof prisma,
+  p: {
+    userId: string;
+    excludeId: string | null;
+    billerId: string | null;
+    mobileNumber: string | null;
+    billerName: string | null;
+    at: Date;
+    amount: number;
+  }
+): Promise<{ priorSameBillCount: number; priorMicroRewardedCount: number }> {
+  const { start, end } = istMonthWindow(p.at);
+  // Earlier decided, still-successful payments on the same bill/card this cycle.
+  const sameBillWhere: Prisma.BbpsTransactionWhereInput = {
+    userId: p.userId,
+    status: BbpsTxnStatus.SUCCESS,
+    rewardTier: { not: null },
+    ...(p.excludeId ? { id: { not: p.excludeId } } : {}),
+    ...(p.billerId ? { billerId: p.billerId } : { billerName: p.billerName }),
+    ...(p.mobileNumber ? { mobileNumber: p.mobileNumber } : {}),
+    OR: [
+      { paidOn: { gte: start, lt: end } },
+      { paidOn: null, createdAt: { gte: start, lt: end } },
+    ],
+  };
+  const priorSameBillCount = await db.bbpsTransaction.count({ where: sameBillWhere });
+
+  const priorMicroRewardedCount =
+    p.amount <= MICRO_PAYMENT_MAX_RUPEES
+      ? await db.bbpsTransaction.count({
+          where: {
+            userId: p.userId,
+            status: BbpsTxnStatus.SUCCESS,
+            rewardTier: { in: ["FULL", "TIER1"] },
+            amountPaid: { lte: MICRO_PAYMENT_MAX_RUPEES },
+            ...(p.excludeId ? { id: { not: p.excludeId } } : {}),
+          },
+        })
+      : 0;
+  return { priorSameBillCount, priorMicroRewardedCount };
+}
+
 /**
- * Idempotently credit both Cashback and CI Points for a successful BBPS bill payment
- * using the real-time Credit Card / Utility slab tables in RewardsCalcService.
+ * What this payment would earn if Setu confirms it now — same rules as the real credit, nothing stored.
+ * Used for the Rewards Wallet hold shown right after payment.
  */
-export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<BbpsRewardSummary> {
+export async function previewBbpsReward(p: {
+  userId: string;
+  amount: number;
+  category?: string | null;
+  billerName?: string | null;
+  billerId?: string | null;
+  mobileNumber?: string | null;
+  previewKey: string;
+}): Promise<{ tier: BbpsRewardTier; points: number; cashbackPaise: number }> {
+  if (process.env.BBPS_REWARDS_ENABLED === "false") return { tier: "NONE", points: 0, cashbackPaise: 0 };
+  if (!Number.isFinite(p.amount) || p.amount <= 0) return { tier: "NONE", points: 0, cashbackPaise: 0 };
+  const counts = await countPriorRewardedPayments(prisma, {
+    userId: p.userId,
+    excludeId: null,
+    billerId: p.billerId ?? null,
+    mobileNumber: p.mobileNumber ?? null,
+    billerName: p.billerName ?? null,
+    at: new Date(),
+    amount: p.amount,
+  });
+  const d = decideBbpsReward({
+    amount: p.amount,
+    isUtility: isUtilityBillCategory(p.category, p.billerName),
+    ...counts,
+    canonicalKey: p.previewKey,
+  });
+  return { tier: d.tier, points: d.points, cashbackPaise: d.cashbackPaise };
+}
+
+/** Decide (once) and store the reward for this payment. Returns the stored decision. */
+async function decideAndStore(
+  txn: BbpsRewardTxnInput & { billerId?: string | null; mobileNumber?: string | null; paidOn?: Date | null; createdAt?: Date | null },
+  amount: number,
+  isUtility: boolean,
+  canonicalKey: string
+): Promise<{ tier: BbpsRewardTier; points: number; cashbackPaise: number; slabId: string | null; seq: number }> {
+  const userId = txn.userId as string;
+  return withUserRewardLock(userId, async (db) => {
+    const row = txn.id
+      ? ((await db.bbpsTransaction.findUnique({ where: { id: txn.id } })) as (BbpsTransaction & DecidedRow) | null)
+      : null;
+    if (row?.rewardTier) {
+      return {
+        tier: row.rewardTier as BbpsRewardTier,
+        points: row.rewardPoints ?? 0,
+        cashbackPaise: row.rewardCashbackPaise ?? 0,
+        slabId: row.rewardTier,
+        seq: row.rewardSeq ?? 0,
+      };
+    }
+
+    const { priorSameBillCount, priorMicroRewardedCount } = await countPriorRewardedPayments(db, {
+      userId,
+      excludeId: txn.id ?? null,
+      billerId: row?.billerId ?? txn.billerId ?? null,
+      mobileNumber: row?.mobileNumber ?? txn.mobileNumber ?? null,
+      billerName: txn.billerName ?? null,
+      at: row?.paidOn ?? txn.paidOn ?? row?.createdAt ?? txn.createdAt ?? new Date(),
+      amount,
+    });
+
+    const d = decideBbpsReward({ amount, isUtility, priorSameBillCount, priorMicroRewardedCount, canonicalKey });
+    if (txn.id) {
+      await db.bbpsTransaction.update({
+        where: { id: txn.id },
+        data: { rewardSeq: d.seq, rewardTier: d.tier, rewardPoints: d.points, rewardCashbackPaise: d.cashbackPaise },
+      });
+    }
+    return d;
+  });
+}
+
+/**
+ * Credit Cashback and CI Points for a successful BBPS bill payment, applying the anti-splitting rules above.
+ * Idempotent: the decision is stored once on the row, and wallet credits use per-payment idempotency keys,
+ * so a webhook retry re-applies the same decision without double crediting.
+ */
+export async function creditBbpsSlabRewards(
+  txn: BbpsRewardTxnInput & { billerId?: string | null; mobileNumber?: string | null; paidOn?: Date | null; createdAt?: Date | null }
+): Promise<BbpsRewardSummary> {
   if (process.env.BBPS_REWARDS_ENABLED === "false") return ZERO_REWARDS;
   if (!txn.userId || txn.status !== BbpsTxnStatus.SUCCESS) return ZERO_REWARDS;
 
@@ -74,82 +272,40 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
 
   const canonicalKey = candidates[0];
   const isUtility = isUtilityBillCategory(txn.category, txn.billerName);
-  const rolled = RewardsCalcService.calculateCikkaPayRewards(canonicalKey, amountNum, isUtility);
 
-  // Check if any candidate key already credited points or cashback (prevents double credit
-  // when both Setu webhook and client receipt sync run for the same payment).
-  let existingPtsDelta = 0;
-  let existingCashPaise = 0;
+  // Already credited under another key (e.g. before the row learned its orderId)? Report that, don't credit again.
   for (const key of candidates) {
-    const ptsLedger = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS:${key}` },
-    });
-    if (ptsLedger && ptsLedger.pointsDelta > 0) {
-      existingPtsDelta = ptsLedger.pointsDelta;
-    }
-    const cbLedger = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS_CB:${key}` },
-    });
-    if (cbLedger && cbLedger.cashPaiseDelta > 0) {
-      existingCashPaise = cbLedger.cashPaiseDelta;
-    }
-    if (existingPtsDelta > 0 || existingCashPaise > 0) {
+    const ptsLedger = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS:${key}` } });
+    const cbLedger = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS_CB:${key}` } });
+    const pts = ptsLedger && ptsLedger.pointsDelta > 0 ? ptsLedger.pointsDelta : 0;
+    const cash = cbLedger && cbLedger.cashPaiseDelta > 0 ? cbLedger.cashPaiseDelta : 0;
+    if (pts > 0 || cash > 0) {
       return {
-        cashbackEarned: Number((existingCashPaise / 100).toFixed(2)),
-        ciPointsEarned: existingPtsDelta,
-        slabId: rolled.slabId ?? null,
-        hasCashback: existingCashPaise > 0,
+        cashbackEarned: Number((cash / 100).toFixed(2)),
+        ciPointsEarned: pts,
+        slabId: null,
+        hasCashback: cash > 0,
         alreadyCredited: true,
       };
     }
   }
 
+  const d = await decideAndStore(txn, amountNum, isUtility, canonicalKey);
   const label = txn.billerName ? ` to ${txn.billerName}` : "";
 
-  // Payments below ₹50: limited number of rewarded payments per user, counted per bill type
-  // (official table: 2 for credit card and 2 for utility).
-  const payCfg = RewardsConfigService.current().pay;
-  const below50Limit = isUtility
-    ? payCfg.utility.maxRewardedBelow50PerUser ?? 2 // utility always had a limit of 2
-    : payCfg.creditCard.maxRewardedBelow50PerUser ?? null;
-  if (below50Limit !== null && amountNum < 50 && rolled.ciPointsEarned > 0) {
-    const priorBelow50 = await prisma.bbpsTransaction.findMany({
-      where: {
-        userId: txn.userId,
-        status: BbpsTxnStatus.SUCCESS,
-        amountPaid: { lt: 50 },
-      },
-      select: { id: true, category: true, billerName: true, setuOrderId: true, bbpsTxnId: true, refId: true },
-    });
-    const priorUtilityBelow50Count = priorBelow50.filter((row) => {
-      const rowKeys = getCandidateKeys(row);
-      if (rowKeys.some((k) => candidates.includes(k))) return false;
-      return isUtilityBillCategory(row.category, row.billerName) === isUtility;
-    }).length;
-    if (priorUtilityBelow50Count >= below50Limit) {
-      return {
-        cashbackEarned: 0,
-        ciPointsEarned: 0,
-        slabId: isUtility ? "U0_LIMIT_REACHED" : "S0_LIMIT_REACHED",
-        hasCashback: false,
-      };
-    }
-  }
-
-  if (rolled.ciPointsEarned > 0) {
-    await walletService.creditPoints(txn.userId, rolled.ciPointsEarned, WalletTxType.EARN_BBPS, {
+  if (d.points > 0) {
+    await walletService.creditPoints(txn.userId, d.points, WalletTxType.EARN_BBPS, {
       idempotencyKey: `EARN_BBPS:${canonicalKey}`,
       description: `CI Points for bill payment${label} (${canonicalKey})`,
     });
-    // One-time profile-completion boost (no-op unless the user has an unused boost).
-    await applyRewardBoost(txn.userId, rolled.ciPointsEarned, `BBPS:${canonicalKey}`, `bill payment${label}`).catch((e: any) =>
+    // One-time profile-completion boost: lands on the next rewarded payment (no-op unless unused).
+    await applyRewardBoost(txn.userId, d.points, `BBPS:${canonicalKey}`, `bill payment${label}`).catch((e: any) =>
       console.error(`[Boost] BBPS boost failed for ${txn.userId}: ${e?.message}`)
     );
   }
 
-  const cashbackPaise = Math.round(rolled.cashbackEarned * 100);
-  if (cashbackPaise > 0) {
-    await walletService.creditCash(txn.userId, cashbackPaise, WalletTxType.EARN_CASHBACK, {
+  if (d.cashbackPaise > 0) {
+    await walletService.creditCash(txn.userId, d.cashbackPaise, WalletTxType.EARN_CASHBACK, {
       idempotencyKey: `EARN_BBPS_CB:${canonicalKey}`,
       description: `Cashback for bill payment${label} (${canonicalKey})`,
     });
@@ -158,10 +314,12 @@ export async function creditBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<Bb
   await awardReferralBonusIfEligible(txn.userId).catch(() => {});
 
   return {
-    cashbackEarned: rolled.cashbackEarned,
-    ciPointsEarned: rolled.ciPointsEarned,
-    slabId: rolled.slabId ?? null,
-    hasCashback: Boolean(rolled.hasCashback),
+    cashbackEarned: Number((d.cashbackPaise / 100).toFixed(2)),
+    ciPointsEarned: d.points,
+    slabId: d.slabId,
+    hasCashback: d.cashbackPaise > 0,
+    tier: d.tier,
+    seq: d.seq,
   };
 }
 

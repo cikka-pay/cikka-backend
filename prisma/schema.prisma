@@ -338,6 +338,16 @@ model Product {
 
   status ProductStatus @default(DRAFT)
 
+  // Per-SKU listing terms (set by the seller, reviewed by admin)
+  returnPolicy   String   @default("7_DAY_RETURN") // 7_DAY_RETURN | 15_DAY_RETURN | 30_DAY_RETURN | 7_DAY_EXCHANGE | NON_RETURNABLE
+  sellerTier     String   @default("NORMAL") // NORMAL (22% commission) | SPECIAL (42% commission)
+  commissionRate Decimal  @default(22.00) @db.Decimal(5, 2)
+  pickupAddress  Json? // null = seller's registered pickup address; else { line1, city, state, pincode, shipwayWarehouseId? }
+
+  // Moderation
+  rejectionReason String?
+  reviewedAt      DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -766,6 +776,13 @@ model BbpsTransaction {
   disputeRefId  String? // Setu dispute `referenceId`
   disputeStatus String?
   rawPayload    Json? // Last event payload that changed this row
+  /// Cikka Pay reward decision (set once, on the success webhook).
+  /// rewardSeq = this payment's position among rewarded-decided payments on the same bill/card in the same cycle (1 = first).
+  rewardSeq          Int?
+  /// FULL | TIER1 | NONE (4th+ payment) | MICRO_CAP (over the ≤ ₹50 limit)
+  rewardTier         String?
+  rewardPoints       Int?
+  rewardCashbackPaise Int?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -774,6 +791,7 @@ model BbpsTransaction {
   @@index([refId])
   @@index([bbpsTxnId])
   @@index([status])
+  @@index([userId, billerId, mobileNumber])
   @@map("bbps_transactions")
 }
 
@@ -1543,4 +1561,42 @@ model RewardConfigAudit {
 
   @@index([createdAt])
   @@map("reward_config_audit")
+}
+
+// ============================================================
+// REWARD HOLD — rewards shown instantly after a bill payment, before Setu confirms it.
+// Display-only: never part of UserWallet, so held rewards can't be spent or withdrawn.
+//   HELD     → shown in the wallet total as "on hold"
+//   RELEASED → Setu confirmed success; the real credit was written to the ledger
+//   VOIDED   → payment failed / refunded; the hold disappears, older balance untouched
+// A HELD row past expiresAt is treated as VOIDED (no cron needed).
+// ============================================================
+
+enum RewardHoldStatus {
+  HELD
+  RELEASED
+  VOIDED
+}
+
+model RewardHold {
+  id        String           @id @default(uuid())
+  userId    String
+  source    String           @default("BBPS")
+  sessionId String
+  status    RewardHoldStatus @default(HELD)
+
+  points      Int     @default(0)
+  cashPaise   Int     @default(0)
+  amountPaise Int     @default(0)
+  billerName  String?
+  tier        String?
+
+  expiresAt  DateTime
+  resolvedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([userId, sessionId])
+  @@index([userId, status])
+  @@map("reward_holds")
 }

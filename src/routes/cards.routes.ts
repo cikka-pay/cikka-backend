@@ -3,6 +3,8 @@ import {
   getSavedCardsHandler,
   saveCardTokenHandler,
   deleteCardTokenHandler,
+  tokenizeOrderHandler,
+  tokenizeCompleteHandler,
 } from "../controllers/cards.controller";
 import { requireUserAuth } from "../middleware/auth.middleware";
 
@@ -17,6 +19,10 @@ router.get("/", getSavedCardsHandler);
 
 // POST save card
 router.post("/save", saveCardTokenHandler);
+
+// Save Card for 1-Tap Payments (Razorpay hosted checkout)
+router.post("/tokenize/order", tokenizeOrderHandler);
+router.post("/tokenize/complete", tokenizeCompleteHandler);
 
 // DELETE revoke token
 router.delete("/:id", deleteCardTokenHandler);

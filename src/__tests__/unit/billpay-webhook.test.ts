@@ -293,6 +293,35 @@ describe("fetch, dispute and unknown events", () => {
 });
 
 describe("BBPS slab rewards hook", () => {
+  it("anti-splitting: same card in the same month → full, Tier-1, Tier-1, nothing", async () => {
+    const pay = (n: number, amount: string) =>
+      send({
+        event: "bill_payment_success",
+        ...base({ orderId: `ORD-S${n}`, refId: `REF-S${n}`, txnId: `TXN-S${n}`, amountPaid: amount, billAmount: amount }),
+      });
+    await pay(1, "8000.00");
+    await pay(2, "12000.00");
+    await pay(3, "5000.00");
+    await pay(4, "3000.00");
+    expect(db.txns.map((t) => t.rewardTier)).toEqual(["FULL", "TIER1", "TIER1", "NONE"]);
+    expect(db.txns.map((t) => t.rewardPoints).slice(1)).toEqual([15, 15, 0]);
+    expect(db.txns.slice(1).every((t) => t.rewardCashbackPaise === 0)).toBe(true);
+
+    // A different biller (another card / bill) starts its own count.
+    await send({ event: "bill_payment_success", ...base({ orderId: "ORD-X", refId: "REF-X", txnId: "TXN-X", billerId: "OTHER01" }) });
+    expect(db.txns[4].rewardTier).toBe("FULL");
+  });
+
+  it("micro-payments (≤ ₹50): only 2 rewarded in total across bills", async () => {
+    for (let n = 1; n <= 3; n++) {
+      await send({
+        event: "bill_payment_success",
+        ...base({ orderId: `ORD-M${n}`, refId: `REF-M${n}`, txnId: `TXN-M${n}`, billerId: `B${n}`, amountPaid: "40.00", billAmount: "40.00" }),
+      });
+    }
+    expect(db.txns.map((t) => t.rewardTier)).toEqual(["FULL", "FULL", "MICRO_CAP"]);
+  });
+
   it("does nothing when BBPS_REWARDS_ENABLED is explicitly false", async () => {
     process.env.BBPS_REWARDS_ENABLED = "false";
     await send({ event: "bill_payment_success", ...base({ txnId: "TXN-1" }) });

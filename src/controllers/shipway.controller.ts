@@ -5,7 +5,7 @@ import {
   inferIndianStateFromPincode,
   isGenericCarrierDisplayLabel,
 } from "../services/shipway.service";
-import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
+import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -69,7 +69,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
   }
 
   // Resolve Seller Pickup Warehouse & Pincode from onboarding
-  const sellerWh = await ensureSellerShipwayWarehouse(order.sellerId).catch(() => null);
+  const sellerWh = await ensureOrderShipwayWarehouse(order).catch(() => null);
   const pickupAddress = order.seller?.onboarding?.pickupAddress as any;
   const fromPincode = sellerWh?.pickupPincode || pickupAddress?.pincode || pickupAddress?.pin || "";
   const toPincode = order.pincode || "";
@@ -818,7 +818,9 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
   for (const item of feedItems) {
     const order_id = item.order_id;
     const current_status = item.current_status || item.status_code;
-    const current_status_desc = item.current_status_desc || item.status_desc;
+    // Shipway tracking webhook: readable text is in scans_current_status / api_input.current_status_desc.
+    const current_status_desc =
+      item.current_status_desc || item.status_desc || item.scans_current_status || item.api_input?.current_status_desc;
     const awbno = item.awbno || item.awb_number;
     const carrier = item.carrier || item.carrier_name;
 

@@ -179,7 +179,7 @@ export const CREDIT_CARD_TABLE_SLABS: CashbackSlab[] = [
   { min: 100000.01, max: null, cashbackMin: 33, cashbackMax: 34, cashbackDefault: 33, ciPointsMin: 360, ciPointsMax: 410, label: "> ₹1,00,000" },
 ];
 
-/** Cikka Pay channel using the official table (scale mode, max 2 rewarded payments under ₹50). Used for BOTH credit card and utility bills. */
+/** Cikka Pay credit card channel (Table A, scale mode). The ≤ ₹50 limit is enforced in billpayRewards.service (2 in total across both tables). */
 export const CREDIT_CARD_TABLE_CHANNEL = {
   enabled: true,
   minAmount: 1,
@@ -188,8 +188,33 @@ export const CREDIT_CARD_TABLE_CHANNEL = {
   slabMode: "scale" as const,
   maxRewardedBelow50PerUser: 2,
 };
-/** Same official table for every Cikka Pay payment type. */
-export const CIKKA_PAY_TABLE_CHANNEL = CREDIT_CARD_TABLE_CHANNEL;
+/**
+ * Official Cikka Pay UTILITY reward table (Table B): electricity, recharge, FASTag, loan, insurance, NCMC, OTT, …
+ * Scale mode, contiguous slabs.
+ */
+export const UTILITY_TABLE_SLABS: CashbackSlab[] = [
+  { min: 0, max: 50, cashbackMin: 0, cashbackMax: 0, cashbackDefault: 0, ciPointsMin: 15, ciPointsMax: 15, label: "₹1 – ₹50" },
+  { min: 50.01, max: 200, cashbackMin: 1, cashbackMax: 3, cashbackDefault: 1, ciPointsMin: 15, ciPointsMax: 20, label: "₹51 – ₹200" },
+  { min: 200.01, max: 500, cashbackMin: 4, cashbackMax: 5, cashbackDefault: 4, ciPointsMin: 30, ciPointsMax: 35, label: "₹201 – ₹500" },
+  { min: 500.01, max: 800, cashbackMin: 5, cashbackMax: 6, cashbackDefault: 5, ciPointsMin: 38, ciPointsMax: 42, label: "₹501 – ₹800" },
+  { min: 800.01, max: 1100, cashbackMin: 5, cashbackMax: 6, cashbackDefault: 5, ciPointsMin: 50, ciPointsMax: 57, label: "₹801 – ₹1,100" },
+  { min: 1100.01, max: 1800, cashbackMin: 5, cashbackMax: 6, cashbackDefault: 5, ciPointsMin: 57, ciPointsMax: 65, label: "₹1,101 – ₹1,800" },
+  { min: 1800.01, max: 2500, cashbackMin: 6, cashbackMax: 7, cashbackDefault: 6, ciPointsMin: 65, ciPointsMax: 70, label: "₹1,801 – ₹2,500" },
+  { min: 2500.01, max: 4000, cashbackMin: 6, cashbackMax: 7, cashbackDefault: 6, ciPointsMin: 70, ciPointsMax: 75, label: "₹2,501 – ₹4,000" },
+  { min: 4000.01, max: 9000, cashbackMin: 7, cashbackMax: 11, cashbackDefault: 7, ciPointsMin: 75, ciPointsMax: 90, label: "₹4,001 – ₹9,000" },
+  { min: 9000.01, max: 12000, cashbackMin: 12, cashbackMax: 14, cashbackDefault: 12, ciPointsMin: 90, ciPointsMax: 150, label: "₹9,001 – ₹12,000" },
+  { min: 12000.01, max: null, cashbackMin: 15, cashbackMax: 15, cashbackDefault: 15, ciPointsMin: 150, ciPointsMax: 220, label: "> ₹12,000" },
+];
+
+export const UTILITY_TABLE_CHANNEL = {
+  enabled: true,
+  minAmount: 1,
+  ciPointsPerRupeePaid: 0.1, // unused in scale mode; kept for schema compatibility
+  slabs: UTILITY_TABLE_SLABS,
+  slabMode: "scale" as const,
+  maxRewardedBelow50PerUser: 2,
+};
+
 
 const PAY_SLABS: CashbackSlab[] = [
   { min: 0, max: 99.99, cashbackMin: 2, cashbackMax: 2, cashbackDefault: 2, label: "< ₹100" },
@@ -233,7 +258,7 @@ export const DEFAULT_REWARD_CONFIG: RewardConfig = {
   },
   pay: {
     creditCard: CREDIT_CARD_TABLE_CHANNEL,
-    utility: CIKKA_PAY_TABLE_CHANNEL,
+    utility: UTILITY_TABLE_CHANNEL,
     perUserMonthlyCapRupees: null,
     tierThresholds: { premium: 20000, vip: 50000 },
   },
