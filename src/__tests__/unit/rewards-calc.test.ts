@@ -146,29 +146,19 @@ describe("RewardsCalcService - Unified Calculation Engine", () => {
   });
 
   describe("3. Reward Store Redemption Billing & Zero Rewards Rule", () => {
-    it("standard delivery charges ₹11.79 platform fee with 0 cashback and 0 points earned", () => {
-      const standard = RewardsCalcService.calculateRewardsStoreRedemption(2500, 2500, false);
+    it("charges the ₹11.79 platform fee with 0 cashback and 0 points earned", () => {
+      const standard = RewardsCalcService.calculateRewardsStoreRedemption(2500, 2500);
       expect(standard.productValue).toBe(2500);
       expect(standard.pointsBurned).toBe(2500);
       expect(standard.cashbackEarned).toBe(0);
       expect(standard.ciPointsEarned).toBe(0);
       expect(standard.customerPlatformFee).toBe(9.99);
       expect(standard.customerPlatformFeeGst).toBe(1.80);
-      expect(standard.expressDeliveryFee).toBe(0);
       expect(standard.totalPayableByCustomer).toBe(11.79);
     });
 
-    it("express delivery adds ₹50.00 surcharge making total payable ₹61.79", () => {
-      const express = RewardsCalcService.calculateRewardsStoreRedemption(5000, 5000, true);
-      expect(express.productValue).toBe(5000);
-      expect(express.pointsBurned).toBe(5000);
-      expect(express.isExpress).toBe(true);
-      expect(express.expressDeliveryFee).toBe(50);
-      expect(express.totalPayableByCustomer).toBe(61.79);
-    });
-
     it("exact custom points required are deducted", () => {
-      const custom = RewardsCalcService.calculateRewardsStoreRedemption(1500, 1850, false);
+      const custom = RewardsCalcService.calculateRewardsStoreRedemption(1500, 1850);
       expect(custom.pointsBurned).toBe(1850);
       expect(custom.totalPayableByCustomer).toBe(11.79);
     });

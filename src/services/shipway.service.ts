@@ -1,5 +1,6 @@
 import axios from "axios";
 import { config } from "../config/env";
+import { prisma } from "../config/prisma";
 
 const SHIPWAY_PRIMARY_URL = "https://app.shipway.com/api";
 const SHIPWAY_SECONDARY_URL = "https://shipway.in/api";
@@ -30,7 +31,8 @@ export interface ShipwayPushOrderDTO {
     product_code: string;
     product_quantity: string | number;
   }>;
-  shipping_mode?: "standard" | "express_24_48h";
+  /** Package weight in kg. If omitted it is computed from the order's products (weightGrams × qty). */
+  weight_kg?: number;
 }
 
 export interface OptimalCarrierSelection {
@@ -133,33 +135,11 @@ export const SHIPWAY_STATUS_MAP: Record<string, { description: string; category:
 export function isGenericCarrierDisplayLabel(carrier?: string | null): boolean {
   const normalized = (carrier || "").trim();
   if (!normalized) return true;
-  return /^(36-?hr\s*priority\s*air\s*express|standard\s*express\s*delivery|standard\s*delivery|express\s*delivery)$/i.test(
+  return /^(36-?hr\s*priority\s*air\s*express|standard\s*express\s*delivery|standard\s*delivery|express\s*delivery)(\s*\([^)]*\))?$/i.test(
     normalized
   );
 }
 
-/**
- * Determines whether an order was placed with Express (24-48h / 36h) delivery,
- * checking explicit request mode, Settlement ledgerBreakdown, and courier label.
- */
-export function resolveOrderExpressMode(
-  order: { courier?: string | null; settlements?: Array<{ ledgerBreakdown?: unknown }> },
-  explicitShippingMode?: string | null
-): boolean {
-  if (explicitShippingMode === "express_24_48h") return true;
-  if (
-    order.settlements?.some((s) => {
-      const lb = s.ledgerBreakdown as Record<string, unknown> | null | undefined;
-      return lb?.isExpress === true || Number(lb?.expressDeliveryFee || 0) > 0;
-    })
-  ) {
-    return true;
-  }
-  const courier = (order.courier || "").trim();
-  if (!courier) return false;
-  if (/24-48|48h|36-?hr|priority\s*air/i.test(courier)) return true;
-  return !/standard/i.test(courier) && /express/i.test(courier);
-}
 
 export function inferIndianStateFromPincode(pincode?: string | null, city?: string | null): string {
   const pin = String(pincode || "").replace(/\D/g, "");
@@ -210,11 +190,35 @@ function getCredentials() {
 
 function getAuthHeader() {
   const { username, password } = getCredentials();
-  if (!username || !password) return {};
+  if (!username || !password) {
+    // Never call Shipway unauthenticated in production (config/env.ts also blocks this at boot).
+    if (config.isProduction) throw new Error("Shipway credentials are missing");
+    return {};
+  }
   const token = Buffer.from(`${username}:${password}`).toString("base64");
   return {
     Authorization: `Basic ${token}`,
   };
+}
+
+/**
+ * Package weight (kg) of an order from its products' weightGrams × quantity.
+ * Falls back to 0.5 kg only when no product in the order has a weight set.
+ */
+async function orderWeightKg(orderNumber?: string): Promise<number> {
+  const DEFAULT_KG = 0.5;
+  if (!orderNumber) return DEFAULT_KG;
+  const order = await prisma.order
+    .findFirst({
+      where: { OR: [{ orderNumber }, { id: orderNumber }] },
+      select: { items: { select: { quantity: true, product: { select: { weightGrams: true } } } } },
+    })
+    .catch(() => null);
+  const grams = (order?.items || []).reduce(
+    (sum, it) => sum + (it.product?.weightGrams || 0) * Math.max(1, it.quantity || 1),
+    0
+  );
+  return grams > 0 ? Math.max(0.05, Math.round((grams / 1000) * 100) / 100) : DEFAULT_KG;
 }
 
 export const shipwayService = {
@@ -346,10 +350,14 @@ export const shipwayService = {
 
     const creds = getCredentials();
     const authHeaders = getAuthHeader();
+    const weightKg = data.weight_kg && data.weight_kg > 0 ? data.weight_kg : await orderWeightKg(data.order_id);
 
     // Ekart & other Shipway carriers strictly reject special characters in name/addressLine1
-    const cleanFullName = (data.customer_name || "Cikka Customer")
-      .replace(/^.*?(?:·|•|\||-)\s*/u, "") // strip "HOME · " / "WORK · " prefix if present
+    // Keep the buyer's full name. Only strip an address-label prefix ("HOME · ") and the internal
+    // Rewards Store suffix (" (RDM-123456)"); hyphenated names stay intact.
+    const cleanFullName = (data.customer_name || "")
+      .replace(/\s*\((?:RDM|ORD)-[^)]*\)\s*$/i, "")
+      .replace(/^(?:home|work|office|other)\s*[·•|]\s*/iu, "")
       .replace(/[^A-Za-z\s]/g, " ")
       .replace(/\s+/g, " ")
       .trim();
@@ -393,8 +401,7 @@ export const shipwayService = {
         data.pickup_pincode,
         data.pincode,
         data.payment_type === "COD" ? "cod" : "prepaid",
-        0.5,
-        data.shipping_mode || "standard"
+        weightKg
       );
       if (optimal) {
         selectedCarrierInfo = optimal;
@@ -410,28 +417,17 @@ export const shipwayService = {
         const hint = isGenericCarrierDisplayLabel(data.carrier_name)
           ? ""
           : (data.carrier_name || "").toLowerCase().replace(/\s*\([^)]*\)/g, "").trim();
-        const expressCarrier =
-          data.shipping_mode === "express_24_48h"
-            ? activeCarriers.find((c: any) =>
-                /\b(air|express|priority)\b/i.test(String(c.name || c.courier_name || ""))
-              )
-            : undefined;
         const matched =
           (hint &&
             activeCarriers.find((c: any) =>
               String(c.name || c.courier_name || "").toLowerCase().includes(hint.split(" ")[0])
             )) ||
-          expressCarrier ||
           activeCarriers[0];
         if (matched) {
           selectedCarrierInfo = {
             carrier_id: matched.id || matched.carrier_id,
             courier_name: matched.name || matched.courier_name || data.carrier_name,
-            selection_reason: hint
-              ? "Matched Active Shipway Carrier"
-              : expressCarrier
-                ? "Default Express Active Shipway Carrier"
-                : "Default Active Shipway Carrier",
+            selection_reason: hint ? "Matched Active Shipway Carrier" : "Default Active Shipway Carrier",
           };
           console.log(`[Carrier Fallback -> /getcarrier] Order #${data.order_id}: ${selectedCarrierInfo.courier_name} (ID: ${selectedCarrierInfo.carrier_id})`);
         }
@@ -507,7 +503,7 @@ export const shipwayService = {
       shipping_lastname: lastName,
       shipping_phone: cleanPhone,
       shipping_zipcode: data.pincode || "",
-      order_weight: "0.5",
+      order_weight: String(weightKg),
       order_date: data.order_date || new Date().toISOString().replace("T", " ").slice(0, 19),
     };
 
@@ -710,22 +706,22 @@ export const shipwayService = {
       if (trackingRes.status === "success" && trackingRes.tracking_details) {
         const td = trackingRes.tracking_details;
         const shipDetail = Array.isArray(td.shipment_details) ? td.shipment_details[0] || {} : {};
-        const statusCode = td.shipment_status || shipDetail.current_status || "INT";
-        const mappedStatus = SHIPWAY_STATUS_MAP[statusCode]?.description || shipDetail.current_status || "In Transit";
+        const statusCode = td.shipment_status || shipDetail.current_status || "";
+        const mappedStatus = SHIPWAY_STATUS_MAP[statusCode]?.description || shipDetail.current_status || "";
 
         return {
           status: "Success",
           response: {
             current_status: mappedStatus,
             current_status_code: statusCode,
-            carrier: shipDetail.courier_name || "Bluedart Express",
-            from: shipDetail.origin || "Origin Warehouse",
-            to: shipDetail.destination || "Destination Hub",
-            customer_name: shipDetail.consignee_name || "Cikka Customer",
+            carrier: shipDetail.courier_name || "",
+            from: shipDetail.origin || "",
+            to: shipDetail.destination || "",
+            customer_name: shipDetail.consignee_name || "",
             pickup_date: shipDetail.pickup_date || null,
             delivered_date: shipDetail.delivered_date || null,
             awbno: cleanId,
-            track_url: td.track_url || `https://app.shipway.com/t/${cleanId}`,
+            track_url: td.track_url || "",
             scans: td.tracking_history || [],
             rawResponse: td,
           },
@@ -754,22 +750,23 @@ export const shipwayService = {
 
         if (response.data && response.data.response) {
           const res = response.data.response;
-          const statusCode = res.current_status_code || "INT";
-          const mappedStatus = SHIPWAY_STATUS_MAP[statusCode]?.description || res.current_status || "In Transit";
+          const statusCode = res.current_status_code || "";
+          const mappedStatus = SHIPWAY_STATUS_MAP[statusCode]?.description || res.current_status || "";
 
           return {
             status: response.data.status || "Success",
             response: {
               current_status: mappedStatus,
               current_status_code: statusCode,
-              carrier: res.carrier || "Bluedart Express",
-              from: res.from || "Mumbai Central Hub",
-              to: res.to || "Destination Hub",
-              customer_name: res.customer_name || "Cikka Mall Customer",
+              carrier: res.carrier || "",
+              from: res.from || "",
+              to: res.to || "",
+              customer_name: res.customer_name || "",
               order_data: res.order_data || "",
-              pickup_date: res.pickup_date || new Date().toISOString().split("T")[0],
-              time: res.time || "10:30 AM",
-              awbno: res.awbno || `AWB${cleanId.slice(-6)}`,
+              pickup_date: res.pickup_date || null,
+              time: res.time || "",
+              awbno: res.awbno || "",
+              scans: Array.isArray(res.scan) ? res.scan : Array.isArray(res.scans) ? res.scans : [],
             },
           };
         }
@@ -780,31 +777,16 @@ export const shipwayService = {
       }
     }
 
-    // Default initial tracking state for newly booked orders awaiting courier physical pickup
-    const statusCode = "SCH";
-    const mappedStatus = SHIPWAY_STATUS_MAP[statusCode]?.description || "Shipment Booked / Ready for Pickup";
+    // Shipway had nothing for this id (or was unreachable). Never invent a status, carrier or AWB.
     return {
-      status: "Success",
+      status: "Unavailable",
       response: {
-        current_status: mappedStatus,
-        current_status_code: statusCode,
-        carrier: "Delhivery (0.5kg)",
-        from: "Gurgaon Fulfillment Hub (122008)",
-        to: "Destination Delivery Hub",
-        customer_name: "Cikka Customer",
-        order_data: "",
-        pickup_date: new Date().toISOString().split("T")[0],
-        time: "Awaiting Courier Pickup",
-        awbno: cleanId,
-        scans: [
-          {
-            status: "Shipment Created & Manifested",
-            location: "Seller Fulfillment Center",
-            time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-            remarks: "Shipment manifested. Awaiting physical carrier pickup scan.",
-          },
-        ],
-      },
+        current_status: "Tracking not available yet",
+        current_status_code: "",
+        carrier: "",
+        awbno: "",
+        scans: [],
+      } as any,
     };
   },
 
@@ -913,8 +895,8 @@ export const shipwayService = {
    * Endpoint: GET https://app.shipway.com/api/getshipwaycarrierrates
    */
   async getCarrierRates(
-    fromPincode: string = "122008",
-    toPincode: string = "110001",
+    fromPincode: string,
+    toPincode: string,
     paymentType: "prepaid" | "cod" = "prepaid",
     weight: number = 0.5
   ): Promise<{ status: string; rate_card?: any[]; error?: string }> {
@@ -1090,7 +1072,7 @@ export const shipwayService = {
       });
 
       const resData = response.data;
-      console.log(`[Shipway Add Warehouse Response]:`, JSON.stringify(resData));
+      console.log(`[Shipway Add Warehouse] status=${resData?.status ?? resData?.success ?? "?"}`);
       const whId =
         resData?.warehouse_response?.warehouse_id ||
         resData?.warehouse_response?.id ||
@@ -1205,17 +1187,67 @@ export const shipwayService = {
   },
 
   /**
-   * Automatic Carrier Selection Algorithm
-   * Supports:
-   * 1. 'standard' (default): 4-5 Days SLA Window with ₹9.00 price difference rule.
-   * 2. 'express_24_48h': Super-Fast 24-48 Hours Delivery SLA (1-2 Days) for +₹50 customer express fee tier.
+   * Cancel a booked order in Shipway (docs: apidocs.shipway.com → Shipment Booking).
+   *  1. POST /api/Cancel/        { awb_number: [awb] }  unassigns the shipment from the courier.
+   *     Only allowed while processing/manifested, i.e. NOT In-Transit, Delivered or RTO.
+   *  2. POST /api/Cancelorders/  { order_ids: [id] }    cancels the order (only New / On-hold orders).
+   * Returns ok=false with a reason when Shipway refuses (e.g. already picked up / dispatched);
+   * callers must then NOT cancel the order.
+   */
+  async cancelOrder(params: { orderNumber: string; awb?: string | null }): Promise<{ ok: boolean; message: string }> {
+    const { orderNumber, awb } = params;
+    if (config.shipwayMockMode) {
+      return { ok: true, message: "[Mock] Shipway order cancelled" };
+    }
+    const headers = { "Content-Type": "application/json", ...getAuthHeader() };
+
+    if (awb) {
+      try {
+        const res = await axios.post(`${SHIPWAY_PRIMARY_URL}/Cancel/`, { awb_number: [awb] }, { headers, timeout: 15000 });
+        const d = res.data || {};
+        const succeeded = String(d.shipment_success_tracking_numbers || "").split(",").map((x: string) => x.trim()).includes(String(awb));
+        if (!(d.success === true || succeeded)) {
+          return { ok: false, message: d.message || "Shipway refused to cancel the shipment (it may already be picked up)." };
+        }
+      } catch (err: any) {
+        return { ok: false, message: err.response?.data?.message || err.message || "Shipway cancel shipment failed" };
+      }
+    }
+
+    try {
+      const res = await axios.post(`${SHIPWAY_PRIMARY_URL}/Cancelorders/`, { order_ids: [orderNumber] }, { headers, timeout: 15000 });
+      const rows: any[] = Array.isArray(res.data) ? res.data : [res.data];
+      const row = rows.find((r) => String(r?.order_id) === String(orderNumber)) || rows[0] || {};
+      if (row.success === true) return { ok: true, message: row.message || "Order cancelled in Shipway" };
+      // Never pushed to Shipway: nothing to cancel there.
+      if (/not found/i.test(String(row.message || ""))) return { ok: true, message: "Order was not in Shipway" };
+      return { ok: false, message: row.message || "Shipway refused to cancel the order." };
+    } catch (err: any) {
+      return { ok: false, message: err.response?.data?.message || err.message || "Shipway cancel order failed" };
+    }
+  },
+
+  /**
+   * Can Shipway deliver (prepaid) to this pincode?
+   *  true  = at least one courier serves it
+   *  false = Shipway answered with an empty courier list (clearly not serviceable)
+   *  null  = unknown (Shipway unreachable / unexpected response). Callers must NOT block on null.
+   */
+  async isPincodeServiceable(pincode: string): Promise<boolean | null> {
+    if (!/^\d{6}$/.test(String(pincode || ""))) return false;
+    const res = await this.checkPincodeServiceable(pincode, "P");
+    if (res.status !== "success" || !Array.isArray(res.serviceability)) return null;
+    return res.serviceability.length > 0;
+  },
+
+  /**
+   * Automatic Carrier Selection: 4-5 day SLA window with the ₹9.00 price-difference rule.
    */
   async selectOptimalCarrier(
-    fromPincode: string = "122008",
-    toPincode: string = "110001",
+    fromPincode: string,
+    toPincode: string,
     paymentType: "prepaid" | "cod" = "prepaid",
-    weight: number = 0.5,
-    shippingMode: "standard" | "express_24_48h" = "standard"
+    weight: number = 0.5
   ): Promise<OptimalCarrierSelection | null> {
     const ratesRes = await this.getCarrierRates(fromPincode, toPincode, paymentType, weight);
     const rateCard = ratesRes.rate_card;
@@ -1312,50 +1344,13 @@ export const shipwayService = {
     });
 
     console.log(
-      `[Carrier Selection] ${fromPincode} -> ${toPincode} (${shippingMode}):`,
+      `[Carrier Selection] ${fromPincode} -> ${toPincode}:`,
       processedCandidates
         .map((c) => `${c.courier_name}(ID:${c.carrier_id}, ${c.has_real_etd ? `${c.estimated_days}d` : "no-etd"}, ₹${c.delivery_charge})`)
         .join(" | ")
     );
 
-    // MODE 2: 24-48 Hours Express Mode — pick the fastest carrier delivering in 1 or max 2 days
-    if (shippingMode === "express_24_48h") {
-      // Filter ONLY carriers whose actual Shipway ETD is 1 to 2 days (24-48h), 1-day before 2-day, then lowest charge
-      const express48hCandidates = processedCandidates
-        .filter((c) => c.has_real_etd && c.estimated_days >= 1 && c.estimated_days <= 2)
-        .sort((a, b) => a.estimated_days - b.estimated_days || a.delivery_charge - b.delivery_charge);
-
-      if (express48hCandidates.length > 0) {
-        const winner = express48hCandidates[0];
-        return {
-          carrier_id: winner.carrier_id,
-          courier_name: winner.courier_name,
-          delivery_charge: winner.delivery_charge,
-          rto_charge: winner.rto_charge,
-          estimated_days: winner.estimated_days,
-          selection_reason: `Selected Fastest 24-48h Partner (${winner.estimated_days} Day SLA) at ₹${winner.delivery_charge}`,
-          all_candidates: processedCandidates,
-        };
-      }
-
-      // If no carrier has <= 2d ETD on this route, pick the carrier with the lowest actual ETD (never match "Express" by name)
-      const fastestRealEtd = [...processedCandidates]
-        .filter((c) => c.has_real_etd)
-        .sort((a, b) => a.estimated_days - b.estimated_days || a.delivery_charge - b.delivery_charge)[0];
-      if (fastestRealEtd) {
-        return {
-          carrier_id: fastestRealEtd.carrier_id,
-          courier_name: fastestRealEtd.courier_name,
-          delivery_charge: fastestRealEtd.delivery_charge,
-          rto_charge: fastestRealEtd.rto_charge,
-          estimated_days: fastestRealEtd.estimated_days,
-          selection_reason: `Selected Fastest Available Route Partner (${fastestRealEtd.estimated_days}d SLA) at ₹${fastestRealEtd.delivery_charge}`,
-          all_candidates: processedCandidates,
-        };
-      }
-    }
-
-    // MODE 1: Standard Shipping Mode (4-5 Days SLA with ₹9.00 price difference rule)
+    // Standard Shipping Mode (4-5 Days SLA with ₹9.00 price difference rule)
     const validSlaCandidates = processedCandidates.filter((c) => c.estimated_days <= 5);
 
     if (validSlaCandidates.length > 0) {
@@ -1435,7 +1430,7 @@ export const shipwayService = {
     refundAmount: number;
     carrierName?: string;
   }): Promise<{ status: string; reverseAwb?: string; courier: string; labelUrl?: string; message: string }> {
-    const courier = data.carrierName || "Delhivery Reverse Express";
+    const courier = data.carrierName || "";
 
     if (config.shipwayMockMode) {
       const mockReverseAwb = `REV-LOCAL-${Math.floor(10000000 + Math.random() * 90000000)}`;
@@ -1487,21 +1482,21 @@ export const shipwayService = {
         const realAwb = response.data.awb_number || response.data.return_id || response.data.rma_number;
         return {
           status: "success",
-          reverseAwb: realAwb,
+          reverseAwb: realAwb ? String(realAwb) : undefined,
           courier: response.data.carrier_name || courier,
-          labelUrl: realAwb ? `https://app.shipway.com/label/${realAwb}` : undefined,
-          message: "Reverse pickup scheduled successfully with Shipway",
+          labelUrl: response.data.label_url || undefined,
+          message: realAwb
+            ? "Reverse pickup scheduled successfully with Shipway"
+            : "Reverse pickup accepted by Shipway; tracking number will arrive via webhook.",
         };
       }
+      const reason = response.data?.message || response.data?.error || "Shipway rejected the reverse pickup request";
+      return { status: "failed", courier, message: String(reason) };
     } catch (err: any) {
-      console.warn(`[Shipway Reverse Pickup Notice]: ${err.message}.`);
+      const reason = err.response?.data?.message || err.message || "Shipway request failed";
+      console.warn(`[Shipway Reverse Pickup Error]: ${reason}`);
+      return { status: "failed", courier, message: String(reason) };
     }
-
-    return {
-      status: "success",
-      courier,
-      message: "Reverse pickup request pushed to Shipway. Awaiting carrier allocation.",
-    };
   },
 
   /**

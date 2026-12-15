@@ -4,6 +4,7 @@ import { prisma } from "../config/prisma";
 import { Prisma } from "../generated/prisma/client";
 import { walletService } from "../services/wallet.service";
 import { DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
+import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
 async function getValidSellerId(req: Request): Promise<string> {
@@ -522,7 +523,6 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
     });
   }
 
-  const expressFee = deliveryOption === "express" ? 50 : 0;
   const authUserId = (req as any).user?.id as string | undefined;
 
   if (useCashback && !authUserId) {
@@ -557,8 +557,12 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
   const platformFeeGst = round2(platformFee * (DEFAULT_SETTLEMENT_CONFIG.gstRate / 100));
   const platformFeeTotal = round2(platformFee + platformFeeGst);
 
-  const total = Math.max(0, round2(subtotal + expressFee + platformFeeTotal - totalDiscount));
+  const total = Math.max(0, round2(subtotal + platformFeeTotal - totalDiscount));
   const totalPaise = Math.round(total * 100);
+
+  // Deliverability of the buyer's pincode (null = could not check; never blocks on null).
+  const quotePincode = String(req.body?.pincode || "").trim();
+  const serviceable = /^\d{6}$/.test(quotePincode) ? await shipwayService.isPincodeServiceable(quotePincode) : null;
   const quoteId = `quote_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   res.status(200).json({
@@ -579,7 +583,6 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
       total_paise: Math.round(totalDiscount * 100),
     },
     fees: {
-      express_delivery_fee: expressFee,
       platform_fee: platformFee,
       platform_fee_gst: platformFeeGst,
       platform_fee_total: platformFeeTotal,
@@ -588,7 +591,8 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
     total,
     total_paise: totalPaise,
     requires_payment: total > 0,
-    notes: [],
+    delivery: { pincode: quotePincode || null, serviceable },
+    notes: serviceable === false ? ["We don't deliver to this pincode yet."] : [],
   });
 });
 

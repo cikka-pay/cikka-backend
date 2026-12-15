@@ -1,4 +1,5 @@
 import kycAdminRoutes from "./kyc-admin.routes";
+import profileCompletionRoutes from "./profile-completion.routes";
 import { Router } from "express";
 import { optionalUserAuth, requireSellerAuth } from "../middleware/auth.middleware";
 import adminRoutes from "./admin.routes";
@@ -65,6 +66,7 @@ router.use("/support-admin", supportAdminRoutes);
 router.use("/auth", authRoutes);
 router.use("/user-auth", userAuthRoutes);
 router.use("/customer-auth", userAuthRoutes); // Backward compatibility alias
+router.use("/user/profile-completion", profileCompletionRoutes); // Complete-profile flow
 router.use("/user/address", userAddressRoutes);
 router.use("/user/addresses", userAddressRoutes);
 router.use("/user-address", userAddressRoutes);

@@ -5,6 +5,22 @@ import { otpService } from "../external";
 import { signUserToken } from "../utils/jwt";
 import { normalizePhone } from "../utils/phone";
 import { generateOtp, isOtpValid } from "./auth.service";
+import { findUserByAlternatePhone, maskPhone } from "./profileCompletion.service";
+
+/**
+ * If `phone` is not anyone's main number but IS a verified alternate number, returns the
+ * owning account. Login with an alternate number always goes to that account, and the OTP is
+ * meant for its MAIN number — so the alternate number never creates an account of its own.
+ */
+async function resolveAlternateLogin(phone: string): Promise<{ id: string; phone: string } | null> {
+  try {
+    const primary = await prisma.user.findUnique({ where: { phone }, select: { id: true, phoneVerified: true } });
+    if (primary?.phoneVerified) return null;
+    return await findUserByAlternatePhone(phone);
+  } catch {
+    return null;
+  }
+}
 
 // In-memory OTP store for transient verification (production uses Redis/Cache)
 const pendingOtps = new Map<string, { code: string; expiresAt: Date }>();
@@ -45,6 +61,23 @@ export async function sendUserOtpService(phoneRaw: string) {
       isDev: true,
       isExistingUser: false,
       isVerified: false,
+    };
+  }
+
+  // Alternate-number login: OTP goes to the account's MAIN number; no user is created here.
+  const altOwner = await resolveAlternateLogin(phone);
+  if (altOwner) {
+    const otp = "111111"; // mock until real SMS is wired (same as the main login below)
+    pendingOtps.set(phone, { code: otp, expiresAt });
+    console.log(`[user-auth] Alternate-number login for ${phone} -> OTP to main number ${maskPhone(altOwner.phone)}`);
+    return {
+      otp,
+      devOtp: otp,
+      isDev: true,
+      isExistingUser: true,
+      isVerified: false,
+      viaAlternate: true,
+      otpSentTo: maskPhone(altOwner.phone),
     };
   }
 
@@ -162,6 +195,10 @@ export async function verifyUserOtpService(
   // Clear OTP state
   pendingOtps.delete(phone);
 
+  // Alternate-number login → sign in to the account that owns it (by its main number).
+  const altOwner = isDevBypassPhone(phone) ? null : await resolveAlternateLogin(phone);
+  const loginPhone = altOwner ? altOwner.phone : phone;
+
   let isExistingUser = false;
   let isVerified = false;
   let referralApplied = false;
@@ -179,20 +216,20 @@ export async function verifyUserOtpService(
   };
 
   try {
-    const existing = await prisma.user.findUnique({ where: { phone } });
+    const existing = await prisma.user.findUnique({ where: { phone: loginPhone } });
     if (existing && existing.phoneVerified) {
       isExistingUser = true;
     }
 
     const isBypass = isDevBypassPhone(phone);
     let dbUser = await prisma.user.upsert({
-      where: { phone },
+      where: { phone: loginPhone },
       update: {
         phoneVerified: true,
         ...(isBypass ? { ciPoints: 100000, cashbackBalance: 10000.00 } : {}),
       },
       create: {
-        phone,
+        phone: loginPhone,
         phoneVerified: true,
         ciPoints: isBypass ? 100000 : 0,
         cashbackBalance: isBypass ? 10000.00 : 0.00,

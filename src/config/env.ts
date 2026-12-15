@@ -127,3 +127,23 @@ export const config = {
 };
 
 
+
+// ── Production safety: Shipway must be live and authenticated ──────────────────
+// Never crash the whole API over Shipway config (payments, auth, bill pay must stay up). Instead:
+//  - mock mode is forced OFF in production (shipments are never faked),
+//  - missing credentials make every Shipway call fail loudly (see shipway.service getAuthHeader),
+//  - a CRITICAL log line is printed at boot so ops can see what to fix in Cloud Run env vars.
+if (config.isProduction) {
+  const problems: string[] = [];
+  if (config.shipwayMockMode) {
+    problems.push("Shipway mock mode was requested (SHIPWAY_MOCK_MODE / SHIPWAY_MOCK / EXTERNAL_SERVICES_MODE=stub); forced OFF");
+    config.shipwayMockMode = false;
+  }
+  if (!config.shipwayUsername || !config.shipwayLicenseKey) {
+    problems.push("SHIPWAY_USERNAME / SHIPWAY_LICENSE_KEY missing: packing, tracking, cancellation and returns will fail");
+  }
+  if (!process.env.SHIPWAY_WEBHOOK_TOKEN) {
+    problems.push("SHIPWAY_WEBHOOK_TOKEN missing: Shipway status webhooks will be rejected (503)");
+  }
+  for (const p of problems) console.error(`[CRITICAL][config] ${p}`);
+}

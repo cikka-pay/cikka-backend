@@ -1,16 +1,23 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
-import { OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
+import { NotificationType, OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { orderSlaService } from "../services/order-sla.service";
 import {
   inferIndianStateFromPincode,
   isGenericCarrierDisplayLabel,
-  resolveOrderExpressMode,
   shipwayService,
 } from "../services/shipway.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
+import { razorpayService } from "../services/razorpay.service";
+import { razorpayRouteService } from "../services/razorpayRoute.service";
+import { RewardsCalcService } from "../services/rewardsCalc.service";
+import { restoreMallCashbackForOrder } from "../services/mallCashback.service";
+import { paymentOrderIdOf, reverseMallPurchaseRewards } from "../services/orderRewardsReversal.service";
+import { DEFAULT_SETTLEMENT_CONFIG } from "../services/settlementCalculator.service";
+import { canTransition, startDeliveryHold } from "../services/orderStatusMachine";
+import { applySellerStrike } from "../services/sellerOrderOps.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 
@@ -259,6 +266,27 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     return;
   }
 
+  // Status can only move forward (see services/orderStatusMachine.ts).
+  if (status && !canTransition(order.status, status as OrderStatus)) {
+    res.status(400).json({
+      success: false,
+      code: "INVALID_STATUS_TRANSITION",
+      error: `An order that is ${order.status} can't be changed to ${status}.`,
+    });
+    return;
+  }
+
+  // Seller cancellation (dashboard): shared with the WhatsApp [Cancel Order] button.
+  if (status === OrderStatus.CANCELLED && order.status !== OrderStatus.CANCELLED) {
+    const result = await cancelOrderBySeller(order, "Cancelled by seller from the dashboard");
+    if (!result.ok) {
+      res.status(result.httpStatus).json({ success: false, code: result.code, error: result.error });
+      return;
+    }
+    res.status(200).json({ success: true, data: result.order });
+    return;
+  }
+
   let assignedAwb = trackingNumber || order.trackingNumber;
   let assignedCourier = courier || order.courier;
   let assignedShipwayOrderId = order.shipwayOrderId;
@@ -274,8 +302,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     const toEmail = order.customerEmail || "customer@cikka.club";
     const toPhone = order.customerPhone || "";
 
-    // Preserve Express 24-48h mode from settlement/order/request and avoid passing generic UI labels as courier
-    const isExpressOrder = resolveOrderExpressMode(order, req.body.shippingMode);
+    // Don't pass generic UI labels ("Standard Delivery") as a courier hint.
     const carrierHint = isGenericCarrierDisplayLabel(assignedCourier) ? undefined : assignedCourier || undefined;
 
     const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
@@ -292,7 +319,6 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       pickup_pincode: fromPincode,
       warehouse_id: sellerWh?.warehouseId,
       return_warehouse_id: sellerWh?.warehouseId,
-      shipping_mode: isExpressOrder ? "express_24_48h" : "standard",
       total_amount: Number(order.totalAmount),
       carrier_name: carrierHint,
       products: order.items?.map((it) => ({
@@ -317,10 +343,14 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     assignedLabelUrl = pushRes.label_url || assignedLabelUrl;
   }
 
+  const markDelivered = status === OrderStatus.DELIVERED && order.status !== OrderStatus.DELIVERED;
+  const deliveredAt = markDelivered ? order.deliveredAt || new Date() : undefined;
+
   const updatedOrder = await prisma.order.update({
     where: { id },
     data: {
       status,
+      ...(deliveredAt && { deliveredAt }),
       trackingNumber: assignedAwb,
       courier: assignedCourier,
       shipwayOrderId: assignedShipwayOrderId,
@@ -328,6 +358,13 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       shippingLabelUrl: assignedLabelUrl,
     },
   });
+
+  // Manual "Delivered" starts the T+7 payout hold, same as the courier's delivery event.
+  if (deliveredAt) {
+    await startDeliveryHold(updatedOrder, deliveredAt).catch((e) =>
+      console.warn(`[updateOrderStatus] T+7 hold for #${updatedOrder.orderNumber}: ${e.message}`)
+    );
+  }
 
   if (updatedOrder.userId) {
     const firstItemRow = await prisma.orderItem.findFirst({
@@ -559,6 +596,206 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
  * POST /api/user/orders/:id/cancel
  * Cancel an order if it is still PENDING or PACKED
  */
+/**
+ * If the seller already packed the order, it is booked in Shipway: cancel it there first.
+ * ok=false means Shipway refused (courier already picked it up) and the order must NOT be cancelled.
+ */
+async function cancelInShipwayIfBooked(order: { orderNumber: string; status: OrderStatus; trackingNumber: string | null; shipwayOrderId: string | null }) {
+  const booked = order.status === OrderStatus.PACKED || Boolean(order.trackingNumber) || Boolean(order.shipwayOrderId);
+  if (!booked) return { ok: true, message: "Not booked in Shipway" };
+  return shipwayService.cancelOrder({ orderNumber: order.orderNumber, awb: order.trackingNumber });
+}
+
+/** Buyer platform fee charged once per cart: ₹9.99 + 18% GST. */
+const CART_PLATFORM_FEE_TOTAL = Math.round(
+  DEFAULT_SETTLEMENT_CONFIG.customerPlatformFee * (1 + DEFAULT_SETTLEMENT_CONFIG.gstRate / 100) * 100
+) / 100;
+
+/** True when every seller order created by this cart's payment is cancelled. */
+async function isWholeCartCancelled(orderNumber: string): Promise<boolean> {
+  const rzpOrderId = paymentOrderIdOf(orderNumber);
+  const siblings = await prisma.order.findMany({
+    where: { OR: [{ orderNumber: rzpOrderId }, { orderNumber: { startsWith: `${rzpOrderId}-` } }] },
+    select: { status: true },
+  });
+  return siblings.length > 0 && siblings.every((o) => o.status === OrderStatus.CANCELLED);
+}
+
+/** Statuses from which a buyer may still cancel: the parcel has not left the seller yet. */
+const CANCELLABLE_STATUSES: OrderStatus[] = [OrderStatus.PENDING, OrderStatus.PACKED];
+
+const CANCEL_REASONS: Record<string, string> = {
+  mistake: "Ordered by mistake",
+  delay: "Delivery time is longer than expected",
+  mind: "Changed my mind / Want different product",
+  address: "Incorrect shipping address entered",
+  offer: "Found better privilege / redemption offer",
+};
+
+const isRewardsStoreOrder = (order: { orderNumber: string; customerName: string | null }) =>
+  order.orderNumber.startsWith("ORD-RW-") || Boolean(order.customerName && order.customerName.includes("RDM-"));
+
+/**
+ * Runs every refund side-effect of a cancellation. Each step is idempotent, so a retry after a
+ * partial failure (the order is already CANCELLED) completes the remaining steps without paying twice.
+ *  1. CI Points burned at checkout  -> back to the user's Rewards Wallet (UserWallet.ciPoints)
+ *  2. Cashback used as a discount     -> back to the Rewards Wallet (cashback is never paid out)
+ *  3. Cash actually paid via Razorpay -> refunded to the original payment method
+ *  4. Seller's on-hold Route transfer -> reversed
+ * (Stock is restored once, at the status transition, in cancelUserOrder.)
+ */
+export async function settleOrderCancellation(order: any, reasonLabel: string) {
+  const settlement = await prisma.settlement.findFirst({
+    where: {
+      OR: [
+        { orderId: order.id },
+        { orderNumber: order.orderNumber },
+        // Rewards Store orders store the order number inside the breakdown
+        { ledgerBreakdown: { path: ["orderId"], equals: order.orderNumber } },
+      ],
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  const ledger: any = (settlement?.ledgerBreakdown as any) || {};
+
+  // 1. Points -> Rewards Wallet. Use the exact points burned at checkout; fall back to the
+  //    product value at the fixed 6 CI Points = ₹1 rate (never the raw rupee amount).
+  let pointsRestored = 0;
+  if (order.userId && isRewardsStoreOrder(order)) {
+    const burned = Number(ledger.pointsBurned);
+    pointsRestored =
+      Number.isFinite(burned) && burned > 0
+        ? Math.round(burned)
+        : Math.round(Number(order.totalAmount) * RewardsCalcService.CI_POINTS_PER_RUPEE);
+    if (pointsRestored > 0) {
+      await walletService.creditPoints(order.userId, pointsRestored, WalletTxType.EARN_ADMIN, {
+        description: `Order #${order.orderNumber} cancelled • CI Points restored to Rewards Wallet`,
+        idempotencyKey: `ORDER_CANCEL_REFUND:${order.id}`,
+        orderId: order.id,
+      });
+    }
+  }
+
+  // 2. Cashback used on this order -> back to the Rewards Wallet
+  const cashbackRestored = await restoreMallCashbackForOrder(order);
+
+  // 2b. Rewards this purchase EARNED (CI Points, cashback, boost) -> taken back
+  const rewardsReversed = await reverseMallPurchaseRewards(order);
+
+  // 3. Cash actually paid -> original payment method.
+  //    Rewards Store: only the fee was paid in cash. Mall: the order total minus the cashback discount.
+  let cashRefunded = 0;
+  let cashRefundId: string | undefined = ledger.cancelRefundId;
+  //    Mall: this order's items (minus cashback used) + the ₹11.79 platform fee ONLY when this
+  //    cancellation leaves the whole cart cancelled (the fee is charged once per cart).
+  let feePaid: number;
+  if (ledger.customerFeePaid !== undefined) {
+    feePaid = Number(ledger.customerFeePaid);
+  } else {
+    const itemsValue = Number(settlement?.grossSales ?? 0);
+    const cartFullyCancelled = await isWholeCartCancelled(order.orderNumber);
+    const cartFee = cartFullyCancelled ? CART_PLATFORM_FEE_TOTAL : 0;
+    feePaid = Math.max(0, Math.round((itemsValue - cashbackRestored + cartFee) * 100) / 100);
+  }
+  if (settlement?.razorpayPaymentId && feePaid > 0 && !cashRefundId) {
+    const refund = await razorpayService.refundPayment(settlement.razorpayPaymentId, Math.round(feePaid * 100), {
+      orderNumber: order.orderNumber,
+      reason: "Order cancelled before dispatch",
+    });
+    if (!refund.success) throw new Error(`Fee refund failed: ${refund.error}`);
+    cashRefundId = refund.refundId;
+    cashRefunded = feePaid;
+  } else if (cashRefundId) {
+    cashRefunded = feePaid;
+  }
+
+  // 4. Reverse the seller's held payout
+  let transferReversed = settlement?.transferStatus === "REVERSED";
+  if (settlement?.razorpayTransferId && !transferReversed && settlement.transferStatus === "ON_HOLD") {
+    const rev = await razorpayRouteService.reverseTransfer(
+      settlement.razorpayTransferId,
+      undefined,
+      `Order #${order.orderNumber} cancelled by buyer before dispatch`
+    );
+    if (!rev.success) throw new Error(`Seller transfer reversal failed: ${rev.error}`);
+    transferReversed = true;
+  }
+
+  if (settlement) {
+    await prisma.settlement.update({
+      where: { id: settlement.id },
+      data: {
+        ...(transferReversed ? { transferStatus: "REVERSED" } : {}),
+        failureReason: `Order cancelled by buyer before dispatch (${reasonLabel})`,
+        ledgerBreakdown: { ...ledger, cancelRefundId: cashRefundId ?? null, cancelledAt: new Date().toISOString() },
+      },
+    });
+  }
+
+  return { pointsRestored, cashbackRestored, cashRefunded, cashRefundId, transferReversed, rewardsReversed };
+}
+
+/**
+ * A seller cancels an order (dashboard or WhatsApp). Same money path as a buyer cancellation:
+ * cancel in Shipway if packed → mark CANCELLED → restore stock → refund the buyer, give back CI Points /
+ * cashback used, take back rewards earned, reverse the payout → notify the buyer → seller strike
+ * (3 strikes suspends the store).
+ */
+export async function cancelOrderBySeller(
+  order: any,
+  reason: string
+): Promise<
+  | { ok: true; order: any; strikes: number }
+  | { ok: false; httpStatus: number; code: string; error: string }
+> {
+  if (!CANCELLABLE_STATUSES.includes(order.status)) {
+    return { ok: false, httpStatus: 400, code: "ORDER_ALREADY_DISPATCHED", error: `An order that is ${order.status} can't be cancelled.` };
+  }
+  const shipwayCancel = await cancelInShipwayIfBooked(order);
+  if (!shipwayCancel.ok) {
+    return { ok: false, httpStatus: 400, code: "SHIPWAY_CANCEL_FAILED", error: `Shipway could not cancel this shipment: ${shipwayCancel.message}` };
+  }
+  const { count } = await prisma.order.updateMany({
+    where: { id: order.id, status: { in: CANCELLABLE_STATUSES } },
+    data: { status: OrderStatus.CANCELLED },
+  });
+  if (count === 0) {
+    return { ok: false, httpStatus: 409, code: "STATUS_CHANGED", error: "Order status just changed. Please refresh and try again." };
+  }
+  const items = order.items ?? (await prisma.orderItem.findMany({ where: { orderId: order.id } }));
+  for (const it of items) {
+    await prisma.product.update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } }).catch(() => {});
+  }
+
+  let refundPending = false;
+  try {
+    await settleOrderCancellation(order, reason);
+  } catch (err: any) {
+    refundPending = true;
+    console.error(`[cancelOrderBySeller] Refund pending for #${order.orderNumber}: ${err.message}`);
+  }
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      title: "Order cancelled by seller",
+      body: `Order #${order.orderNumber} was cancelled by the seller. Your full refund is on its way.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "View Orders",
+    }).catch(() => null);
+  }
+
+  const strikes = await applySellerStrike(order.sellerId, order.orderNumber, "Seller cancelled a paid order");
+
+  if (refundPending) {
+    return { ok: false, httpStatus: 502, code: "CANCEL_REFUND_PENDING", error: "Order is cancelled, but the buyer refund could not be completed yet. Retry from the order page." };
+  }
+  const updated = await prisma.order.findUnique({ where: { id: order.id } });
+  return { ok: true, order: updated, strikes };
+}
+
 export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const userId = req.user?.id;
@@ -567,11 +804,11 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
     return;
   }
 
+  const reasonId = String(req.body?.reason || "").trim();
+  const reasonLabel = CANCEL_REASONS[reasonId] || (reasonId ? reasonId.slice(0, 120) : "Not specified");
+
   const order = await prisma.order.findFirst({
-    where: {
-      OR: [{ id }, { orderNumber: id }],
-      userId,
-    },
+    where: { OR: [{ id }, { orderNumber: id }], userId },
     include: { items: true },
   });
 
@@ -580,67 +817,112 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
     return;
   }
 
-  if (order.status === OrderStatus.SHIPPED || order.status === OrderStatus.DELIVERED) {
-    res.status(400).json({
+  const alreadyCancelled = order.status === OrderStatus.CANCELLED;
+
+  if (!alreadyCancelled) {
+    // Dispatched = the parcel has left the seller (SHIPPED) or a later state.
+    if (!CANCELLABLE_STATUSES.includes(order.status)) {
+      res.status(400).json({
+        success: false,
+        code: "ORDER_ALREADY_DISPATCHED",
+        error:
+          order.status === OrderStatus.SHIPPED
+            ? "This order has already been dispatched and can no longer be cancelled. You can refuse delivery at the doorstep, or request a return within 7 days of delivery."
+            : `Order cannot be cancelled in status ${order.status}`,
+      });
+      return;
+    }
+
+    // Packed orders are booked with the courier: cancel in Shipway first. If Shipway refuses,
+    // the parcel has effectively been dispatched and the buyer can't cancel any more.
+    const shipwayCancel = await cancelInShipwayIfBooked(order);
+    if (!shipwayCancel.ok) {
+      console.warn(`[cancelUserOrder] Shipway refused cancel for #${order.orderNumber}: ${shipwayCancel.message}`);
+      res.status(400).json({
+        success: false,
+        code: "ORDER_ALREADY_DISPATCHED",
+        error: "This order has already been handed to the courier and can no longer be cancelled. You can refuse the delivery at your doorstep, or request a return within 7 days of delivery.",
+      });
+      return;
+    }
+
+    // Atomic transition: a concurrent dispatch or double-tap can't both win.
+    const { count } = await prisma.order.updateMany({
+      where: { id: order.id, status: { in: CANCELLABLE_STATUSES } },
+      data: { status: OrderStatus.CANCELLED },
+    });
+    if (count === 0) {
+      res.status(409).json({ success: false, error: "Order status just changed (it may have been dispatched). Please refresh and try again." });
+      return;
+    }
+    // Restore stock exactly once: only the request that won the transition does it.
+    for (const it of order.items || []) {
+      await prisma.product
+        .update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } })
+        .catch(() => {});
+    }
+  }
+  // If it was already CANCELLED we still re-run the idempotent refund steps, so a partial failure heals.
+
+  let result;
+  try {
+    result = await settleOrderCancellation(order, reasonLabel);
+  } catch (err: any) {
+    console.error(`[cancelUserOrder] Refund step failed for #${order.orderNumber}: ${err.message}`);
+    // The order stays CANCELLED; calling this endpoint again retries the remaining steps safely.
+    res.status(502).json({
       success: false,
-      error: "Order has already been dispatched and cannot be cancelled directly. Please initiate an exchange or return upon delivery.",
+      code: "CANCEL_REFUND_PENDING",
+      error: "Your order is cancelled, but the refund could not be completed yet. Please try again in a moment.",
     });
     return;
   }
 
-  if (order.status !== OrderStatus.PENDING && order.status !== OrderStatus.PACKED) {
-    res.status(400).json({ success: false, error: `Order cannot be cancelled in status ${order.status}` });
-    return;
-  }
+  if (!alreadyCancelled) {
+    // Tell the seller not to pack / hand over the parcel.
+    await prisma.notification
+      .create({
+        data: {
+          sellerId: order.sellerId,
+          type: NotificationType.ORDER,
+          title: `Order Cancelled by Buyer: #${order.orderNumber}`,
+          body: `Buyer cancelled before dispatch (${reasonLabel}). Do NOT ship this order.${order.status === OrderStatus.PACKED ? " The shipment has been cancelled in Shipway." : ""}`,
+          metadata: { orderNumber: order.orderNumber, reason: reasonLabel, shipwayOrderId: order.shipwayOrderId },
+        },
+      })
+      .catch(() => {});
 
-  // Transition atomically so a repeated or concurrent cancel can't restore points/stock twice
-  const { count } = await prisma.order.updateMany({
-    where: { id: order.id, status: { in: [OrderStatus.PENDING, OrderStatus.PACKED] } },
-    data: { status: OrderStatus.CANCELLED },
-  });
-  if (count === 0) {
-    res.status(409).json({ success: false, error: "Order status changed; please refresh and try again" });
-    return;
-  }
-
-  // Check if this was a Rewards Store order (starts with ORD-RW- or customerName includes RDM-)
-  const isRewardOrder =
-    order.orderNumber.startsWith("ORD-RW-") ||
-    Boolean(order.customerName && order.customerName.includes("RDM-"));
-
-  if (isRewardOrder && order.userId) {
-    const pointsToRefund = Math.round(Number(order.totalAmount));
-    if (pointsToRefund > 0) {
-      await walletService
-        .creditPoints(order.userId, pointsToRefund, WalletTxType.EARN_ADMIN, {
-          description: "Order Cancelled • Points Restored",
-          idempotencyKey: `ORDER_CANCEL_REFUND:${order.id}`,
-          orderId: order.id,
-        })
-        .catch((err: any) => {
-          console.warn(`[cancelUserOrder] Points rollback warning: ${err.message}`);
-        });
-    }
-
-    // Restore inventory
-    if (order.items && order.items.length > 0) {
-      for (const it of order.items) {
-        await prisma.product
-          .update({
-            where: { id: it.productId },
-            data: { stockQty: { increment: it.quantity } },
-          })
-          .catch(() => { });
-      }
-    }
+    await createUserNotificationSafely({
+      userId,
+      category: "orders",
+      title: "Order cancelled",
+      body: [
+        `Order #${order.orderNumber} is cancelled.`,
+        result.pointsRestored > 0 ? `${result.pointsRestored.toLocaleString("en-IN")} CI Points are back in your Rewards Wallet.` : "",
+        result.cashbackRestored > 0 ? `₹${result.cashbackRestored} cashback is back in your Rewards Wallet.` : "",
+        result.cashRefunded > 0 ? `₹${result.cashRefunded} will reach your original payment method in 2 to 4 business days.` : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "View Orders",
+    }).catch(() => null);
   }
 
   const updated = await prisma.order.findUnique({ where: { id: order.id } });
-
   res.status(200).json({
     success: true,
     message: "Order cancelled successfully",
     order: updated,
+    refund: {
+      pointsRestored: result.pointsRestored,
+      cashbackRestored: result.cashbackRestored,
+      earnedPointsReversed: result.rewardsReversed.pointsReversed,
+      earnedCashbackReversed: result.rewardsReversed.cashbackReversed,
+      cashRefunded: result.cashRefunded,
+      cashRefundId: result.cashRefundId,
+    },
   });
 });
 

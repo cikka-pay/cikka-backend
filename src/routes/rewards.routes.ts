@@ -22,7 +22,7 @@ router.post("/quote", quoteRewards); // authoritative reward preview (logged-in 
 router.get("/balance", getUserRewardBalance);
 router.get("/user/balance", getUserRewardBalance);
 
-// Step 1: Initiate redemption & create Razorpay order for ₹11.79 customer platform fee (or ₹61.79 express)
+// Step 1: Initiate redemption & create Razorpay order for the ₹11.79 customer platform fee
 router.post("/initiate-redemption", initiateRedemption);
 router.post("/redeem/initiate", initiateRedemption);
 

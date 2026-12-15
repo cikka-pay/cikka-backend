@@ -9,13 +9,14 @@ import { walletService } from "../services/wallet.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 import { maskPan } from "../utils/panValidation";
 import { ensureBatchAt } from "./batch";
+import { formatMultiplier, grantRewardBoostIfEligible } from "../services/profileCompletion.service";
 import { detectColumns, mapTracesStatus, OUTCOME_REASON, parseCsv, TracesOutcome } from "./tracesCsv";
 
 export const JOINER_BONUS_PAISE = 5000; // ₹50
 export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
 export const MAX_PAN_ATTEMPTS = 3;
 
-export type SubmissionStatus = "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
+export type SubmissionStatus = "NAME_PENDING" | "PENDING_REVIEW" | "REVIEWED" | "EXPORTED" | "VERIFIED" | "ACTION_REQUIRED" | "REJECTED";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 export const formatDob = (d: Date) => `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
@@ -46,6 +47,8 @@ export async function recordPanSubmission(input: {
       attempt: previous + 1,
       firstName: input.firstName,
       lastName: input.lastName,
+      // No name yet (PAN + DOB only): wait for the cardholder name from the first card bill fetch.
+      status: input.lastName ? "PENDING_REVIEW" : "NAME_PENDING",
       dateOfBirth: input.dateOfBirth,
       pan: input.pan,
       panHash: input.panHash,
@@ -68,22 +71,29 @@ export async function remainingAttempts(userId: string): Promise<number> {
 /* ─────────────── bonus ─────────────── */
 
 /**
- * Credits ₹50 + 300 CI once per user. Safe to call repeatedly: each ledger entry has a fixed
- * idempotency key and `joinerBonusCreditedAt` is only set after both succeed.
+ * Credits ₹50 + 300 CI once per user, only when TRACES has verified the PAN (and the name from
+ * the card) AND the user has completed their profile (email, Aadhaar, address). Called from both
+ * sides — a TRACES result and a profile save — so whichever finishes last pays it.
+ * Safe to call repeatedly: each ledger entry has a fixed idempotency key and
+ * `joinerBonusCreditedAt` is only set after both succeed. Also grants the one-time reward boost.
  */
 export async function creditJoinerBonus(userId: string): Promise<boolean> {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { joinerBonusCreditedAt: true, kycStatus: true } });
-  if (!user || user.kycStatus !== "verified") return false;
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { joinerBonusCreditedAt: true, kycStatus: true, profileCompletedAt: true },
+  });
+  if (!user || user.kycStatus !== "verified" || !user.profileCompletedAt) return false;
+  await grantRewardBoostIfEligible(userId);
   if (user.joinerBonusCreditedAt) return false;
 
   await walletService.creditCash(userId, JOINER_BONUS_PAISE, WalletTxType.EARN_CASHBACK, {
     idempotencyKey: `JOINER_BONUS_CASH:${userId}`,
-    description: "KYC verified — joining cashback",
+    description: "Profile complete & KYC verified — joining cashback",
     skipNotification: true,
   });
   await walletService.creditPoints(userId, JOINER_BONUS_POINTS, WalletTxType.EARN_SIGNUP, {
     idempotencyKey: `JOINER_BONUS_POINTS:${userId}`,
-    description: "KYC verified — Welcome Bonus",
+    description: "Profile complete & KYC verified — Welcome Bonus",
     skipNotification: true,
   });
 
@@ -100,8 +110,8 @@ export async function creditJoinerBonus(userId: string): Promise<boolean> {
     await createUserNotificationSafely({
       userId,
       category: "rewards",
-      title: "Your KYC is verified 🎉",
-      body: `₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited to your Rewards Wallet.`,
+      title: "Your welcome bonus is here 🎉",
+      body: `Your profile is complete and KYC verified. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
       screen: "wallet",
       actionLabel: "View wallet",
       metadata: { type: "KYC_VERIFIED" },
@@ -113,7 +123,7 @@ export async function creditJoinerBonus(userId: string): Promise<boolean> {
 /** Retries bonuses for verified users whose credit didn't finish (e.g. a crash mid-way). */
 export async function sweepPendingBonuses(limit = 200): Promise<number> {
   const users = await prisma.user.findMany({
-    where: { kycStatus: "verified", joinerBonusCreditedAt: null },
+    where: { kycStatus: "verified", profileCompletedAt: { not: null }, joinerBonusCreditedAt: null },
     select: { id: true },
     take: limit,
   });
@@ -168,7 +178,21 @@ export async function applyOutcome(
     });
     if (!updated) return "already";
     try {
-      await creditJoinerBonus(sub.userId);
+      const paid = await creditJoinerBonus(sub.userId);
+      if (!paid) {
+        const u = await prisma.user.findUnique({ where: { id: sub.userId }, select: { profileCompletedAt: true, joinerBonusCreditedAt: true } });
+        if (u && !u.profileCompletedAt && !u.joinerBonusCreditedAt) {
+          await createUserNotificationSafely({
+            userId: sub.userId,
+            category: "rewards",
+            title: "Your profile and PAN are verified ✅",
+            body: `Complete your profile to get your rewards: ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points.`,
+            screen: "complete-profile",
+            actionLabel: "Complete profile",
+            metadata: { type: "KYC_VERIFIED_PROFILE_PENDING" },
+          });
+        }
+      }
     } catch (err: any) {
       // Verified state is committed; the sweep retries the bonus.
       console.error(`[KYC] bonus credit failed for ${sub.userId} (will retry): ${err?.message}`);
@@ -266,3 +290,59 @@ export async function importTracesResult(
 }
 
 export const sha256Hex = (buf: Buffer | string) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/* ─────────────── name from the first card bill fetch ─────────────── */
+
+/** "RAHUL KUMAR SHARMA" → { firstName: "Rahul Kumar", lastName: "Sharma" }. Last word = surname. */
+export function splitCardholderName(raw: string): { firstName: string; lastName: string } | null {
+  const cleaned = String(raw || "")
+    .replace(/^(MR|MRS|MS|MISS|DR|SHRI|SMT)\.?\s+/i, "")
+    .replace(/[^A-Za-z .'-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  const title = (w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const parts = cleaned.split(" ").map(title);
+  if (parts.length === 1) return { firstName: parts[0], lastName: parts[0] };
+  return { firstName: parts.slice(0, -1).join(" "), lastName: parts[parts.length - 1] };
+}
+
+/**
+ * Reads the cardholder name returned by the (unchanged) card bill fetch and attaches it to a
+ * PAN submission that is still waiting for a name. Read-only with respect to the bill fetch;
+ * callers must swallow errors so the fetch is never affected.
+ */
+export async function attachNameFromCardBill(userId: string, customerName?: string | null): Promise<boolean> {
+  if (!customerName) return false;
+  const pending = await prisma.panSubmission.findFirst({
+    where: { userId, status: "NAME_PENDING" },
+    orderBy: { submittedAt: "desc" },
+    select: { id: true, pan: true, riskReasons: true },
+  });
+  if (!pending) return false;
+  const name = splitCardholderName(customerName);
+  if (!name) return false;
+
+  const reasons = Array.isArray(pending.riskReasons) ? (pending.riskReasons as string[]) : [];
+  // PAN rule: 5th character = surname initial. A mismatch is flagged for review, never blocked.
+  const pan = String(pending.pan || "").toUpperCase();
+  if (pan.length === 10 && pan[4] !== name.lastName[0].toUpperCase() && !reasons.includes("NAME_INITIAL_MISMATCH")) {
+    reasons.push("NAME_INITIAL_MISMATCH");
+  }
+
+  await prisma.panSubmission.update({
+    where: { id: pending.id },
+    data: {
+      firstName: name.firstName,
+      lastName: name.lastName,
+      status: "PENDING_REVIEW",
+      riskFlag: reasons.length > 0,
+      riskReasons: reasons.length ? reasons : undefined,
+    },
+  });
+  await prisma.user.update({
+    where: { id: userId },
+    data: { firstName: name.firstName, lastName: name.lastName, name: `${name.firstName} ${name.lastName}` },
+  });
+  return true;
+}

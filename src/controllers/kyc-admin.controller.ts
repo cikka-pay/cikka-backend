@@ -30,7 +30,7 @@ import { sendKycPortalInviteEmail } from "../utils/resend";
 import { applyOutcome, formatDob, importTracesResult, maskPhone, sha256Hex, sweepPendingBonuses } from "../kyc/kycService";
 
 const FINAL = ["VERIFIED", "ACTION_REQUIRED", "REJECTED"];
-const STATUSES = ["PENDING_REVIEW", "REVIEWED", "EXPORTED", "VERIFIED", "ACTION_REQUIRED", "REJECTED"];
+const STATUSES = ["NAME_PENDING", "PENDING_REVIEW", "REVIEWED", "EXPORTED", "VERIFIED", "ACTION_REQUIRED", "REJECTED"];
 
 /* ─────────────────────────── helpers ─────────────────────────── */
 
@@ -42,7 +42,7 @@ function toSubmissionDto(s: any) {
     attempt: s.attempt,
     firstName: s.firstName,
     lastName: s.lastName,
-    fullName: `${s.firstName} ${s.lastName}`,
+    fullName: `${s.firstName} ${s.lastName}`.trim(),
     dob: formatDob(new Date(s.dateOfBirth)),
     panMasked: s.panMasked,
     phoneMasked: maskPhone(s.user?.phone),
@@ -64,6 +64,7 @@ function toSubmissionDto(s: any) {
 type Counts = {
   total: number;
   pendingReview: number;
+  namePending: number;
   reviewed: number;
   exported: number;
   verified: number;
@@ -73,7 +74,7 @@ type Counts = {
 };
 
 const emptyCounts = (): Counts => ({
-  total: 0, pendingReview: 0, reviewed: 0, exported: 0, verified: 0, actionRequired: 0, rejected: 0, flagged: 0,
+  total: 0, pendingReview: 0, namePending: 0, reviewed: 0, exported: 0, verified: 0, actionRequired: 0, rejected: 0, flagged: 0,
 });
 
 async function countsForBatches(batchIds: string[]): Promise<Record<string, Counts>> {
@@ -85,7 +86,7 @@ async function countsForBatches(batchIds: string[]): Promise<Record<string, Coun
     prisma.panSubmission.groupBy({ by: ["batchId"], where: { batchId: { in: batchIds }, riskFlag: true }, _count: { _all: true } }),
   ]);
   const key: Record<string, keyof Counts> = {
-    PENDING_REVIEW: "pendingReview", REVIEWED: "reviewed", EXPORTED: "exported",
+    NAME_PENDING: "namePending", PENDING_REVIEW: "pendingReview", REVIEWED: "reviewed", EXPORTED: "exported",
     VERIFIED: "verified", ACTION_REQUIRED: "actionRequired", REJECTED: "rejected",
   };
   for (const g of byStatus) {
@@ -253,6 +254,7 @@ export const stats = asyncHandler(async (req: Request, res: Response) => {
   const statusCount = (s: string) => byStatus.find((g) => g.status === s)?._count._all ?? 0;
   const totals = {
     pendingReview: statusCount("PENDING_REVIEW") + statusCount("REVIEWED"),
+    namePending: statusCount("NAME_PENDING"),
     exported: statusCount("EXPORTED"),
     verified: statusCount("VERIFIED"),
     actionRequired: statusCount("ACTION_REQUIRED"),

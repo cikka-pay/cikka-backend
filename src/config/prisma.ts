@@ -28,6 +28,7 @@ const MODEL_STRING_FIELDS: Record<string, Set<string>> = {
   PanVerificationRecord: new Set(["pan"]),
   PanSubmission: new Set(["pan"]),
   KycPortalUser: new Set(["totpSecret"]),
+  User: new Set(["aadhaarNumber"]), // complete-profile; AadhaarVerificationRecord keeps its masked value
 };
 
 const WRITE_OPS = new Set([

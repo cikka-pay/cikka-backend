@@ -8,7 +8,7 @@ import {
   verifyVpa,
 } from "../controllers/instantpay.controller";
 import { optionalAnyAuth, requireAnyAuth, requireUserAuth } from "../middleware/auth.middleware";
-import { submitPan } from "../controllers/pan-onboarding.controller";
+import { attachCardName, submitPan } from "../controllers/pan-onboarding.controller";
 import { validate } from "../middleware/validate.middleware";
 import { aadhaarValidation } from "../validations/aadhaar.validation";
 import { bankAccountValidation } from "../validations/bank-account.validation";
@@ -27,9 +27,10 @@ const router = Router();
  * Supports optional authentication for mobile app onboarding.
  */
 /**
- * POST /submit-pan — app onboarding: First/Last name + DOB + PAN, validated locally (no paid API).
+ * POST /submit-pan — app onboarding: PAN + DOB (name attached later via /attach-name), validated locally (no paid API).
  */
 router.post("/submit-pan", requireUserAuth, submitPan);
+router.post("/attach-name", requireUserAuth, attachCardName);
 
 router.post("/verify-pan", optionalAnyAuth, validate({ body: verifyPanSchema }), verifyPan);
 router.post("/verify", optionalAnyAuth, validate({ body: verifyPanSchema }), verifyPan);

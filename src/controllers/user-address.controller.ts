@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
+import { onProfileChanged } from "../services/profileCompletion.service";
 
 /**
  * Helper to format full address string
@@ -145,6 +146,9 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
   }
 
   const fullAddr = formatFullAddress(record);
+
+  // An address is one of the complete-profile items — re-check (may unlock the joiner bonus).
+  await onProfileChanged(scope.userId).catch((e: any) => console.error(`[Profile] re-check failed: ${e?.message}`));
 
   res.status(201).json({
     success: true,
