@@ -1,4 +1,6 @@
 import { Request, Response } from "express";
+import { reverseMallPurchaseRewards } from "../services/orderRewardsReversal.service";
+import { reevaluateMallReferralForOrder } from "../services/referral.service";
 import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -169,6 +171,11 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
 
       // If status is REFUNDED, issue customer card/points refund
       if (status === "REFUNDED") {
+        // Purchase rewards this order earned → taken back for the refunded part.
+        await reverseMallPurchaseRewards(ret.order, {
+          returnId: ret.id,
+          fraction: Number(ret.order.totalAmount) > 0 ? Number(ret.refundAmount) / Number(ret.order.totalAmount) : 1,
+        }).catch((e: any) => console.warn(`[updateReturnStatus] rewards reversal failed for #${ret.order.orderNumber}: ${e?.message || e}`));
         if (settlement?.razorpayPaymentId) {
           customerRefundResult = await razorpayService.refundPayment(
             settlement.razorpayPaymentId,
@@ -217,6 +224,13 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     data: { status },
     include: { order: true, product: true },
   });
+
+  // Referral: a delivered return approved / refunded inside the return window cancels the held reward.
+  if (status === "APPROVED" || status === "REFUNDED") {
+    await reevaluateMallReferralForOrder(updatedReturn.order).catch((e: any) =>
+      console.warn(`[updateReturnStatus] referral re-check failed for #${updatedReturn.order?.orderNumber}: ${e?.message || e}`)
+    );
+  }
 
   if (updatedReturn.order?.userId) {
     const returnStatusMsgs: Record<string, { title: string; body: string }> = {
@@ -396,6 +410,17 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
         );
       }
     }
+
+    // Purchase rewards (CI Points + cashback) this order earned → taken back for the refunded part.
+    await reverseMallPurchaseRewards(order, {
+      returnId: ret.id,
+      fraction: Number(order.totalAmount) > 0 ? Number(effectiveRefundAmount) / Number(order.totalAmount) : 1,
+    }).catch((e: any) => console.warn(`[createReturn] rewards reversal failed for #${order.orderNumber}: ${e?.message || e}`));
+
+    // Referral: the friend's order was returned in transit → re-check the referrer's held reward.
+    await reevaluateMallReferralForOrder(order).catch((e: any) =>
+      console.warn(`[createReturn] referral re-check failed for #${order.orderNumber}: ${e?.message || e}`)
+    );
 
     // 5. In-App Notification to Seller (Returns Category)
     await prisma.notification.create({

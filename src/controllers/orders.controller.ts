@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { reevaluateMallReferralForOrder } from "../services/referral.service";
 import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { prisma } from "../config/prisma";
 import { NotificationType, OrderStatus, Prisma, WalletTxType } from "../generated/prisma/client";
@@ -684,6 +685,11 @@ export async function settleOrderCancellation(order: any, reasonLabel: string) {
 
   // 2b. Rewards this purchase EARNED (CI Points, cashback, boost) -> taken back
   const rewardsReversed = await reverseMallPurchaseRewards(order);
+  // 2c. If this was the friend's qualifying first order, the referrer's held reward is re-checked (and
+  //     cancelled if no order of that checkout stands any more — it never used up a tier).
+  await reevaluateMallReferralForOrder(order).catch((e: any) =>
+    console.warn(`[cancelUserOrder] referral re-check failed for #${order.orderNumber}: ${e?.message || e}`)
+  );
 
   // 3. Cash actually paid -> original payment method.
   //    Rewards Store: only the fee was paid in cash. Mall: the order total minus the cashback discount.

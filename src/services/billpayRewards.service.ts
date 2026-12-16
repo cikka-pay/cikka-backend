@@ -3,7 +3,8 @@ import { applyRewardBoost } from "./profileCompletion.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
 import { RewardsConfigService } from "./rewardsConfig.service";
-import { awardReferralBonusIfEligible } from "./referral.service";
+import { onBbpsRefunded, recordQualifyingPayment } from "./referral.service";
+import { REFERRAL_MIN_PAY_PAISE } from "./referralRules";
 import { walletService } from "./wallet.service";
 
 export interface BbpsRewardSummary {
@@ -273,6 +274,18 @@ export async function creditBbpsSlabRewards(
   const canonicalKey = candidates[0];
   const isUtility = isUtilityBillCategory(txn.category, txn.billerName);
 
+  // Referral: a successful bill payment of ₹250+ is the friend's qualifying Cikka Pay payment — even one
+  // that earns no slab rewards (limits / kill switch below), so this runs before those early exits.
+  // The Setu webhook calling us IS the payment confirmation, so the referrer's reward unlocks right away.
+  if (amountNum * 100 >= REFERRAL_MIN_PAY_PAISE) {
+    await recordQualifyingPayment({
+      friendId: txn.userId,
+      source: "PAY",
+      orderRef: `BBPS:${canonicalKey}`,
+      amountPaise: Math.round(amountNum * 100),
+    }).catch((e: any) => console.warn(`[Referral] Pay trigger failed for ${txn.userId}: ${e?.message || e}`));
+  }
+
   // Already credited under another key (e.g. before the row learned its orderId)? Report that, don't credit again.
   for (const key of candidates) {
     const ptsLedger = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS:${key}` } });
@@ -311,8 +324,6 @@ export async function creditBbpsSlabRewards(
     });
   }
 
-  await awardReferralBonusIfEligible(txn.userId).catch(() => {});
-
   return {
     cashbackEarned: Number((d.cashbackPaise / 100).toFixed(2)),
     ciPointsEarned: d.points,
@@ -329,6 +340,11 @@ export async function creditBbpsSlabRewards(
 export async function reverseBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<void> {
   if (txn.status !== BbpsTxnStatus.REFUNDED) return;
   const candidates = getCandidateKeys(txn);
+
+  // Referral: if this refunded bill was the friend's qualifying payment, cancel the referrer's reward.
+  await onBbpsRefunded(txn.userId ?? null, candidates).catch((e: any) =>
+    console.warn(`[BBPS refund] referral reversal failed for ${txn.userId}: ${e?.message || e}`)
+  );
 
   for (const key of candidates) {
     const earnedPts = await prisma.loyaltyLedger.findUnique({

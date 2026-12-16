@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { redeemMallCashback } from "../services/mallCashback.service";
-import { awardReferralBonusIfEligible } from "../services/referral.service";
+import { recordQualifyingPayment } from "../services/referral.service";
 import { Request, Response } from "express";
 import { config } from "../config/env";
 import { orderSlaService } from "../services/order-sla.service";
@@ -316,10 +316,17 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
 
-  // Referral: a referred friend's first paid Mall order also counts as their "first payment"
-  // (same once-only guard as BBPS bill pay).
-  if (req.user?.id && processedOrders.length > 0) {
-    await awardReferralBonusIfEligible(req.user.id).catch(() => {});
+  // Referral: a referred friend's first REAL-MONEY Mall purchase qualifies. The referrer's reward is
+  // put on hold until the order is delivered and its return window has passed. (Orders paid with
+  // CI Points / the Reward Store never come through this path.)
+  const paidPaiseForReferral = Number(paidAmountPaise ?? authoritativeAmount) || 0;
+  if (req.user?.id && processedOrders.length > 0 && paidPaiseForReferral > 0) {
+    await recordQualifyingPayment({
+      friendId: req.user.id,
+      source: "MALL",
+      orderRef: razorpay_order_id,
+      amountPaise: paidPaiseForReferral,
+    }).catch((e: any) => console.warn(`[Referral] Mall trigger failed for ${req.user?.id}: ${e?.message || e}`));
   }
 
   // Sync any newly tokenised Razorpay card (token_...) if customer_id + save: 1 was used

@@ -1,5 +1,6 @@
 /**
- * Takes back the rewards a Cikka Mall purchase earned when that order is cancelled.
+ * Takes back the rewards a Cikka Mall purchase earned when that order is cancelled or returned
+ * (returns pass a `returnId` and the refunded fraction, so partial returns reverse only their part).
  *
  * A verified Mall payment credits rewards ONCE per Razorpay order (jobs/handlers/reward-credit.handler.ts):
  *   EARN_ORDER:<rzpOrderId>        CI Points
@@ -30,12 +31,20 @@ async function shareOfPayment(order: { id: string; orderNumber: string; totalAmo
   return Math.min(1, Number(order.totalAmount || 0) / total);
 }
 
-export async function reverseMallPurchaseRewards(order: {
-  id: string;
-  orderNumber: string;
-  userId: string | null;
-  totalAmount: any;
-}): Promise<{ pointsReversed: number; cashbackReversed: number }> {
+export async function reverseMallPurchaseRewards(
+  order: {
+    id: string;
+    orderNumber: string;
+    userId: string | null;
+    totalAmount: any;
+  },
+  opts: {
+    /** Set for returns: each return reverses only its own part and has its own idempotency keys. */
+    returnId?: string;
+    /** Part of this order being refunded (refund amount ÷ order total). Default 1 = whole order. */
+    fraction?: number;
+  } = {}
+): Promise<{ pointsReversed: number; cashbackReversed: number }> {
   const result = { pointsReversed: 0, cashbackReversed: 0 };
   // Rewards Store orders spend points; they never earn purchase rewards.
   if (!order.userId || order.orderNumber.startsWith("ORD-RW-")) return result;
@@ -56,15 +65,21 @@ export async function reverseMallPurchaseRewards(order: {
   });
   if (earned.length === 0) return result;
 
-  const share = await shareOfPayment(order, rzpOrderId);
+  const fraction = Math.min(1, Math.max(0, Number.isFinite(opts.fraction as number) ? Number(opts.fraction) : 1));
+  if (fraction <= 0) return result;
+  const share = (await shareOfPayment(order, rzpOrderId)) * fraction;
 
   for (const entry of earned) {
-    const key = `REVERSE_ON_CANCEL:${order.id}:${entry.idempotencyKey}`;
+    const key = opts.returnId
+      ? `REVERSE_ON_RETURN:${opts.returnId}:${entry.idempotencyKey}`
+      : `REVERSE_ON_CANCEL:${order.id}:${entry.idempotencyKey}`;
     const already = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: key }, select: { id: true } });
     if (already) continue;
 
     const balance = await walletService.getBalance(order.userId);
-    const description = `Order #${order.orderNumber} cancelled • rewards reversed`;
+    const description = opts.returnId
+      ? `Order #${order.orderNumber} returned • rewards reversed`
+      : `Order #${order.orderNumber} cancelled • rewards reversed`;
 
     if (entry.pointsDelta > 0) {
       const due = Math.round(entry.pointsDelta * share);

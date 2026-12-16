@@ -196,6 +196,9 @@ export async function onProfileChanged(userId: string): Promise<void> {
   // Lazy import avoids a require cycle (kycService imports this file).
   const { creditJoinerBonus } = await import("../kyc/kycService");
   await creditJoinerBonus(userId).catch((e: any) => console.error(`[Profile] bonus attempt failed for ${userId}: ${e?.message}`));
+  // Referral: the friend's profile update is done → the referrer's reward (if their first payment is already in) goes on hold.
+  const { onFriendProfileCompleted } = await import("./referral.service");
+  await onFriendProfileCompleted(userId).catch((e: any) => console.error(`[Profile] referral step failed for ${userId}: ${e?.message}`));
 }
 
 /* ─────────────── alternate number ─────────────── */

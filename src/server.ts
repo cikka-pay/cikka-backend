@@ -3,6 +3,7 @@ import app from "./app";
 import { config } from "./config/env";
 import { initOrderSLACron } from "./cron/order-sla.cron";
 import { initReturnSLACron } from "./cron/return-sla.cron";
+import { initReferralReleaseCron } from "./cron/referral-release.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
 import { HubbleRestClient } from "./services/hubble-rest.service";
@@ -29,6 +30,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   initSettlementCron();
   initReturnSLACron();
   initOrderSLACron();
+  initReferralReleaseCron();
 
   // Start async job queue + workers (pg-boss)
   RewardsConfigService.init().catch((err) => console.error("❌ [rewards-config] init failed:", err));

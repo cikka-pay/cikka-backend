@@ -1,4 +1,5 @@
 import { config } from "../config/env";
+import { isReferralCodeEligible } from "./referral.service";
 import { prisma } from "../config/prisma";
 import { AUTH_ERRORS } from "../constants/errors";
 import { otpService } from "../external";
@@ -233,31 +234,33 @@ export async function verifyUserOtpService(
       }).catch(() => dbUser);
     }
 
-    // Apply referral attribution ONLY for brand-new users who have not registered/completed onboarding before
+    // Referral code: accepted only while the account has no referrer yet and hasn't updated its
+    // profile, paid a bill or placed an order (T&C: new users only, no retroactive codes).
     const cleanRef = String(referralCodeRaw || '').trim().toUpperCase();
     if (cleanRef) {
-      referralStatus = isExistingUser || dbUser.referredById ? "NOT_ELIGIBLE" : "INVALID"; // upgraded to APPLIED below
-    }
-    if (!isExistingUser && !dbUser.referredById && cleanRef && cleanRef !== dbUser.referralCode) {
-      const referrer = await prisma.user.findFirst({
-        where: {
-          OR: [
-            { referralCode: cleanRef },
-            ...(cleanRef.startsWith('CI') && cleanRef.length >= 6
-              ? [{ id: { endsWith: cleanRef.slice(2).toLowerCase() } }]
-              : []),
-          ],
-        },
-        select: { id: true },
-      });
-
-      if (referrer && referrer.id !== dbUser.id) {
-        dbUser = await prisma.user.update({
-          where: { id: dbUser.id },
-          data: { referredById: referrer.id },
+      const eligible = !dbUser.referredById && (await isReferralCodeEligible(dbUser.id));
+      referralStatus = eligible ? "INVALID" : "NOT_ELIGIBLE"; // INVALID until a real referrer is found below
+      if (eligible && cleanRef !== dbUser.referralCode) {
+        const referrer = await prisma.user.findFirst({
+          where: {
+            OR: [
+              { referralCode: cleanRef },
+              ...(cleanRef.startsWith('CI') && cleanRef.length >= 6
+                ? [{ id: { endsWith: cleanRef.slice(2).toLowerCase() } }]
+                : []),
+            ],
+          },
+          select: { id: true },
         });
-        referralApplied = true;
-        referralStatus = "APPLIED";
+
+        if (referrer && referrer.id !== dbUser.id) {
+          dbUser = await prisma.user.update({
+            where: { id: dbUser.id },
+            data: { referredById: referrer.id },
+          });
+          referralApplied = true;
+          referralStatus = "APPLIED";
+        }
       }
     }
 

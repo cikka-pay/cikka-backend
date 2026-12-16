@@ -111,22 +111,48 @@ export async function remainingAttempts(userId: string): Promise<number> {
 export async function creditJoinerBonus(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { joinerBonusCreditedAt: true, kycStatus: true, profileCompletedAt: true },
+    select: { joinerBonusCreditedAt: true, kycStatus: true, profileCompletedAt: true, referredById: true },
   });
-  if (!user || user.kycStatus !== "verified" || !user.profileCompletedAt) return false;
-  await grantRewardBoostIfEligible(userId);
-  if (user.joinerBonusCreditedAt) return false;
+  if (!user || !user.profileCompletedAt) return false;
+  const kycVerified = user.kycStatus === "verified";
+  // Everyone else needs TRACES-verified KYC. A friend who joined with a referral code gets this same
+  // ₹50 + 300 CI as soon as the profile update is complete — NO PAN/KYC needed (referral T&C).
+  // Same idempotency keys, so verifying KYC later never pays it a second time.
+  const referredWithoutKyc = !kycVerified && Boolean(user.referredById);
+  if (!kycVerified && !referredWithoutKyc) return false;
+  await grantRewardBoostIfEligible(userId); // boost itself still needs verified KYC
+  if (user.joinerBonusCreditedAt) {
+    // KYC verified after a referral payout: mark the PAN submission's bonus as settled (no new credit).
+    if (kycVerified) {
+      await prisma.panSubmission.updateMany({
+        where: { userId, status: "VERIFIED", bonusCreditedAt: null },
+        data: { bonusCreditedAt: user.joinerBonusCreditedAt },
+      });
+    }
+    return false;
+  }
 
   await walletService.creditCash(userId, JOINER_BONUS_PAISE, WalletTxType.EARN_CASHBACK, {
     idempotencyKey: `JOINER_BONUS_CASH:${userId}`,
-    description: "Profile complete & KYC verified — joining cashback",
+    description: referredWithoutKyc
+      ? "Referral welcome bonus — profile complete"
+      : "Profile complete & KYC verified — joining cashback",
     skipNotification: true,
   });
-  await walletService.creditPoints(userId, JOINER_BONUS_POINTS, WalletTxType.EARN_SIGNUP, {
-    idempotencyKey: `JOINER_BONUS_POINTS:${userId}`,
-    description: "Profile complete & KYC verified — Welcome Bonus",
-    skipNotification: true,
-  });
+  // Early test users may already have been paid 300 CI under the previous "referral on KYC" rule.
+  const alreadyPaidReferralPoints = referredWithoutKyc
+    ? await prisma.loyaltyLedger.findFirst({
+        where: { idempotencyKey: `EARN_REFERRAL_WELCOME:${userId}` },
+        select: { id: true },
+      })
+    : null;
+  if (!alreadyPaidReferralPoints) {
+    await walletService.creditPoints(userId, JOINER_BONUS_POINTS, WalletTxType.EARN_SIGNUP, {
+      idempotencyKey: `JOINER_BONUS_POINTS:${userId}`,
+      description: referredWithoutKyc ? "Referral welcome bonus — profile complete" : "Profile complete & KYC verified — Welcome Bonus",
+      skipNotification: true,
+    });
+  }
 
   // Only the first caller to flip the flag sends the notification.
   const flipped = await prisma.user.updateMany({
@@ -142,10 +168,12 @@ export async function creditJoinerBonus(userId: string): Promise<boolean> {
       userId,
       category: "rewards",
       title: "Your welcome bonus is here 🎉",
-      body: `Your profile is complete and KYC verified. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
+      body: referredWithoutKyc
+        ? `Your profile is complete. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited as your referral welcome bonus.`
+        : `Your profile is complete and KYC verified. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
       screen: "wallet",
       actionLabel: "View wallet",
-      metadata: { type: "KYC_VERIFIED" },
+      metadata: { type: referredWithoutKyc ? "REFERRAL_WELCOME" : "KYC_VERIFIED" },
     });
   }
   return flipped.count === 1;

@@ -1620,3 +1620,35 @@ model OrderAddressChange {
   @@index([userId, createdAt])
   @@map("order_address_changes")
 }
+
+/// Referrer reward for one referred friend (T&C: tiers 300/200/50, held until payment settles /
+/// Mall delivery + return window). One ACTIVE row per friend; REVERSED rows can be replaced by a
+/// later qualifying payment. Status: AWAITING_PROFILE | HELD | RELEASED | REVERSED | FORFEITED.
+model ReferralReward {
+  id          String    @id @default(uuid())
+  referrerId  String
+  friendId    String
+  /// PAY | MALL
+  source      String
+  /// Mall: Razorpay checkout id (orders are "<id>" or "<id>-N"). Pay: "BBPS:<setu key>".
+  orderRef    String
+  amountPaise Int       @default(0)
+  status      String    @default("AWAITING_PROFILE")
+  /// Projected while held; final (tiered) at release.
+  points      Int       @default(0)
+  /// 1 = first released referral, 2 = second, 3+ = later. Set at release.
+  tier        Int?
+  /// Mall: when the return window ends (informational, shown in the wallet).
+  unlockAfter DateTime?
+  releasedAt  DateTime?
+  reversedAt  DateTime?
+  reason      String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([friendId, orderRef])
+  @@index([referrerId, status])
+  @@index([friendId, status])
+  @@index([status, source])
+  @@map("referral_rewards")
+}

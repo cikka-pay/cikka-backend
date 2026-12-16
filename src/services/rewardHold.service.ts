@@ -1,6 +1,7 @@
 import { BbpsTxnStatus } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { previewBbpsReward } from "./billpayRewards.service";
+import { getHeldReferralPoints } from "./referral.service";
 
 /**
  * Rewards Wallet hold (spec §5, zero fraud loss).
@@ -38,16 +39,21 @@ const activeWhere = (userId: string) => ({
 /** Sum of the user's live holds (display only). */
 export async function getHeldTotals(userId: string): Promise<HeldTotals> {
   const db = prisma as any;
-  if (!db.rewardHold) return { heldPoints: 0, heldCashPaise: 0 };
+  // Referral rewards on hold (friend's Mall order still in transit / inside its return window).
+  const heldReferralPoints = await getHeldReferralPoints(userId);
+  if (!db.rewardHold) return { heldPoints: heldReferralPoints, heldCashPaise: 0 };
   try {
     const agg = await db.rewardHold.aggregate({
       where: activeWhere(userId),
       _sum: { points: true, cashPaise: true },
     });
-    return { heldPoints: agg?._sum?.points ?? 0, heldCashPaise: agg?._sum?.cashPaise ?? 0 };
+    return {
+      heldPoints: (agg?._sum?.points ?? 0) + heldReferralPoints,
+      heldCashPaise: agg?._sum?.cashPaise ?? 0,
+    };
   } catch (e: any) {
     console.warn(`[RewardHold] getHeldTotals failed for ${userId}: ${e?.message}`);
-    return { heldPoints: 0, heldCashPaise: 0 };
+    return { heldPoints: heldReferralPoints, heldCashPaise: 0 };
   }
 }
 
