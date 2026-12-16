@@ -188,6 +188,7 @@ export async function verifyUserOtpService(
   const altOwner = isDevBypassPhone(phone) ? null : await resolveAlternateLogin(phone);
   const loginPhone = altOwner ? altOwner.phone : phone;
 
+  let alreadyRegistered = false;
   let isExistingUser = false;
   let isVerified = false;
   let referralApplied = false;
@@ -206,6 +207,8 @@ export async function verifyUserOtpService(
 
   try {
     const existing = await prisma.user.findUnique({ where: { phone: loginPhone } });
+    // A number that was ever registered (verified, or already has a name) can never be referred.
+    alreadyRegistered = Boolean(existing && (existing.phoneVerified || existing.name));
     if (existing && existing.phoneVerified) {
       isExistingUser = true;
     }
@@ -234,11 +237,11 @@ export async function verifyUserOtpService(
       }).catch(() => dbUser);
     }
 
-    // Referral code: accepted only while the account has no referrer yet and hasn't updated its
-    // profile, paid a bill or placed an order (T&C: new users only, no retroactive codes).
+    // Referral: only a BRAND-NEW mobile number can be referred. A number that is already registered
+    // gets no referral — even if that account hasn't updated its profile, paid or ordered yet.
     const cleanRef = String(referralCodeRaw || '').trim().toUpperCase();
     if (cleanRef) {
-      const eligible = !dbUser.referredById && (await isReferralCodeEligible(dbUser.id));
+      const eligible = !alreadyRegistered && !dbUser.referredById && (await isReferralCodeEligible(dbUser.id));
       referralStatus = eligible ? "INVALID" : "NOT_ELIGIBLE"; // INVALID until a real referrer is found below
       if (eligible && cleanRef !== dbUser.referralCode) {
         const referrer = await prisma.user.findFirst({

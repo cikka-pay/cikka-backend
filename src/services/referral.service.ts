@@ -45,8 +45,8 @@ export async function ensureReferralCode(userId: string): Promise<string | null>
 }
 
 /**
- * A referral code can only be applied while the account has not yet updated its profile, paid a
- * bill or placed an order (T&C: "no retroactive codes"), and has no referrer yet.
+ * Extra safety check on top of "brand-new mobile number" (enforced in verifyUserOtpService): the
+ * account must also have no referrer yet and no profile update, successful bill or order.
  */
 export async function isReferralCodeEligible(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
