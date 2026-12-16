@@ -10,6 +10,14 @@ import {
 import type { Prisma } from "../generated/prisma/client";
 import { applyEntryTx } from "./wallet.service";
 import { getReturnWindowDays } from "./orderRewardLock.service";
+import {
+  REFERRAL_MIN_PAY_RUPEES,
+  checkoutRefOf,
+  decideMallHold,
+  sharedPhoneReason,
+  tierPoints as ruleTierPoints,
+  type MallOrderLite,
+} from "./referralRules";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 
 /**
@@ -26,9 +34,7 @@ import { createUserNotificationSafely } from "../utils/userNotifications";
  * is later reversed stays REVERSED and that referee is dead (no re-trigger).
  * Release and reversal change status and the wallet ledger in ONE transaction.
  */
-export const REFERRAL_TIERS_POINTS = [300, 200] as const;
-export const REFERRAL_TIER_DEFAULT_POINTS = 50;
-export const REFERRAL_MIN_BILL_RUPEES = 250;
+export const REFERRAL_MIN_BILL_RUPEES = REFERRAL_MIN_PAY_RUPEES; // single constant lives in referralRules
 
 const S = ReferralRewardStatus;
 /** Statuses that make a referee "used" (VOID rows do not). Mirrors the partial unique index. */
@@ -36,9 +42,8 @@ const ACTIVE_STATUSES = [S.PENDING_HOLD, S.RELEASED, S.REVERSED];
 /** Statuses that occupy a tier slot for the referrer. */
 const SLOT_STATUSES = [S.PENDING_HOLD, S.RELEASED];
 
-export function tierPoints(slotNo: number): number {
-  return REFERRAL_TIERS_POINTS[slotNo - 1] ?? REFERRAL_TIER_DEFAULT_POINTS;
-}
+/** Tier amounts come from referralRules.tierPoints (300 / 200 / 50): the single source. */
+export const tierPoints = ruleTierPoints;
 
 /** Tier slot for a new/released reward given how many rewards currently occupy a tier. */
 export function nextSlot(occupiedCount: number): number {
@@ -169,12 +174,12 @@ export async function ensureReferralCode(userId: string): Promise<string | null>
 }
 
 /** Exact referralCode match only. Ambiguous (collision) codes resolve to null. */
-export async function findReferrerByCode(codeRaw: string): Promise<{ id: string; signupDeviceId: string | null; signupIp: string | null; createdAt: Date | null } | null> {
+export async function findReferrerByCode(codeRaw: string): Promise<{ id: string; signupDeviceId: string | null; signupIp: string | null; createdAt: Date | null; phone?: string | null; alternatePhone?: string | null } | null> {
   const code = String(codeRaw || "").trim().toUpperCase();
   if (!code) return null;
   const rows = await prisma.user.findMany({
     where: { referralCode: code },
-    select: { id: true, signupDeviceId: true, signupIp: true, createdAt: true },
+    select: { id: true, signupDeviceId: true, signupIp: true, createdAt: true, phone: true, alternatePhone: true },
     take: 2,
   });
   return rows.length === 1 ? rows[0] : null;
@@ -213,10 +218,10 @@ export async function applyReferralCode(
   userId: string,
   codeRaw: string,
   ctx: { deviceId?: string | null; ip?: string | null } = {},
-): Promise<{ status: ReferralApplyStatus; referrerId?: string }> {
+): Promise<{ status: ReferralApplyStatus; referrerId?: string; reason?: string }> {
   const me = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, referralCode: true, referredById: true, signupDeviceId: true, signupIp: true, createdAt: true },
+    select: { id: true, referralCode: true, referredById: true, signupDeviceId: true, signupIp: true, createdAt: true, phone: true, alternatePhone: true },
   });
   if (!me) return { status: "INVALID" };
   if (me.referredById) return { status: "ALREADY_REFERRED" };
@@ -227,6 +232,13 @@ export async function applyReferralCode(
   const referrer = await findReferrerByCode(code);
   if (!referrer) return { status: "INVALID" };
   if (referrer.id === me.id) return { status: "SELF" };
+
+  // Same person on two accounts: shared main / alternate mobile number (last 10 digits).
+  // Clients see the same outcome as any abuse block; the distinct reason stays internal.
+  if (sharedPhoneReason(referrer, me)) {
+    console.warn(`[Referral] SHARED_PHONE: apply blocked for referee ${me.id} / referrer ${referrer.id}`);
+    return { status: "SUSPECTED_ABUSE", reason: "SHARED_PHONE" };
+  }
 
   await recordSignupContext(me.id, ctx);
   const verdict = assessReferralAbuse(
@@ -268,10 +280,19 @@ export async function createReferralRewardIfEligible(refereeId: string, trigger:
   if (trigger.type === "BBPS" && !meetsReferralBillThreshold(trigger.amountRupees)) {
     return { created: false, reason: "below_threshold" };
   }
-  const b = await prisma.user.findUnique({ where: { id: refereeId }, select: { referredById: true, profileCompletedAt: true } });
+  const b = await prisma.user.findUnique({ where: { id: refereeId }, select: { referredById: true, profileCompletedAt: true, phone: true, alternatePhone: true } });
   if (!b?.referredById || b.referredById === refereeId) return { created: false, reason: "not_referred" };
   if (!b.profileCompletedAt) return { created: false, reason: "profile_incomplete" };
   const referrerId = b.referredById;
+  // Legacy instant rule: a friend already paid under the old key EARN_REFERRAL:<friendId> never earns again.
+  const legacy = await prisma.loyaltyLedger.findFirst({
+    where: { userId: referrerId, txType: WalletTxType.EARN_REFERRAL, idempotencyKey: { startsWith: `EARN_REFERRAL:${refereeId}` } },
+    select: { id: true },
+  });
+  if (legacy) return { created: false, reason: "legacy_paid" };
+  // Alternate phone can be added after signup, so the shared-number check runs again here.
+  const referrer = await prisma.user.findUnique({ where: { id: referrerId }, select: { phone: true, alternatePhone: true } });
+  if (referrer && sharedPhoneReason(referrer, b)) return { created: false, reason: "shared_phone" };
   if (trigger.type === "MALL") {
     const o = await prisma.order.findUnique({
       where: { id: trigger.ref },
@@ -365,6 +386,19 @@ export async function triggerReferralOnProfileComplete(userId: string): Promise<
  * Points are recomputed here: tierPoints(RELEASED non-reversed rows of A + 1).
  */
 export async function releaseReferralReward(rewardId: string): Promise<boolean> {
+  // A number added after the hold was created (alternate phone) can still reveal a duplicate account.
+  const pre = await prisma.referralReward.findUnique({ where: { id: rewardId }, select: { status: true, referrerId: true, refereeId: true } });
+  if (pre?.status === S.PENDING_HOLD) {
+    const [ra, fr] = await Promise.all([
+      prisma.user.findUnique({ where: { id: pre.referrerId }, select: { phone: true, alternatePhone: true } }),
+      prisma.user.findUnique({ where: { id: pre.refereeId }, select: { phone: true, alternatePhone: true } }),
+    ]);
+    if (ra && fr && sharedPhoneReason(ra, fr)) {
+      console.warn(`[Referral] SHARED_PHONE: hold ${rewardId} voided at release`);
+      await reverseReferralReward(rewardId);
+      return false;
+    }
+  }
   const done = await prisma.$transaction(async (tx) => {
     const r0 = await tx.referralReward.findUnique({ where: { id: rewardId } });
     if (!r0 || r0.status !== S.PENDING_HOLD) return null;
@@ -541,11 +575,63 @@ export async function onBbpsReferralOutcome(
   }
 }
 
-/** Mall order cancelled pre-dispatch / RTO / returned. Called from orderReversalHooks.onOrderReversed. */
-export async function onMallOrderReversedReferral(orderId: string): Promise<void> {
-  const rows = await prisma.referralReward.findMany({
-    where: { triggerType: ReferralTriggerType.MALL, triggerRef: orderId, status: { in: [S.PENDING_HOLD, S.RELEASED] } },
+/**
+ * Every order of one Razorpay checkout ("order_X", "order_X-2" ...) for this friend, as MallOrderLite.
+ * A partial return only counts as "returned" when every unit of every item came back.
+ */
+async function loadCheckoutOrders(refereeId: string, orderNumber: string): Promise<MallOrderLite[]> {
+  const ref = checkoutRefOf(orderNumber);
+  const orders = await prisma.order.findMany({
+    where: { userId: refereeId, OR: [{ orderNumber: ref }, { orderNumber: { startsWith: `${ref}-` } }] },
+    select: {
+      status: true, deliveredAt: true, updatedAt: true,
+      items: { select: { quantity: true, returnedQty: true, product: { select: { returnPolicy: true } } } },
+      returns: { select: { status: true } },
+    },
   });
+  return orders.map((o: any) => {
+    const items: any[] = o.items ?? [];
+    const allUnitsReturned = items.length > 0 && items.every((i) => (i.returnedQty ?? 0) >= (i.quantity ?? 1));
+    return {
+      status: String(o.status),
+      deliveredAt: o.status === OrderStatus.DELIVERED ? (o.deliveredAt ?? o.updatedAt ?? null) : (o.deliveredAt ?? null),
+      returnDays: getReturnWindowDays(o),
+      returned: allUnitsReturned,
+      returnPending: (o.returns ?? []).some((r: any) => r.status === "REQUESTED" || r.status === "APPROVED"),
+    };
+  });
+}
+
+/**
+ * Checkout-level decision for a MALL reward (decideMallHold over all orders of the trigger order's
+ * checkout). Trigger order missing => VOID (nothing stands).
+ */
+async function decideForMallReward(row: { refereeId: string; triggerRef: string }, now: Date = new Date()): Promise<ReturnType<typeof decideMallHold>> {
+  const trigger = await prisma.order.findUnique({ where: { id: row.triggerRef }, select: { orderNumber: true } });
+  if (!trigger) return { action: "VOID", reason: "Trigger order not found" };
+  return decideMallHold(await loadCheckoutOrders(row.refereeId, trigger.orderNumber), now);
+}
+
+/**
+ * Mall order cancelled pre-dispatch / RTO / returned (orderReversalHooks.onOrderReversed). The reward
+ * is reversed only when EVERY order of the checkout is cancelled / RTO / fully returned: one dead
+ * order does not void it while another still stands.
+ */
+export async function onMallOrderReversedReferral(orderId: string): Promise<void> {
+  const o = await prisma.order.findUnique({ where: { id: orderId }, select: { orderNumber: true, userId: true } });
+  if (!o?.userId) return;
+  const ref = checkoutRefOf(o.orderNumber);
+  const siblings = await prisma.order.findMany({
+    where: { userId: o.userId, OR: [{ orderNumber: ref }, { orderNumber: { startsWith: `${ref}-` } }] },
+    select: { id: true },
+  });
+  const ids = Array.from(new Set([orderId, ...siblings.map((x: any) => x.id)]));
+  const rows = await prisma.referralReward.findMany({
+    where: { triggerType: ReferralTriggerType.MALL, triggerRef: { in: ids }, status: { in: [S.PENDING_HOLD, S.RELEASED] } },
+  });
+  if (!rows.length) return;
+  const decision = decideMallHold(await loadCheckoutOrders(o.userId, o.orderNumber));
+  if (decision.action !== "VOID") return;
   for (const row of rows) await reverseReferralReward(row.id);
 }
 
@@ -589,30 +675,24 @@ export async function releaseEligibleMallRewards(now = new Date()): Promise<{ re
     cursor = rows[rows.length - 1].id;
     for (const row of rows) {
       try {
-        const order = await prisma.order.findUnique({
+        const trigger = await prisma.order.findUnique({
           where: { id: row.triggerRef },
-          select: {
-            status: true, deliveredAt: true, updatedAt: true,
-            items: { select: { product: { select: { returnPolicy: true } } } },
-            returns: { select: { status: true } },
-          },
+          select: { orderNumber: true, status: true, updatedAt: true },
         });
-        if (!order || order.status === OrderStatus.CANCELLED || order.status === OrderStatus.RETURNED) {
+        const decision = await decideForMallReward(row, now);
+        if (decision.action === "VOID") {
           if (await reverseReferralReward(row.id)) out.reversed++;
           continue;
         }
-        if (order.status === OrderStatus.SHIPPED && now.getTime() - order.updatedAt.getTime() > MALL_SHIPPED_ALERT_MS) {
-          await flagForReview(row.id, "MALL order SHIPPED for more than 30 days");
-          out.flagged++;
+        if (decision.action === "WAIT") {
+          // Alert only on a stuck in-transit trigger order (all remaining orders undelivered).
+          if (trigger?.status === OrderStatus.SHIPPED && now.getTime() - trigger.updatedAt.getTime() > MALL_SHIPPED_ALERT_MS) {
+            await flagForReview(row.id, "MALL order SHIPPED for more than 30 days");
+            out.flagged++;
+          }
           continue;
         }
-        if (order.status !== OrderStatus.DELIVERED) continue;
-        if (order.returns.some((r) => r.status !== "REJECTED")) continue; // open/approved return: wait for outcome
-        const days = getReturnWindowDays(order);
-        const base = (order.deliveredAt ?? order.updatedAt).getTime();
-        if (base + days * 86_400_000 <= now.getTime()) {
-          if (await releaseReferralReward(row.id)) out.released++;
-        }
+        if (await releaseReferralReward(row.id)) out.released++;
       } catch (e: any) {
         console.error(`[Referral] mall release failed for ${row.id}: ${e?.message || e}`);
       }
@@ -749,11 +829,21 @@ export async function getReferralSummary(userId: string): Promise<ReferralSummar
     pendingHold: rewards.filter((r) => r.status === S.PENDING_HOLD).map(view),
     referrals: rewards.map((r) => ({ ...view(r), createdAt: r.createdAt })),
     nextSlotPoints: tierPoints(nextSlot(occupied)),
-    tiers: [
-      { slot: 1, points: 300 },
-      { slot: 2, points: 200 },
-      { slot: 3, points: 50 },
-    ],
+    tiers: [1, 2, 3].map((slot) => ({ slot, points: tierPoints(slot) })),
     minBillAmount: REFERRAL_MIN_BILL_RUPEES,
   };
+}
+
+/** Referral points still on hold for this referrer (display only: shown as "Pending" in the wallet total). */
+export async function getHeldReferralPoints(userId: string): Promise<number> {
+  try {
+    const agg = await prisma.referralReward.aggregate({
+      where: { referrerId: userId, status: ReferralRewardStatus.PENDING_HOLD },
+      _sum: { points: true },
+    });
+    return agg._sum.points ?? 0;
+  } catch (e: any) {
+    console.warn(`[Referral] getHeldReferralPoints failed for ${userId}: ${e?.message}`);
+    return 0;
+  }
 }

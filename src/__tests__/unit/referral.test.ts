@@ -93,7 +93,7 @@ vi.mock("../../services/wallet.service", () => ({
     return { duplicate: false, entry: {}, wallet: {} };
   },
 }));
-vi.mock("../../services/orderRewardLock.service", () => ({ getReturnWindowDays: () => 7 }));
+vi.mock("../../services/orderRewardLock.service", () => ({ getReturnWindowDays: () => 7, RETURN_WINDOW_DAYS: 7, returnPolicyToDays: () => 7 }));
 vi.mock("../../utils/userNotifications", () => ({ createUserNotificationSafely: vi.fn(async () => {}) }));
 
 import {
@@ -229,6 +229,77 @@ describe("creation + tiers", () => {
     st.orders[1].status = "CANCELLED";
     expect(await releaseEligibleMallRewards()).toMatchObject({ released: 1, reversed: 1 });
     expect(st.rewards.map((r) => r.status)).toEqual(["RELEASED", "VOID"]);
+  });
+});
+
+describe("Rajat rules merged", () => {
+  const mo = (id: string, num: string, status: string, d: Date | null, extra: any = {}) =>
+    st.orders.push({ id, userId: "B1", status, isPointsRedemption: false, orderNumber: num, customerName: "x", deliveredAt: d, updatedAt: d ?? new Date(), createdAt: new Date(), items: [], returns: [], ...extra });
+  const old = () => new Date(Date.now() - 20 * 86_400_000);
+
+  it("shared phone / alternate phone cross-match blocks apply and creation", async () => {
+    Object.assign(st.users[0], { phone: "+919876543210", alternatePhone: "9000000001" });
+    mkB("B1", { phone: "+919111111111", alternatePhone: "9876543210", referredById: null, profileCompletedAt: null });
+    st.orders.length = 0;
+    expect(await applyReferralCode("B1", "CIAAAAAA")).toMatchObject({ status: "SUSPECTED_ABUSE", reason: "SHARED_PHONE" });
+    mkB("B2", { phone: "9000000001" });
+    expect((await createReferralRewardIfEligible("B2", BBPS("s2"))).reason).toBe("shared_phone");
+    mkB("B3", { phone: "9222222222", alternatePhone: null });
+    expect((await createReferralRewardIfEligible("B3", BBPS("s3"))).created).toBe(true);
+  });
+  it("alternate phone added after the hold: release voids it", async () => {
+    mkB("B1", { phone: "9111111111" });
+    Object.assign(st.users[0], { phone: "9876543210" });
+    await createReferralRewardIfEligible("B1", BBPS("s1"));
+    Object.assign(st.users[1], { alternatePhone: "+91 98765 43210" });
+    expect(await releaseReferralReward("rw0001")).toBe(false);
+    expect(st.rewards[0].status).toBe("VOID");
+    expect(st.wallets[A]).toBe(0);
+  });
+  it("friend already paid under the legacy instant rule creates no reward", async () => {
+    mkB("B1");
+    st.ledger.push({ idempotencyKey: "EARN_REFERRAL:B1", pointsDelta: 300, userId: A, txType: "EARN_REFERRAL" });
+    expect((await createReferralRewardIfEligible("B1", BBPS("s1"))).reason).toBe("legacy_paid");
+    expect(st.rewards.length).toBe(0);
+  });
+  it("multi-order checkout: one cancelled order does not void; all cancelled voids", async () => {
+    mkB("B1");
+    mo("o1", "order_X", "DELIVERED", old()); mo("o2", "order_X-2", "PENDING", null);
+    await createReferralRewardIfEligible("B1", { type: "MALL", ref: "o1" });
+    st.orders[1].status = "CANCELLED";
+    await (await import("../../services/referral.service")).onMallOrderReversedReferral("o2");
+    expect(st.rewards[0].status).toBe("PENDING_HOLD");
+    expect(await releaseEligibleMallRewards()).toMatchObject({ released: 1, reversed: 0 });
+    expect(st.rewards[0].status).toBe("RELEASED");
+  });
+  it("multi-order checkout: waits while a sibling is undelivered; all cancelled/returned -> VOID", async () => {
+    mkB("B1");
+    mo("o1", "order_Y", "DELIVERED", old()); mo("o2", "order_Y-2", "SHIPPED", null);
+    await createReferralRewardIfEligible("B1", { type: "MALL", ref: "o1" });
+    expect(await releaseEligibleMallRewards()).toMatchObject({ released: 0, reversed: 0 });
+    st.orders[0].status = "RETURNED"; st.orders[1].status = "CANCELLED";
+    await (await import("../../services/referral.service")).onMallOrderReversedReferral("o1");
+    expect(st.rewards[0].status).toBe("VOID");
+  });
+  it("partial return keeps the reward; every unit returned voids", async () => {
+    mkB("B1");
+    mo("o1", "order_Z", "DELIVERED", old(), { items: [{ quantity: 2, returnedQty: 1 }] });
+    await createReferralRewardIfEligible("B1", { type: "MALL", ref: "o1" });
+    const svc = await import("../../services/referral.service");
+    await svc.onMallOrderReversedReferral("o1");
+    expect(st.rewards[0].status).toBe("PENDING_HOLD");
+    st.orders[0].items[0].returnedQty = 2;
+    await svc.onMallOrderReversedReferral("o1");
+    expect(st.rewards[0].status).toBe("VOID");
+  });
+  it("payment made BEFORE profile completion is picked up when the profile completes", async () => {
+    mkB("B1", { profileCompletedAt: null });
+    bill("t1", "B1", 300);
+    expect((await createReferralRewardIfEligible("B1", BBPS("s-t1"))).reason).toBe("profile_incomplete");
+    st.users[1].profileCompletedAt = new Date();
+    await triggerReferralOnProfileComplete("B1");
+    expect(st.rewards.length).toBe(1);
+    expect(st.rewards[0].triggerRef).toBe("s-t1");
   });
 });
 

@@ -128,3 +128,16 @@ Per order: `canCancel`, `canReturn`, `canExchange` (any item), `returnWindowEnde
 - Shipway webhook `CAN`/`PCAN` runs restock + `settleOrderCancellation` (guarded status transition; failure flagged `reversalPending:"CANCEL"` and retried hourly). Seller `PATCH /orders/:id` with `RETURNED` is only valid from `SHIPPED` (RTO path, same money steps); from `DELIVERED` -> 400 `USE_RETURNS_FLOW`.
 - One policy parser: `parseReturnPolicy` (`RETURN` / `NO_RETURN` / `EXCHANGE_ONLY`). `deliveredAt` is required (migration backfilled it from `updatedAt` once); no sliding `updatedAt` fallback. `isOrderProtected` treats `EXCHANGE` like `DELIVERED`.
 - Return SLA: only `cron/return-seller-sla.cron.ts` (24h reminder, 48h escalation: seller notice, buyer in-app notice, support ticket). The legacy strike / suspension cron is deleted.
+
+## Referral — Rajat rules merged
+
+One engine (`referral.service.ts`), one table (`ReferralReward`), one cron. Pure rules live in `src/services/referralRules.ts`.
+
+- Tier amounts: 1st = 300, 2nd = 200, 3rd and later = 50 CI Points (`tierPoints`, single source). A tier is occupied by PENDING_HOLD + RELEASED rewards; reversed ones free it.
+- Minimum for Cikka Pay: bill amount of Rs 250 or more (`REFERRAL_MIN_PAY_RUPEES`). Any real-money Mall order qualifies.
+- Self-referral / duplicate account: if the friend's phone or alternate phone matches the referrer's phone or alternate phone (last 10 digits), the code cannot be applied (clients get the same uniform error as other abuse blocks; internal reason `SHARED_PHONE`). The check repeats when the reward is created and when a hold is about to release (an alternate phone may be added later); a match creates nothing / voids the hold.
+- Legacy: a friend already paid under the old instant rule (referrer ledger key `EARN_REFERRAL:<friendId>`) never creates a new reward.
+- Cikka Pay: the reward is created on the friend's qualifying payment and unlocks as soon as Setu confirms SUCCESS; failed / refunded voids the hold.
+- Cikka Mall: a checkout may span several orders (`order_X`, `order_X-2`). They are judged together: VOID only when every order is cancelled / RTO / fully returned (a partial return counts only if every unit was returned); WAIT while any remaining order is undelivered, has an open return request, or is inside its return window (longest window wins); RELEASE when all remaining orders are delivered and past the window. Exchange-only and non-returnable items have a 0-day window (release at delivery). Return windows use the one app parser (`parseReturnPolicy`).
+- A hold voided before release lets the friend qualify again; a released reward that is reversed stays dead.
+- No AWAITING_PROFILE state: the reward is created only once the friend's profile is complete; the sweep and profile-completion hook find a qualifying payment made earlier.
