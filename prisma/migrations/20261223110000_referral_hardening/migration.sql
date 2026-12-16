@@ -13,6 +13,9 @@ CREATE UNIQUE INDEX "referral_rewards_referee_active_key" ON "referral_rewards"(
   WHERE "status" IN ('PENDING_HOLD', 'RELEASED', 'REVERSED');
 CREATE INDEX "referral_rewards_refereeId_idx" ON "referral_rewards"("refereeId");
 
+-- users.referredById has no earlier migration (it was created out-of-band in existing databases); make a fresh database match.
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "referredById" TEXT;
+
 -- Sweep / reconciler filters.
 CREATE INDEX "referral_rewards_status_releasedAt_idx" ON "referral_rewards"("status", "releasedAt");
 CREATE INDEX "users_referredById_profileCompletedAt_idx" ON "users"("referredById", "profileCompletedAt");

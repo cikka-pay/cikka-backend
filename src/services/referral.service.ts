@@ -504,9 +504,10 @@ export async function reconcileReferralLedger(graceMs = 2 * 60_000): Promise<{ c
     });
     if (!rows.length) break;
     cursor = rows[rows.length - 1].id;
-    const have = new Set((await prisma.loyaltyLedger.findMany({ where: { idempotencyKey: { in: rows.map((r) => `REFERRAL:${r.id}`) } }, select: { idempotencyKey: true } })).map((l) => l.idempotencyKey));
+    // `REFERRAL_REWARD:<id>` is the key the earlier (Rajat) engine used for rows carried over in migration 20261221120000: already paid.
+    const have = new Set((await prisma.loyaltyLedger.findMany({ where: { idempotencyKey: { in: rows.flatMap((r) => [`REFERRAL:${r.id}`, `REFERRAL_REWARD:${r.id}`]) } }, select: { idempotencyKey: true } })).map((l) => l.idempotencyKey));
     for (const r of rows) {
-      if (have.has(`REFERRAL:${r.id}`)) continue;
+      if (have.has(`REFERRAL:${r.id}`) || have.has(`REFERRAL_REWARD:${r.id}`)) continue;
       try {
         await prisma.$transaction(async (tx) => {
           const cur = await tx.referralReward.findUnique({ where: { id: r.id } });
@@ -532,9 +533,9 @@ export async function reconcileReferralLedger(graceMs = 2 * 60_000): Promise<{ c
     cursor2 = rows[rows.length - 1].id;
     const due = rows.filter((r) => r.points - r.shortfallPoints > 0);
     if (!due.length) continue;
-    const have = new Set((await prisma.loyaltyLedger.findMany({ where: { idempotencyKey: { in: due.map((r) => `REFERRAL_REV:${r.id}`) } }, select: { idempotencyKey: true } })).map((l) => l.idempotencyKey));
+    const have = new Set((await prisma.loyaltyLedger.findMany({ where: { idempotencyKey: { in: due.flatMap((r) => [`REFERRAL_REV:${r.id}`, `REVERSE_REFERRAL_REWARD:${r.id}`]) } }, select: { idempotencyKey: true } })).map((l) => l.idempotencyKey));
     for (const r of due) {
-      if (have.has(`REFERRAL_REV:${r.id}`)) continue;
+      if (have.has(`REFERRAL_REV:${r.id}`) || have.has(`REVERSE_REFERRAL_REWARD:${r.id}`)) continue;
       try {
         await prisma.$transaction(async (tx) => {
           const w = await tx.userWallet.findUnique({ where: { userId: r.referrerId }, select: { ciPoints: true } });
