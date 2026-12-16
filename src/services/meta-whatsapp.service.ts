@@ -26,6 +26,17 @@ export interface SendOrderCancelledParams {
   reason?: string;
 }
 
+export interface SendReturnRequestParams {
+  sellerPhone: string;
+  sellerName?: string;
+  orderNumber: string;
+  productName: string;
+  reason: string;
+  /** Hours the seller has left to decide (SLA). */
+  slaHours: number;
+  isReminder?: boolean;
+}
+
 const GRAPH_API_VERSION = "v21.0";
 
 /**
@@ -212,6 +223,52 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
       } catch (fallbackErr: any) {
         return { success: false, error: errMsg };
       }
+    }
+  },
+
+  /**
+   * Return request template message to the seller (approve/reject in the Seller Dashboard within the SLA).
+   * Never throws: callers treat a failure as soft and log it.
+   */
+  async sendReturnRequestAlert(params: SendReturnRequestParams): Promise<{ success: boolean; messageId?: string; mock?: boolean; error?: string }> {
+    const to = normalizePhone(params.sellerPhone);
+    const orderId = params.orderNumber.replace(/^#/, "");
+    if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      console.log(`[Meta WhatsApp Mock] Return request${params.isReminder ? " REMINDER" : ""} to +${to}: Order #${orderId}, ${params.productName}, reason "${params.reason}", ${params.slaHours}h to respond`);
+      return { success: true, messageId: `mock_meta_${Date.now()}`, mock: true };
+    }
+    const payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to,
+      type: "template",
+      template: {
+        name: config.metaWhatsappTemplateReturn,
+        language: { code: "en" },
+        components: [
+          {
+            type: "body",
+            parameters: [
+              { type: "text", text: params.sellerName || "Seller Partner" },
+              { type: "text", text: orderId },
+              { type: "text", text: params.productName || "Product" },
+              { type: "text", text: (params.reason || "Not specified").slice(0, 200) },
+              { type: "text", text: String(params.slaHours) },
+            ],
+          },
+        ],
+      },
+    };
+    try {
+      const response = await axios.post(this.getMessagesEndpoint(), payload, {
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.metaWhatsappToken}` },
+        timeout: 10000,
+      });
+      return { success: true, messageId: response.data?.messages?.[0]?.id || "sent" };
+    } catch (err: any) {
+      const errMsg = err.response?.data?.error?.message || err.message;
+      console.error(`[Meta WhatsApp Error] Return request alert to +${to} failed:`, errMsg);
+      return { success: false, error: errMsg };
     }
   },
 

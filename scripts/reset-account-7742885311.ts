@@ -40,8 +40,6 @@ async function main() {
         data: {
           name: null,
           email: null,
-          panNumber: null,
-          panVerified: false,
           profilePic: null,
           cashbackBalance: 0,
           ciPoints: POINTS,

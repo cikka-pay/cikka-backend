@@ -3,6 +3,7 @@ import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { Prisma } from "../generated/prisma/client";
 import { walletService } from "../services/wallet.service";
+import { computeMallCashbackDiscount } from "../services/mallCashback.service";
 import { DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -589,8 +590,10 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
       }).catch(() => null);
     }
 
-    const unitPrice = product ? Number(product.price) : Number(item.unit_price || item.price || 0);
-    const unitMrp = product?.mrp ? Number(product.mrp) : unitPrice;
+    const quoteVariantId = item.variantId || item.variant_id || null;
+    const quoteVariant = product && quoteVariantId ? (product.variants || []).find((v: any) => v.id === String(quoteVariantId)) : null;
+    const unitPrice = product ? Number(quoteVariant?.price ?? product.price) : Number(item.unit_price || item.price || 0);
+    const unitMrp = quoteVariant?.mrp ? Number(quoteVariant.mrp) : product?.mrp ? Number(product.mrp) : unitPrice;
     const lineTotal = unitPrice * qty;
     const lineMrpTotal = unitMrp * qty;
 
@@ -626,20 +629,18 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
     return;
   }
 
+  // Cashback discount spends ONLY from the Main Account's cash, read from the DB (never from the client).
   let cashbackBalance: number | null = null;
   if (authUserId) {
     try {
       const walletBal = await walletService.getBalance(authUserId);
-      cashbackBalance = Math.max(0, Number(walletBal.cashRupees.toFixed(2)));
+      cashbackBalance = Math.max(0, Number(walletBal.mainCashRupees.toFixed(2)));
     } catch {
-      cashbackBalance = typeof req.body?.availableCashback === 'number' ? Math.max(0, Number(req.body.availableCashback)) : 0;
+      cashbackBalance = 0;
     }
-  } else if (typeof req.body?.availableCashback === 'number') {
-    cashbackBalance = Math.max(0, Number(req.body.availableCashback));
   }
 
-  const maxCashbackUsable = cashbackBalance !== null ? Math.min(Math.floor(cashbackBalance), 200) : 0;
-  const cashbackDiscount = useCashback ? Math.min(Math.round(subtotal * 0.2), maxCashbackUsable) : 0;
+  const cashbackDiscount = useCashback && cashbackBalance !== null ? computeMallCashbackDiscount(subtotal, cashbackBalance) : 0;
   const couponDiscount = 0;
   const ciPointsDiscount = 0;
   const totalDiscount = cashbackDiscount + couponDiscount + ciPointsDiscount;

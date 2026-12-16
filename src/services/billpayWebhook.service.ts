@@ -1,3 +1,4 @@
+import { onBbpsReferralOutcome } from "./referral.service";
 /**
  * billpayWebhook.service.ts — Setu BillPay (pre-built screens) webhook processing. Spec 002.
  *
@@ -498,12 +499,28 @@ async function applyRewards(
     "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
   > & { sessionId?: string | null }
 ): Promise<void> {
+  if (!txn.userId && event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
+    // User not resolvable yet: remember the reward so the sweep applies it once userId is backfilled.
+    console.warn(`[BillPay webhook][ALERT] SUCCESS for txn ${txn.id} without a resolvable user; reward queued`);
+    await prisma.pendingBbpsReward
+      .upsert({ where: { bbpsTxnId: txn.id }, update: {}, create: { bbpsTxnId: txn.id } })
+      .catch((e: any) => console.error(`[BillPay webhook][ALERT] could not queue pending reward ${txn.id}: ${e?.message}`));
+    return;
+  }
   if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return;
 
+  // Referral: SUCCESS creates (if needed) + releases the referrer's held reward; FAILED/REFUNDED reverse it.
+  try {
+    await onBbpsReferralOutcome(txn);
+  } catch (e: any) {
+    console.error(`[Referral] BBPS outcome hook failed for txn ${txn.id}: ${e?.message || e}`);
+  }
+
   if (event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
-    // Real credit first, then drop the hold, so the wallet total never dips in between.
-    await creditBbpsSlabRewards(txn);
-    await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status);
+    // Credit + hold release in ONE transaction (no double-count, no dip); hold released only after all parts credited.
+    await creditBbpsSlabRewards(txn, {
+      releaseHold: (tx) => resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status, txn.setuOrderId, tx, txn.refId),
+    });
     return;
   }
 
@@ -511,7 +528,7 @@ async function applyRewards(
     await reverseBbpsSlabRewards(txn);
   }
   // Failed / refunded: only the unconfirmed hold goes away; older balance is untouched.
-  await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status);
+  await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status, txn.setuOrderId, undefined, txn.refId);
 }
 
 // ── Dispute events ────────────────────────────────────────────────────────────────────
@@ -540,4 +557,31 @@ async function applyDisputeEvent(event: string, p: Record<string, unknown>): Pro
   if (Object.keys(data).length === 0) return;
 
   await prisma.bbpsTransaction.update({ where: { id: txn.id }, data });
+}
+
+/** Apply rewards queued for SUCCESS payments whose user could not be resolved at webhook time. */
+export async function sweepPendingBbpsRewards(): Promise<number> {
+  const pending = await prisma.pendingBbpsReward.findMany({ where: { appliedAt: null }, take: 100 });
+  let applied = 0;
+  for (const p of pending) {
+    try {
+      const txn = await prisma.bbpsTransaction.findUnique({ where: { id: p.bbpsTxnId } });
+      if (!txn) continue;
+      let userId = txn.userId;
+      if (!userId) {
+        const cid = str((txn.rawPayload as any)?.customerId);
+        userId = (await resolveUserId(cid)) ?? null;
+        if (userId) await prisma.bbpsTransaction.updateMany({ where: { id: txn.id, userId: null }, data: { userId } });
+      }
+      if (!userId) continue;
+      if (txn.status === BbpsTxnStatus.SUCCESS) {
+        await applyRewards("bill_payment_success", { ...txn, userId });
+      }
+      await prisma.pendingBbpsReward.update({ where: { id: p.id }, data: { appliedAt: new Date() } });
+      applied++;
+    } catch (e: any) {
+      console.error(`[BillPay webhook][ALERT] pending reward ${p.bbpsTxnId} failed: ${e?.message}`);
+    }
+  }
+  return applied;
 }

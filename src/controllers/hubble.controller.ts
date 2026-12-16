@@ -8,6 +8,60 @@ import { prisma } from '../config/prisma';
 import { WalletTxType } from '../generated/prisma/client';
 import { createUserNotificationSafely } from '../utils/userNotifications';
 
+export const HUBBLE_MAX_QUANTITY = 10;
+
+export type HubbleOrderValidation =
+  | { ok: true; denomination: number; quantity: number; totalRupees: number; points: number }
+  | { ok: false; error: string };
+
+/**
+ * Pure validation of a Hubble order request. The client `amount` is never trusted: the total is
+ * denomination * quantity from validated integers and must match `amount` if the client sent one.
+ */
+export function validateHubbleOrder(
+  body: { denomination?: any; quantity?: any; amount?: any },
+  brand: {
+    denominationType?: string;
+    amountRestrictions?: {
+      minOrderAmount?: number; maxOrderAmount?: number; minVoucherAmount?: number;
+      maxVoucherAmount?: number; maxVouchersPerOrder?: number; denominations?: number[] | null;
+    };
+  } | null
+): HubbleOrderValidation {
+  const denomination = Number(body.denomination);
+  const quantity = body.quantity === undefined || body.quantity === null || body.quantity === '' ? 1 : Number(body.quantity);
+  if (!Number.isInteger(denomination) || denomination <= 0) return { ok: false, error: 'denomination must be a positive whole number' };
+  if (!Number.isInteger(quantity) || quantity < 1) return { ok: false, error: 'quantity must be a whole number >= 1' };
+  const r = brand?.amountRestrictions;
+  const maxQty = Math.min(HUBBLE_MAX_QUANTITY, r?.maxVouchersPerOrder && r.maxVouchersPerOrder > 0 ? r.maxVouchersPerOrder : HUBBLE_MAX_QUANTITY);
+  if (quantity > maxQty) return { ok: false, error: `quantity cannot exceed ${maxQty}` };
+  if (!brand) return { ok: false, error: 'Unknown product' };
+  const list = r?.denominations;
+  if (Array.isArray(list) && list.length > 0) {
+    if (!list.map(Number).includes(denomination)) return { ok: false, error: `denomination ${denomination} is not offered for this product` };
+  } else if (r) {
+    if (r.minVoucherAmount && denomination < r.minVoucherAmount) return { ok: false, error: `denomination below minimum ${r.minVoucherAmount}` };
+    if (r.maxVoucherAmount && denomination > r.maxVoucherAmount) return { ok: false, error: `denomination above maximum ${r.maxVoucherAmount}` };
+  } else {
+    return { ok: false, error: 'Product denominations unavailable' };
+  }
+  const totalRupees = denomination * quantity;
+  if (r?.minOrderAmount && totalRupees < r.minOrderAmount) return { ok: false, error: `order total below minimum ${r.minOrderAmount}` };
+  if (r?.maxOrderAmount && totalRupees > r.maxOrderAmount) return { ok: false, error: `order total above maximum ${r.maxOrderAmount}` };
+  if (body.amount !== undefined && body.amount !== null && body.amount !== '' && Number(body.amount) !== totalRupees) {
+    return { ok: false, error: `amount mismatch: expected ${totalRupees}` };
+  }
+  return { ok: true, denomination, quantity, totalRupees, points: Math.ceil(RewardsCalcService.calculateCouponPointsRequired(totalRupees)) };
+}
+
+/** Definite partner rejection (safe to refund). Timeouts / network / unknown errors are NOT definite. */
+export function isDefiniteHubbleFailure(err: any): boolean {
+  const m = String(err?.message || '');
+  if (/Hubble order API error \(4\d\d\)/.test(m)) return true;
+  if (/^Hubble order (failed|cancelled|reversed)/i.test(m)) return true;
+  return false;
+}
+
 /**
  * Resolve a Hubble user identifier to an authoritative database User record.
  * Supports direct UUID/User ID, phone number, or cikka_<phone> format.
@@ -133,7 +187,7 @@ export class HubbleController {
       }
 
       const wallet = await walletService.getBalance(user.id);
-      const currentBalance = wallet.ciPoints;
+      const currentBalance = wallet.mainCiPoints;
 
       res.status(200).json({
         status: 'SUCCESS',
@@ -208,6 +262,7 @@ export class HubbleController {
             description: 'Brand Voucher Redeemed',
             idempotencyKey: `HUBBLE_DEBIT:${referenceId}`,
             redemptionId: referenceId,
+            pool: "MAIN",
           }
         );
 
@@ -227,7 +282,7 @@ export class HubbleController {
         res.status(200).json({
           status: 'FAILED',
           failureReason: debitErr.message || 'Insufficient balance',
-          balance: currentWallet.ciPoints,
+          balance: currentWallet.mainCiPoints,
         });
       }
     } catch (error: any) {
@@ -272,11 +327,11 @@ export class HubbleController {
         return;
       }
 
-      // 1. Idempotency check: already reversed?
+      // 1. Idempotency check: already reversed (partner reverse, or our own order rollback)?
       const reverseKey = `HUBBLE_REVERSE:${referenceId}`;
-      const existingReverse = await prisma.loyaltyLedger.findUnique({
-        where: { idempotencyKey: reverseKey },
-      });
+      const existingReverse =
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: reverseKey } })) ??
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_ORDER_ROLLBACK:${referenceId}` } }));
       if (existingReverse) {
         console.log(`[HubbleController] Duplicate reverse request for referenceId: ${referenceId}`);
         res.status(200).json({
@@ -290,10 +345,9 @@ export class HubbleController {
       }
 
       // 2. Verify original debit exists in PostgreSQL ledger
-      const debitKey = `HUBBLE_DEBIT:${referenceId}`;
-      const originalDebit = await prisma.loyaltyLedger.findUnique({
-        where: { idempotencyKey: debitKey },
-      });
+      const originalDebit =
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_DEBIT:${referenceId}` } })) ??
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_ORDER_DEBIT:${referenceId}` } }));
 
       if (!originalDebit) {
         res.status(200).json({
@@ -303,21 +357,29 @@ export class HubbleController {
         return;
       }
 
+      // Always credit the user who was actually debited, never the request-body user.
+      if (originalDebit.userId !== user.id) {
+        console.error(`[HubbleController][ALERT] reverse user mismatch ref=${referenceId} body=${user.id} debited=${originalDebit.userId}`);
+        res.status(200).json({ status: 'FAILED', failureReason: 'Reference does not belong to this user' });
+        return;
+      }
       const coinsToRefund = Math.abs(originalDebit.pointsDelta);
 
       // 3. Atomically restore CI Points
       const refundResult = await walletService.creditPoints(
-        user.id,
+        originalDebit.userId,
         coinsToRefund,
         WalletTxType.EARN_ADMIN,
         {
           description: "Voucher Points Restored",
           idempotencyKey: reverseKey,
           redemptionId: referenceId,
+          pool: "MAIN",
         }
       );
 
-      console.log(`[HubbleController] Successfully reversed debit ${referenceId} for ${user.id}. New balance: ${refundResult.balanceAfterPoints}`);
+      await prisma.hubbleOrder.updateMany({ where: { orderReference: referenceId }, data: { status: 'REFUNDED_BY_PARTNER' } }).catch(() => {});
+      console.log(`[HubbleController] Successfully reversed debit ${referenceId} for ${originalDebit.userId}. New balance: ${refundResult.balanceAfterPoints}`);
 
       res.status(200).json({
         status: 'SUCCESS',
@@ -417,7 +479,7 @@ export class HubbleController {
         return;
       }
 
-      const { productId, denomination, quantity = 1, amount, customerDetails, brandTitle } = req.body;
+      const { productId, customerDetails, brandTitle } = req.body;
       const cleanBrand =
         typeof brandTitle === "string" && brandTitle.trim() && !/hubble/i.test(brandTitle)
           ? brandTitle.trim()
@@ -431,29 +493,32 @@ export class HubbleController {
         return;
       }
 
-      const denomNum = Number(denomination || amount);
-      const qtyNum = Number(quantity || 1);
-      const totalAmount = Number(amount || denomNum * qtyNum);
-
-      if (!denomNum || denomNum <= 0 || qtyNum <= 0 || totalAmount <= 0) {
-        res.status(400).json({
-          success: false,
-          error: 'Valid denomination, quantity, and amount are required',
-        });
+      let brandForValidation: any = null;
+      try {
+        brandForValidation = (await HubbleRestClient.getBrandById(String(productId))).data;
+      } catch (e: any) {
+        res.status(503).json({ success: false, error: 'Unable to verify product right now. Please try again.' });
         return;
       }
-
-      // Coupon Valuation: 6 CI Points = ₹1 gift voucher purchasing power (~₹0.1667/pt)
-      const totalPointsRequired = RewardsCalcService.calculateCouponPointsRequired(totalAmount);
+      const validation = validateHubbleOrder(req.body, brandForValidation);
+      if (!validation.ok) {
+        res.status(400).json({ success: false, error: validation.error });
+        return;
+      }
+      const denomNum = validation.denomination;
+      const qtyNum = validation.quantity;
+      const totalAmount = validation.totalRupees;
+      // 6 CI Points = ₹1 coupon valuation, computed server-side only
+      const totalPointsRequired = validation.points;
 
       // 1. Verify User CI Points balance in PostgreSQL UserWallet
       const wallet = await walletService.getBalance(authUserId);
-      if (wallet.ciPoints < totalPointsRequired) {
+      if (wallet.mainCiPoints < totalPointsRequired) {
         res.status(400).json({
           success: false,
-          error: `Insufficient CI Points. Required: ${totalPointsRequired}, Available: ${wallet.ciPoints}`,
+          error: `Insufficient CI Points. Required: ${totalPointsRequired}, Available: ${wallet.mainCiPoints}`,
           required_points: totalPointsRequired,
-          current_points: wallet.ciPoints,
+          current_points: wallet.mainCiPoints,
         });
         return;
       }
@@ -470,6 +535,7 @@ export class HubbleController {
             description: cleanBrand ? `${cleanBrand} Voucher` : "Brand Voucher Redeemed",
             idempotencyKey: `HUBBLE_ORDER_DEBIT:${orderReference}`,
             redemptionId: orderReference,
+            pool: "MAIN",
           }
         );
       } catch (debitErr: any) {
@@ -479,6 +545,10 @@ export class HubbleController {
         });
         return;
       }
+
+      await prisma.hubbleOrder.create({
+        data: { userId: authUserId, orderReference, productId: String(productId), denomination: denomNum, quantity: qtyNum, points: totalPointsRequired, status: 'DEBITED' },
+      }).catch((e: any) => console.error('[HubbleController][ALERT] could not record HubbleOrder', orderReference, e?.message));
 
       // 3. Dispatch order creation to Hubble REST API
       try {
@@ -556,6 +626,7 @@ export class HubbleController {
           }
         }
 
+        await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'PLACED' } }).catch(() => {});
         res.status(201).json({
           success: true,
           message: 'Gift card vouchers created successfully',
@@ -568,9 +639,20 @@ export class HubbleController {
           isLiveApi: orderResult.isLiveApi,
         });
       } catch (hubbleError: any) {
-        console.error('[HubbleController] Order placement failed, rolling back debited CI points:', hubbleError);
-
-        // 4. Automatic Rollback: Refund the exact points burned if Hubble API threw an error
+        if (!isDefiniteHubbleFailure(hubbleError)) {
+          // Timeout / network / unknown: the partner may have issued the voucher. Never auto-refund.
+          console.error(`[HubbleController][ALERT] order outcome UNKNOWN, PENDING_RECONCILE ref=${orderReference} user=${authUserId} points=${totalPointsRequired}: ${hubbleError?.message}`);
+          await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'PENDING_RECONCILE', failureReason: String(hubbleError?.message || '').slice(0, 500) } }).catch(() => {});
+          res.status(202).json({
+            success: false,
+            pending: true,
+            status: 'PENDING_RECONCILE',
+            order_reference: orderReference,
+            error: 'Your order is being confirmed with the partner. Points are held and will be refunded automatically if it fails.',
+          });
+          return;
+        }
+        console.error('[HubbleController] Order definitively rejected, rolling back debited CI points:', hubbleError);
         try {
           await walletService.creditPoints(
             authUserId,
@@ -580,10 +662,13 @@ export class HubbleController {
               description: "Voucher Points Restored",
               idempotencyKey: `HUBBLE_ORDER_ROLLBACK:${orderReference}`,
               redemptionId: orderReference,
+              pool: "MAIN",
             }
           );
+          await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'FAILED_REFUNDED', failureReason: String(hubbleError?.message || '').slice(0, 500) } }).catch(() => {});
         } catch (rollbackErr: any) {
-          console.error('[HubbleController] Critical: Failed to rollback points after order failure:', rollbackErr);
+          console.error(`[HubbleController][ALERT] Failed to rollback points after definite order failure ref=${orderReference}:`, rollbackErr);
+          await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'PENDING_RECONCILE', failureReason: 'rollback failed' } }).catch(() => {});
         }
 
         res.status(502).json({

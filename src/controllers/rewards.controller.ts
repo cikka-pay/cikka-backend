@@ -5,6 +5,7 @@ import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { shipwayService } from "../services/shipway.service";
+import { quoteSellerShipment } from "../services/shippingQuote.service";
 import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -76,7 +77,6 @@ async function priceRedemption(body: any): Promise<RedemptionTerms> {
       name: true,
       price: true,
       status: true,
-      sellerTier: true,
       sellerId: true,
       variants: { select: { id: true, price: true } },
       seller: { select: { isSpecialSeller: true, isSuspended: true } },
@@ -90,7 +90,7 @@ async function priceRedemption(body: any): Promise<RedemptionTerms> {
     if (it.variantId && !variant) throw new Error("Reward product not found");
     const unitValue = Number(variant?.price ?? p.price);
     if (!(unitValue > 0)) throw new Error("Reward product has no valid price");
-    const isSpecialSeller = p.sellerTier === "SPECIAL" || Boolean(p.seller?.isSpecialSeller);
+    const isSpecialSeller = Boolean(p.seller?.isSpecialSeller); // tier belongs to the seller, not the SKU
     const unitPoints = RewardsCalcService.calculateSellerProductPointsRequired(unitValue, isSpecialSeller);
     return {
       productId: p.id,
@@ -136,6 +136,12 @@ async function resolveConfirmedRedemption(
     const verified = await razorpayService.fetchVerifiedPayment(orderId, paymentId);
     if (!verified) throw new Error("Payment not confirmed");
     if (verified.amountPaise < redemptionFeePaise()) throw new Error("Platform fee not fully paid");
+    if (verified.method !== "upi" && verified.method !== "card") {
+      await razorpayService
+        .refundPayment(paymentId, verified.amountPaise)
+        .catch((e: any) => console.warn(`[C-Cart] refund of non-UPI/card fee ${paymentId} failed: ${e.message}`));
+      throw new Error("C-Cart fee can only be paid by UPI or card. Your payment has been refunded.");
+    }
     const notes = await razorpayService.fetchOrderNotes(orderId);
     const sameCart = notes.cart_hash ? notes.cart_hash === terms.cartHash : notes.product_id === terms.productId;
     if (notes.user_id !== req.user!.id || !sameCart) {
@@ -159,13 +165,16 @@ function redemptionFeePaise(): number {
 export const getUserRewardBalance = asyncHandler(async (req: Request, res: Response) => {
   // Authenticated user's real wallet only (never a ?phone= lookup or a default balance).
   const balance = await walletService.getBalance(req.user!.id);
-  const ciPoints = balance.ciPoints;
-  const cashbackBalance = balance.cashRupees;
+  // Spendable balances live in the Main Account; Rewards Wallet balances must be withdrawn first.
+  const ciPoints = balance.mainCiPoints;
+  const cashbackBalance = balance.mainCashRupees;
 
   res.status(200).json({
     success: true,
     ci_points: ciPoints,
     cashback_balance: cashbackBalance,
+    main: { ciPoints: balance.mainCiPoints, cashPaise: balance.mainCashPaise },
+    wallet: { ciPoints: balance.ciPoints, cashPaise: balance.cashPaise },
   });
 });
 
@@ -203,7 +212,7 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
 
   // Validate CI Points balance against the authenticated user's real wallet
   {
-    const userBalance = (await walletService.getBalance(req.user!.id)).ciPoints;
+    const userBalance = (await walletService.getBalance(req.user!.id)).mainCiPoints;
     if (userBalance < numPointsRequired) {
       res.status(400).json({
         success: false,
@@ -336,234 +345,273 @@ async function executeRedemptionFulfillment(params: {
       razorpayPaymentId: payment_id,
       description: `Rewards Store redemption: ${product_name}`,
       idempotencyKey: `REDEEM_REWARD:${order_id}`,
+      pool: "MAIN",
     }
   );
   if (walletDebitResult.duplicate) {
     throw new Error("This redemption has already been processed");
   }
 
-  // 2. One order per seller (a C-Cart can hold products from several sellers).
-  const bySeller = new Map<string, RedemptionLine[]>();
-  for (const l of params.lines) bySeller.set(l.sellerId, [...(bySeller.get(l.sellerId) || []), l]);
-  const created: { finalOrderId: string; redemptionId: string; netSellerPayout: number; cikkaFee: number; transferId?: string; settlementId: string; holdUntil: Date }[] = [];
-  let sellerIdx = 0;
-  for (const [sellerId, sellerLines] of bySeller) {
-    // 2. Generate Primary Identifiers
-    const randSuffix = Math.floor(100000 + Math.random() * 900000);
-    const finalOrderId = `ORD-RW-${randSuffix}`;
-    const redemptionId = `RDM-${randSuffix}`;
-    const generatedAwb = `AWB-${Math.floor(10000000 + Math.random() * 90000000)}`;
+  // Any failure before ANY order exists gives the points back to MAIN (idempotent key); if an order
+  // was already created we never refund (that would be free goods): alert for manual handling.
+  try {
+    // 2. One order per seller (a C-Cart can hold products from several sellers).
+    const bySeller = new Map<string, RedemptionLine[]>();
+    for (const l of params.lines) bySeller.set(l.sellerId, [...(bySeller.get(l.sellerId) || []), l]);
+    const created: { finalOrderId: string; redemptionId: string; netSellerPayout: number; cikkaFee: number; transferId?: string; settlementId: string; holdUntil: Date | null }[] = [];
+    let sellerIdx = 0;
+    for (const [sellerId, sellerLines] of bySeller) {
+      // 2. Generate Primary Identifiers
+      const randSuffix = Math.floor(100000 + Math.random() * 900000);
+      const finalOrderId = `ORD-RW-${randSuffix}`;
+      const redemptionId = `RDM-${randSuffix}`;
+      const generatedAwb = `AWB-${Math.floor(10000000 + Math.random() * 90000000)}`;
 
-    // 3. This seller's lines go to this seller's dashboard.
-    const seller = await prisma.seller.findUnique({ where: { id: sellerId }, include: { onboarding: true } });
-    if (!seller) {
-      throw new Error("This reward product has no seller assigned.");
-    }
-    const orderValue = Math.round(sellerLines.reduce((s, l) => s + l.lineValue, 0) * 100) / 100;
-    const orderPoints = sellerLines.reduce((s, l) => s + l.linePoints, 0);
-
-    // 4. Create Order & OrderItem in Prisma DB (Marked as Rewards Store, Prepaid by Cikka, PENDING packing)
-    const rewardSla = orderSlaService.calculateSlaDeadlines(new Date());
-    const dbOrder = await prisma.order.create({
-      data: {
-        sellerId: seller.id,
-        userId: authenticatedUserId,
-        customerPhone: cleanPhone,
-        customerEmail: customer_email || null,
-        orderNumber: finalOrderId,
-        packDeadline: rewardSla.packDeadline,
-        cancellationDeadline: rewardSla.cancellationDeadline,
-        pincode: cleanPincode,
-        shippingAddress: String(delivery_address).trim(),
-        customerName: `${customer_name} (${redemptionId})`,
-        customerCity: `${city} (${pincode})`,
-        totalAmount: orderValue,
-        status: OrderStatus.PENDING,
-        trackingNumber: null,
-        courier: carrier_name || "Standard Delivery",
-        items: {
-          create: sellerLines.map((l) => ({
-            productId: l.productId,
-            quantity: l.qty,
-            unitPrice: l.unitValue,
-          })),
-        },
-      },
-      include: { items: true },
-    });
-
-    console.log(
-      `[Rewards Store Order Created] #${finalOrderId} (${product_name}) linked to Redemption #${redemptionId} -> Seller #${seller.id}`
-    );
-
-    // WhatsApp alert to the product's seller with Pack Order / Cancel Order buttons.
-    void notifySellerNewOrder(dbOrder.id);
-
-    // 5. Calculate Deterministic Settlement Breakdown (Paid by Cikka Corporate Treasury)
-    const profile = await getSellerSettlementProfile(seller.id, category);
-    const breakdown = calculateSettlementBreakdown(orderValue, profile.customConfig);
-    const netSellerPayout = breakdown.sellerNetSettlement;
-    const netPaise = Math.round(netSellerPayout * 100);
-
-    // 6. Resolve Seller Razorpay Linked Account
-    let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
-    if (!rzpAccountId) {
-      try {
-        const accRes = await razorpayRouteService.createLinkedAccount({
-          sellerId: seller.id,
-          businessName: seller.businessName || "Cikka Merchant Partner",
-          businessType: seller.onboarding?.businessType as any,
-          email: seller.email || "seller@cikka.club",
-          phone: seller.phone || "9876543210",
-          signatoryName: seller.onboarding?.signatoryName || undefined,
-          panNumber: seller.onboarding?.panNumber || undefined,
-          gstNumber: seller.onboarding?.gstNumber || undefined,
-          address: seller.onboarding?.pickupAddress as any,
-        });
-        if (accRes.accountId) {
-          rzpAccountId = accRes.accountId;
-        }
-      } catch (accErr: any) {
-        console.warn(`[Rewards Route Account Notice]: ${accErr.message}`);
+      // 3. This seller's lines go to this seller's dashboard.
+      const seller = await prisma.seller.findUnique({ where: { id: sellerId }, include: { onboarding: true } });
+      if (!seller) {
+        throw new Error("This reward product has no seller assigned.");
       }
-    }
+      const orderValue = Math.round(sellerLines.reduce((s, l) => s + l.lineValue, 0) * 100) / 100;
+      const orderPoints = sellerLines.reduce((s, l) => s + l.linePoints, 0);
 
-    // 7. Cikka Corporate Funding Transfer via Razorpay Route with T+7 Hold
-    let transferResult: any = null;
-    if (rzpAccountId && netPaise > 0) {
-      try {
-        transferResult = await razorpayRouteService.transferPaymentWithT7Hold({
-          paymentId: payment_id,
-          sellerAccountId: rzpAccountId,
-          amountInPaise: netPaise,
-          holdDays: profile.holdDays,
-          notes: {
+      // Actual Shipway courier charge for this seller's shipment (weight × route); booked at Pack.
+      const shipQuote = await quoteSellerShipment({
+        sellerId: seller.id,
+        toPincode: cleanPincode,
+        items: sellerLines.map((l) => ({ productId: l.productId, qty: l.qty })),
+      });
+
+      // 4. Create Order & OrderItem in Prisma DB (Marked as Rewards Store, Prepaid by Cikka, PENDING packing)
+      const rewardSla = orderSlaService.calculateSlaDeadlines(new Date());
+      const dbOrder = await prisma.order.create({
+        data: {
+          sellerId: seller.id,
+          userId: authenticatedUserId,
+          customerPhone: cleanPhone,
+          customerEmail: customer_email || null,
+          orderNumber: finalOrderId,
+          packDeadline: rewardSla.packDeadline,
+          cancellationDeadline: rewardSla.cancellationDeadline,
+          pincode: cleanPincode,
+          shippingAddress: String(delivery_address).trim(),
+          customerName: `${customer_name} (${redemptionId})`,
+          customerCity: `${city} (${pincode})`,
+          totalAmount: orderValue,
+          status: OrderStatus.PENDING,
+          // C-Cart: never returnable or exchangeable (returns.controller enforces this).
+          isPointsRedemption: true,
+          trackingNumber: null,
+          courier: shipQuote.courierName || carrier_name || "Standard Delivery",
+          items: {
+            create: sellerLines.map((l) => ({
+              productId: l.productId,
+              quantity: l.qty,
+              unitPrice: l.unitValue,
+            })),
+          },
+        },
+        include: { items: true },
+      });
+
+      console.log(
+        `[Rewards Store Order Created] #${finalOrderId} (${product_name}) linked to Redemption #${redemptionId} -> Seller #${seller.id}`
+      );
+
+      // WhatsApp alert to the product's seller with Pack Order / Cancel Order buttons.
+      void notifySellerNewOrder(dbOrder.id);
+
+      // 5. Calculate Deterministic Settlement Breakdown (Paid by Cikka Corporate Treasury)
+      const profile = await getSellerSettlementProfile(seller.id, category);
+      // ₹15 + GST seller fee: once per seller (this order holds all of the seller's C-Cart items).
+      const breakdown = calculateSettlementBreakdown(orderValue, { ...profile.customConfig, shippingFee: shipQuote.charge }, 1, {
+        includeCustomerPlatformFee: sellerIdx === 0,
+      });
+      const netSellerPayout = breakdown.sellerNetSettlement;
+      const netPaise = Math.round(netSellerPayout * 100);
+
+      // 6. Resolve Seller Razorpay Linked Account
+      let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
+      if (!rzpAccountId) {
+        try {
+          const accRes = await razorpayRouteService.createLinkedAccount({
+            sellerId: seller.id,
+            businessName: seller.businessName || "Cikka Merchant Partner",
+            businessType: seller.onboarding?.businessType as any,
+            email: seller.email || "seller@cikka.club",
+            phone: seller.phone || "9876543210",
+            signatoryName: seller.onboarding?.signatoryName || undefined,
+            panNumber: seller.onboarding?.panNumber || undefined,
+            gstNumber: seller.onboarding?.gstNumber || undefined,
+            address: seller.onboarding?.pickupAddress as any,
+          });
+          if (accRes.accountId) {
+            rzpAccountId = accRes.accountId;
+          }
+        } catch (accErr: any) {
+          console.warn(`[Rewards Route Account Notice]: ${accErr.message}`);
+        }
+      }
+
+      // 7. Cikka Corporate Funding Transfer via Razorpay Route with T+7 Hold
+      let transferResult: any = null;
+      if (rzpAccountId && netPaise > 0) {
+        try {
+          transferResult = await razorpayRouteService.transferPaymentWithT7Hold({
+            paymentId: payment_id,
+            sellerAccountId: rzpAccountId,
+            amountInPaise: netPaise,
+            holdUntilDelivered: true,
+            holdDays: profile.holdDays,
+            notes: {
+              orderNumber: finalOrderId,
+              redemptionNumber: redemptionId,
+              fundingSource: "CIKKA_REWARDS_TREASURY",
+              category,
+              productValue: String(orderValue),
+              pointsBurned: String(orderPoints),
+              netPayable: String(netSellerPayout),
+            },
+          });
+        } catch (trfErr: any) {
+          console.warn(`[Rewards Route Transfer Warning]: ${trfErr.message}`);
+        }
+      }
+
+      // 8. Record Deterministic Settlement in Prisma (100% Cikka Retained Customer Fee Revenue)
+      // T+${holdDays} starts at delivery (orderStatusMachine.startDeliveryHold); no release date until then.
+      const holdUntil: Date | null = null;
+
+      const settlement = await prisma.settlement.create({
+        data: {
+          sellerId: seller.id,
+          orderId: dbOrder.id,
+          orderNumber: finalOrderId,
+          periodStart: new Date(),
+          periodEnd: new Date(),
+          category: "Rewards Store Redemption",
+          grossSales: breakdown.grossProductValue,
+          basePrice: breakdown.baseProductValue,
+          gstOnSale: breakdown.productGst,
+          commissionRate: breakdown.commissionRate,
+          commissionAmount: breakdown.commission,
+          commissionTotal: breakdown.commissionTotal,
+          shippingFee: breakdown.shipping,
+          shippingTotal: breakdown.shippingTotal,
+          sellerPlatformFee: breakdown.sellerPlatformFee,
+          sellerPlatformTotal: breakdown.sellerPlatformTotal,
+          tdsAmount: breakdown.tds,
+          tcsAmount: breakdown.tcs,
+          statutoryTaxes: breakdown.tds + breakdown.tcs,
+          successFeeAmount: breakdown.successFee,
+          successFeeTotal: breakdown.successFeeTotal,
+          customerPlatformFee: breakdown.customerPlatformFee,
+          customerPlatformTotal: breakdown.customerPlatformTotal,
+          customerTotalPayment: sellerIdx === 0 ? customerFeePaid : 0,
+          cikkaFeeRevenue: breakdown.cikkaFeeRevenue,
+          cikkaGstCollected: breakdown.cikkaGstCollected,
+          totalDeductions: breakdown.totalSellerDeductions,
+          netPayable: breakdown.sellerNetSettlement,
+          status: "PENDING",
+          transferStatus: transferResult?.onHold ? "ON_HOLD" : "SETTLED",
+          razorpayTransferId: transferResult?.transferId,
+          razorpayPaymentId: payment_id,
+          holdUntil,
+          payoutDate: holdUntil,
+          ledgerBreakdown: {
+            ...breakdown,
+            orderId: finalOrderId,
+            redemptionId,
+            customerPaymentId: payment_id,
+            fundingSource: "CIKKA_REWARDS_TREASURY",
+            holdDays: profile.holdDays,
+            shippingQuote: { source: shipQuote.source, courier: shipQuote.courierName, weightKg: shipQuote.weightKg },
+            pointsBurned: orderPoints,
+            customerFeePaid: sellerIdx === 0 ? customerFeePaid : 0,
+            platformFeeDirectToCikka: 11.79,
+          } as any,
+        } as any,
+      });
+
+      // 8b. CI Points were already debited atomically in step 1 (idempotent per Razorpay order).
+
+      // 9. Emit Seller In-App Notifications
+      await prisma.notification.create({
+        data: {
+          sellerId: seller.id,
+          type: NotificationType.ORDER,
+          title: `Rewards Store Order: #${finalOrderId}`,
+          body: `Prepaid by Cikka via CI Points Redemption (${redemptionId}). Mode: Standard. Courier: ${carrier_name || "Shipway Partner"}. Please pack order to generate shipping label.`,
+          metadata: {
             orderNumber: finalOrderId,
             redemptionNumber: redemptionId,
-            fundingSource: "CIKKA_REWARDS_TREASURY",
-            category,
-            productValue: String(orderValue),
-            pointsBurned: String(orderPoints),
-            netPayable: String(netSellerPayout),
+            courier: carrier_name,
           },
-        });
-      } catch (trfErr: any) {
-        console.warn(`[Rewards Route Transfer Warning]: ${trfErr.message}`);
-      }
-    }
-
-    // 8. Record Deterministic Settlement in Prisma (100% Cikka Retained Customer Fee Revenue)
-    const holdUntil = transferResult?.holdUntil || new Date(Date.now() + profile.holdDays * 86400000);
-
-    const settlement = await prisma.settlement.create({
-      data: {
-        sellerId: seller.id,
-        periodStart: new Date(),
-        periodEnd: new Date(),
-        category: "Rewards Store Redemption",
-        grossSales: breakdown.grossProductValue,
-        basePrice: breakdown.baseProductValue,
-        gstOnSale: breakdown.productGst,
-        commissionRate: breakdown.commissionRate,
-        commissionAmount: breakdown.commission,
-        commissionTotal: breakdown.commissionTotal,
-        shippingFee: breakdown.shipping,
-        shippingTotal: breakdown.shippingTotal,
-        sellerPlatformFee: breakdown.sellerPlatformFee,
-        sellerPlatformTotal: breakdown.sellerPlatformTotal,
-        tdsAmount: breakdown.tds,
-        tcsAmount: breakdown.tcs,
-        statutoryTaxes: breakdown.tds + breakdown.tcs,
-        successFeeAmount: breakdown.successFee,
-        successFeeTotal: breakdown.successFeeTotal,
-        customerPlatformFee: breakdown.customerPlatformFee,
-        customerPlatformTotal: breakdown.customerPlatformTotal,
-        customerTotalPayment: sellerIdx === 0 ? customerFeePaid : 0,
-        cikkaFeeRevenue: breakdown.cikkaFeeRevenue,
-        cikkaGstCollected: breakdown.cikkaGstCollected,
-        totalDeductions: breakdown.totalSellerDeductions,
-        netPayable: breakdown.sellerNetSettlement,
-        status: "PENDING",
-        transferStatus: transferResult?.onHold ? "ON_HOLD" : "SETTLED",
-        razorpayTransferId: transferResult?.transferId,
-        razorpayPaymentId: payment_id,
-        holdUntil,
-        payoutDate: holdUntil,
-        ledgerBreakdown: {
-          ...breakdown,
-          orderId: finalOrderId,
-          redemptionId,
-          customerPaymentId: payment_id,
-          fundingSource: "CIKKA_REWARDS_TREASURY",
-          pointsBurned: orderPoints,
-          customerFeePaid: sellerIdx === 0 ? customerFeePaid : 0,
-          platformFeeDirectToCikka: 11.79,
-        } as any,
-      } as any,
-    });
-
-    // 8b. CI Points were already debited atomically in step 1 (idempotent per Razorpay order).
-
-    // 9. Emit Seller In-App Notifications
-    await prisma.notification.create({
-      data: {
-        sellerId: seller.id,
-        type: NotificationType.ORDER,
-        title: `Rewards Store Order: #${finalOrderId}`,
-        body: `Prepaid by Cikka via CI Points Redemption (${redemptionId}). Mode: Standard. Courier: ${carrier_name || "Shipway Partner"}. Please pack order to generate shipping label.`,
-        metadata: {
-          orderNumber: finalOrderId,
-          redemptionNumber: redemptionId,
-          courier: carrier_name,
         },
-      },
-    }).catch(() => {});
+      }).catch(() => {});
 
 
-    created.push({
-      finalOrderId,
-      redemptionId,
-      netSellerPayout,
-      cikkaFee: breakdown.cikkaFeeRevenue,
-      transferId: transferResult?.transferId,
-      settlementId: settlement.id,
-      holdUntil,
-    });
-    sellerIdx++;
+      created.push({
+        finalOrderId,
+        redemptionId,
+        netSellerPayout,
+        cikkaFee: breakdown.cikkaFeeRevenue,
+        transferId: transferResult?.transferId,
+        settlementId: settlement.id,
+        holdUntil,
+      });
+      sellerIdx++;
+    }
+    const first = created[0];
+    const finalOrderId = first.finalOrderId;
+    const redemptionId = first.redemptionId;
+    const netSellerPayout = created.reduce((s, x) => s + x.netSellerPayout, 0);
+    const holdUntil = first.holdUntil;
+
+    return {
+      order_id: finalOrderId,
+      redemption_id: redemptionId,
+      customer_payment_id: payment_id,
+      customer_fee_paid: customerFeePaid,
+      points_burned: numPointsBurned,
+      product_value: numProductValue,
+      cashback_earned: 0,
+      points_earned: 0,
+      net_seller_payout: netSellerPayout,
+      cikka_retained_earnings: created.reduce((s, x) => s + x.cikkaFee, 0),
+      transfer_id: first.transferId,
+      settlement_id: first.settlementId,
+      order_ids: created.map((x) => x.finalOrderId),
+      hold_until: holdUntil,
+      awb: null,
+      courier: carrier_name,
+      tracking_url: `/api/shipway/tracking/${finalOrderId}`,
+      // Updated server-side wallet balance (undefined if user not authenticated or no points burned)
+      wallet: walletDebitResult
+        ? {
+            balance_after_points: walletDebitResult.balanceAfterPoints,
+            balance_after_cash_rupees: walletDebitResult.balanceAfterPaise / 100,
+            ledger_entry_id: walletDebitResult.ledgerEntryId,
+          }
+        : null,
+    };
+  } catch (fulfilErr: any) {
+    const exists = await prisma.order.count({ where: { userId: authenticatedUserId, orderNumber: { startsWith: "ORD-RW-" }, createdAt: { gte: new Date(Date.now() - 10 * 60_000) }, items: { some: { productId: { in: params.lines.map((l) => l.productId) } } } } }).catch(() => 1);
+    if (exists === 0) {
+      try {
+        await walletService.creditPoints(authenticatedUserId, numPointsBurned, WalletTxType.EARN_ADMIN, {
+          idempotencyKey: `REDEEM_REWARD_REFUND:${order_id}`,
+          description: `Rewards Store redemption failed: ${product_name}. Points restored`,
+          pool: "MAIN",
+        });
+      } catch (refundErr: any) {
+        console.error(`[RewardsStore][ALERT] could not restore ${numPointsBurned} pts user=${authenticatedUserId} order=${order_id}: ${refundErr?.message}`);
+      }
+    } else {
+      console.error(`[RewardsStore][ALERT] fulfilment failed after order creation, points kept; manual review user=${authenticatedUserId} order=${order_id}: ${fulfilErr?.message}`);
+    }
+    throw fulfilErr;
   }
-  const first = created[0];
-  const finalOrderId = first.finalOrderId;
-  const redemptionId = first.redemptionId;
-  const netSellerPayout = created.reduce((s, x) => s + x.netSellerPayout, 0);
-  const holdUntil = first.holdUntil;
-
-  return {
-    order_id: finalOrderId,
-    redemption_id: redemptionId,
-    customer_payment_id: payment_id,
-    customer_fee_paid: customerFeePaid,
-    points_burned: numPointsBurned,
-    product_value: numProductValue,
-    cashback_earned: 0,
-    points_earned: 0,
-    net_seller_payout: netSellerPayout,
-    cikka_retained_earnings: created.reduce((s, x) => s + x.cikkaFee, 0),
-    transfer_id: first.transferId,
-    settlement_id: first.settlementId,
-    order_ids: created.map((x) => x.finalOrderId),
-    hold_until: holdUntil,
-    awb: null,
-    courier: carrier_name,
-    tracking_url: `/api/shipway/tracking/${finalOrderId}`,
-    // Updated server-side wallet balance (undefined if user not authenticated or no points burned)
-    wallet: walletDebitResult
-      ? {
-          balance_after_points: walletDebitResult.balanceAfterPoints,
-          balance_after_cash_rupees: walletDebitResult.balanceAfterPaise / 100,
-          ledger_entry_id: walletDebitResult.ledgerEntryId,
-        }
-      : null,
-  };
 }
 
 /**
@@ -700,7 +748,7 @@ export const payWithCardForRewards = asyncHandler(async (req: Request, res: Resp
 
   // Validate CI Points balance against the authenticated user's real wallet
   {
-    const userBalance = (await walletService.getBalance(req.user!.id)).ciPoints;
+    const userBalance = (await walletService.getBalance(req.user!.id)).mainCiPoints;
     if (userBalance < numPointsRequired) {
       res.status(400).json({
         success: false,

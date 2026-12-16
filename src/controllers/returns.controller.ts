@@ -1,17 +1,22 @@
 import { Request, Response } from "express";
-import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
-import { Prisma, ReturnStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
+import { Prisma, ReturnStatus, NotificationType, OrderStatus } from "../generated/prisma/client";
 import { shipwayService, inferIndianStateFromPincode } from "../services/shipway.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayService } from "../services/razorpay.service";
-import { walletService } from "../services/wallet.service";
+import { metaWhatsAppService } from "../services/meta-whatsapp.service";
+import { finalizeReturnRefund, SettlementMissingError } from "../services/orderSettlement.service";
+import { issueRefundOnce, reverseTransferOnce } from "../services/refundClaim.service";
+import { availableReturnQty, exchangeDeltaPaise, isOrderFullyReturned, planItemReturn, toPaise } from "../services/returnMath";
+import { getMallCashbackUsedForOrder } from "../services/mallCashback.service";
+import { buildItemFlags, evaluateExchangeEligibility, evaluateReturnEligibility, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 
 export const listReturns = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
+
   const { page = "1", limit = "100", status } = req.query as any;
 
   const pageNum = parseInt(page, 10) || 1;
@@ -62,10 +67,59 @@ export const listReturns = asyncHandler(async (req: Request, res: Response) => {
   });
 });
 
+/** Return statuses that count as an open / active (non-exchange) return of an order. */
+export const ACTIVE_RETURN_STATUSES: ReturnStatus[] = [ReturnStatus.REQUESTED, ReturnStatus.APPROVED, ReturnStatus.REFUNDED];
+const SELLER_RETURN_SLA_HOURS = 48;
+
+/**
+ * Seller transitions: REQUESTED -> APPROVED | REJECTED, APPROVED -> REFUNDED. Same status = idempotent re-run:
+ * APPROVED -> APPROVED is a pure no-op; REFUNDED -> REFUNDED re-runs the (idempotent) settlement so a failed refund can be retried.
+ * Refund + reward clawback + transfer reversal happen when the returned parcel is RECEIVED (Shipway reverse-shipment
+ * delivered webhook, or the seller marking REFUNDED), not at approval (flag 13 of the returns audit).
+ */
+const RETURN_TRANSITIONS: Record<string, string[]> = {
+  REQUESTED: ["APPROVED", "REJECTED"],
+  APPROVED: ["APPROVED", "REFUNDED"],
+  REFUNDED: ["REFUNDED"],
+  REJECTED: ["REJECTED"],
+};
+
+/** Units of an order line that are in an open (REQUESTED) return. APPROVED ones are already in returnedQty. */
+async function openReturnQty(db: any, orderId: string, item: { id: string; productId: string }) {
+  const rows = await db.return.findMany({
+    where: { orderId, isExchange: false, status: ReturnStatus.REQUESTED },
+    select: { quantity: true, orderItemId: true, productId: true },
+  });
+  return rows
+    .filter((r: any) => (r.orderItemId ? r.orderItemId === item.id : r.productId === item.productId))
+    .reduce((s: number, r: any) => s + (r.quantity || 1), 0);
+}
+
+/** Pick the order line for {productId, variantId}. Errors are returned as {error} (never a silent "first item"). */
+function pickOrderItem(items: any[], productId?: string, variantId?: string): { item?: any; code?: string; error?: string } {
+  if (!productId) {
+    if (items.length === 1) return { item: items[0] };
+    return { code: "PRODUCT_REQUIRED", error: "productId is required for an order with several items." };
+  }
+  const matches = items.filter((i) => i.productId === productId);
+  if (matches.length === 0) return { code: "NO_PRODUCT", error: "That product is not part of this order." };
+  if (variantId) {
+    const v = matches.find((i) => (i.variantId ?? null) === variantId);
+    return v ? { item: v } : { code: "NO_PRODUCT", error: "That variant is not part of this order." };
+  }
+  if (matches.length > 1) return { code: "VARIANT_REQUIRED", error: "This product was ordered in several variants; send variantId." };
+  return { item: matches[0] };
+}
+
 export const updateReturnStatus = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const sellerId = req.seller!.id;
-  const { status, qcStatus, qcNotes } = req.body;
+  const status = String(req.body.status || "").toUpperCase();
+
+  if (!["APPROVED", "REJECTED", "REFUNDED"].includes(status)) {
+    res.status(400).json({ error: `Unsupported return status "${status}"`, code: "INVALID_RETURN_STATUS" });
+    return;
+  }
 
   const ret = await prisma.return.findFirst({
     where: { id, order: { sellerId } },
@@ -83,146 +137,134 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     res.status(404).json({ error: "Return not found" });
     return;
   }
+  if (ret.isExchange) {
+    res.status(400).json({ error: "Exchanges are processed automatically and have no approval step.", code: "IS_EXCHANGE" });
+    return;
+  }
+  if (!(RETURN_TRANSITIONS[ret.status] || []).includes(status)) {
+    res.status(409).json({
+      error: `A ${ret.status} return can't move to ${status}.`,
+      code: "INVALID_RETURN_TRANSITION",
+    });
+    return;
+  }
+  if ((ret.order as any).isPointsRedemption) {
+    res.status(400).json({ error: "C-Cart orders can't be returned.", code: "C_CART_NO_RETURN" });
+    return;
+  }
 
-  // 1. If approved, book the return pickup with Shipway (real buyer + seller warehouse data).
-  //    If booking fails the return is NOT approved, so the seller can fix it and retry.
+  // APPROVED -> APPROVED: nothing left to do (pickup already booked, units already applied). Pure no-op.
+  if (ret.status === ReturnStatus.APPROVED && status === "APPROVED") {
+    const current = await prisma.return.findUniqueOrThrow({ where: { id }, include: { order: true, product: true } });
+    res.json({ ...current, reverseDetails: null, settlement: null, noop: true });
+    return;
+  }
+
   let reverseDetails: any = null;
-  if (status === "APPROVED") {
+
+  if (ret.status === ReturnStatus.REQUESTED && status === "APPROVED") {
+    // 1. Book the reverse pickup with Shipway (only once). If booking fails the return is NOT approved.
+    if (!ret.reverseAwb && !ret.reverseShipwayOrderId) {
+      try {
+        reverseDetails = await bookReturnPickup(ret, ret.order);
+      } catch (err: any) {
+        res.status(err instanceof ReversePickupError ? 400 : 502).json({
+          success: false,
+          code: "REVERSE_PICKUP_FAILED",
+          error: err.message || "Could not book the return pickup.",
+        });
+        return;
+      }
+      await prisma.notification.create({
+        data: {
+          sellerId,
+          type: NotificationType.ORDER,
+          title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
+          body: `Return approved. ${reverseDetails.courier ? `Courier ${reverseDetails.courier}. ` : ""}${
+            reverseDetails.reverseAwb ? `Reverse AWB: ${reverseDetails.reverseAwb}` : "Tracking number will be assigned shortly."
+          }`,
+          metadata: { returnId: ret.id, orderId: ret.order.id, reverseAwb: reverseDetails.reverseAwb },
+        },
+      }).catch(() => {});
+    }
+
+    // 2. Atomic approval under the order row lock: re-check rewards weren't consumed, apply the returned units
+    //    (never beyond the ordered quantity) and mark the order RETURNED only when every unit is back.
+    const approval = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${ret.order.id} FOR UPDATE`;
+      const fresh = await tx.order.findUniqueOrThrow({ where: { id: ret.order.id }, select: { rewardLockedAt: true, status: true } });
+      if (fresh.rewardLockedAt) return { error: { http: 409, code: "REWARD_LOCKED", message: "This order's rewards were withdrawn; the return can't be approved." } };
+      const moved = await tx.return.updateMany({ where: { id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.APPROVED } });
+      if (moved.count === 0) return { error: { http: 409, code: "STATUS_CHANGED", message: "Return status just changed. Refresh and retry." } };
+      const items = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
+      const item = items.find((i) => i.id === ret.orderItemId) ?? items.find((i) => i.productId === ret.productId);
+      if (!item) return { error: { http: 409, code: "NO_PRODUCT", message: "The returned item is no longer part of this order." } };
+      const applied = await tx.$executeRaw`
+        UPDATE order_items SET "returnedQty" = "returnedQty" + ${ret.quantity}
+        WHERE id = ${item.id} AND "returnedQty" + ${ret.quantity} <= quantity`;
+      if (applied !== 1) return { error: { http: 409, code: "RETURN_QTY_EXCEEDED", message: "More units than were ordered would be returned." } };
+      const after = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
+      const fully = isOrderFullyReturned(after);
+      if (fully) {
+        await tx.order.updateMany({ where: { id: ret.order.id, status: { in: [OrderStatus.DELIVERED, OrderStatus.EXCHANGE] } }, data: { status: OrderStatus.RETURNED } });
+      }
+      return { fully };
+    });
+    if ("error" in approval && approval.error) {
+      // The pickup (if just booked) stays; the seller can retry or ops can cancel it.
+      res.status(approval.error.http).json({ success: false, code: approval.error.code, error: approval.error.message });
+      return;
+    }
+  } else if (status === "REJECTED") {
+    const moved = await prisma.return.updateMany({ where: { id, status: ret.status }, data: { status: ReturnStatus.REJECTED } });
+    if (moved.count === 0) {
+      res.status(409).json({ error: "Return status just changed. Refresh and retry.", code: "STATUS_CHANGED" });
+      return;
+    }
+  }
+
+  // 3. Parcel received (seller marks REFUNDED, or the reverse-shipment delivered webhook): refund the REAL cash of the
+  //    returned item, cashback share -> Main, proportional reward clawback and seller transfer reversal. All keyed on the return id.
+  let settlementResult: any = null;
+  if (status === "REFUNDED") {
     try {
-      reverseDetails = await bookReturnPickup(ret, ret.order);
+      settlementResult = await finalizeReturnRefund(id);
+      if (settlementResult && (settlementResult.cashRefunded > 0 || settlementResult.transferReversed) && !settlementResult.alreadyReversed) {
+        await prisma.notification.create({
+          data: {
+            sellerId,
+            type: NotificationType.SETTLEMENT,
+            title: `Payout Clawback Reversal: Order #${ret.order.orderNumber}`,
+            body: `Return received. ${settlementResult.transferReversed ? "The returned item's share of the held payout was reversed" : "Refund processed"}${settlementResult.cashRefunded > 0 ? ` and ₹${settlementResult.cashRefunded} was refunded to the customer` : ""}.`,
+            metadata: { returnId: ret.id, orderId: ret.order.id, amount: settlementResult.cashRefunded },
+          },
+        }).catch(() => {});
+      }
     } catch (err: any) {
-      res.status(err instanceof ReversePickupError ? 400 : 502).json({
+      console.error(`[Return Refund][ALERT] return ${ret.id} #${ret.order.orderNumber}: ${err.message}`);
+      const code = err?.code === "SETTLEMENT_MISSING" ? "RETURN_SETTLEMENT_MISSING" : "RETURN_REFUND_PENDING";
+      res.status(502).json({
         success: false,
-        code: "REVERSE_PICKUP_FAILED",
-        error: err.message || "Could not book the return pickup.",
+        code,
+        error:
+          code === "RETURN_SETTLEMENT_MISSING"
+            ? "No payment settlement exists for this order, so the refund can't be issued automatically. Support has been alerted."
+            : "The return is received, but the refund could not be completed yet. Retry the same action; it is safe to repeat.",
       });
       return;
     }
-    await prisma.notification.create({
-      data: {
-        sellerId,
-        type: NotificationType.ORDER,
-        title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
-        body: `Return approved. ${reverseDetails.courier ? `Courier ${reverseDetails.courier}. ` : ""}${
-          reverseDetails.reverseAwb ? `Reverse AWB: ${reverseDetails.reverseAwb}` : "Tracking number will be assigned shortly."
-        }`,
-        metadata: { returnId: ret.id, orderId: ret.order.id, reverseAwb: reverseDetails.reverseAwb },
-      },
-    }).catch(() => {});
   }
 
-  // 2. Automated Reverse Routing & Payout Clawback (Within 7-day hold window)
-  let reversalResult: any = null;
-  let customerRefundResult: any = null;
-
-  if (status === "APPROVED" || status === "REFUNDED") {
-    try {
-      // Find the pending settlement associated with this seller and order
-      const settlement = (await prisma.settlement.findFirst({
-        where: {
-          sellerId,
-          transferStatus: "ON_HOLD",
-          razorpayTransferId: { not: null },
-          OR: [
-            { orderId: ret.order.id },
-            { orderNumber: ret.order.orderNumber },
-          ],
-        },
-        orderBy: { createdAt: "desc" },
-      })); // never fall back to another order's settlement
-
-      if (settlement && settlement.razorpayTransferId) {
-        console.log(`[Return Clawback] Initiating reversal for transfer ${settlement.razorpayTransferId}`);
-        const refundPaise = Math.round(Number(ret.refundAmount) * 100);
-
-        reversalResult = await razorpayRouteService.reverseTransfer(
-          settlement.razorpayTransferId,
-          refundPaise,
-          `Return for Order #${ret.order.orderNumber}`
-        );
-
-        if (reversalResult.success) {
-          await prisma.settlement.update({
-            where: { id: settlement.id },
-            data: {
-              transferStatus: "REVERSED",
-              status: "CANCELLED",
-              failureReason: `Clawed back on customer return #${ret.id}`,
-            } as any,
-          });
-
-          await prisma.notification.create({
-            data: {
-              sellerId,
-              type: NotificationType.SETTLEMENT,
-              title: `Payout Clawback Reversal: Order #${ret.order.orderNumber}`,
-              body: `Return approved within hold window. Transfer ₹${ret.refundAmount} was reversed from your Linked Account.`,
-              metadata: {
-                returnId: ret.id,
-                transferId: settlement.razorpayTransferId,
-                amount: Number(ret.refundAmount),
-              },
-            },
-          }).catch(() => {});
-        }
-      }
-
-      // If status is REFUNDED, issue customer card/points refund
-      if (status === "REFUNDED") {
-        if (settlement?.razorpayPaymentId) {
-          customerRefundResult = await razorpayService.refundPayment(
-            settlement.razorpayPaymentId,
-            Math.round(Number(ret.refundAmount) * 100),
-            {
-              returnId: ret.id,
-              orderNumber: ret.order.orderNumber,
-            }
-          );
-        }
-
-        // Rewards Store CI Points Restoration: If this order was redeemed with points, refund them
-        if (
-          (ret.order.orderNumber.startsWith("ORD-RW-") || ret.order.customerName?.includes("RDM-")) &&
-          ret.order.userId
-        ) {
-          try {
-            const burnedPoints = Number(ret.order.totalAmount);
-            if (burnedPoints > 0) {
-              await walletService.creditPoints(
-                ret.order.userId,
-                burnedPoints,
-                WalletTxType.EARN_ADMIN,
-                {
-                  description: "Order Returned • Points Restored",
-                  idempotencyKey: `RETURN_REWARD_RESTORE:${ret.id}`,
-                  orderId: ret.order.orderNumber,
-                }
-              );
-              console.log(
-                `[Reward Store Return] Restored ${burnedPoints} CI Points to user ${ret.order.userId} for Return #${ret.id}`
-              );
-            }
-          } catch (restoreErr: any) {
-            console.warn("[Reward Points Restoration Warning]:", restoreErr.message);
-          }
-        }
-      }
-    } catch (clawbackErr: any) {
-      console.warn("[Return Clawback/Refund Error]:", clawbackErr.message || clawbackErr);
-    }
-  }
-
-  const updatedReturn = await prisma.return.update({
+  const updatedReturn = await prisma.return.findUniqueOrThrow({
     where: { id },
-    data: { status },
     include: { order: true, product: true },
   });
 
-  if (updatedReturn.order?.userId) {
+  if (updatedReturn.order?.userId && ret.status !== status) {
     const returnStatusMsgs: Record<string, { title: string; body: string }> = {
       APPROVED: {
         title: `Return Approved · #${updatedReturn.order.orderNumber}`,
-        body: `Your return for ${updatedReturn.product?.name || "your item"} is approved. Reverse pickup is being scheduled.`,
+        body: `Your return for ${updatedReturn.product?.name || "your item"} is approved. Reverse pickup is being scheduled; your refund is released once the seller receives the item.`,
       },
       REJECTED: {
         title: `Return Update · #${updatedReturn.order.orderNumber}`,
@@ -260,210 +302,108 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
   res.json({
     ...updatedReturn,
     reverseDetails,
-    reversalResult,
-    customerRefundResult,
+    settlement: settlementResult,
   });
 });
 
 export const createReturn = asyncHandler(async (req: Request, res: Response) => {
-  const { orderId, orderNumber, productId, reason, refundAmount } = req.body;
+  // refundAmount from the client is deliberately ignored: the refund is always computed server-side.
+  const { orderId, orderNumber, productId, variantId, reason } = req.body;
   const authUserId = (req as any).user?.id;
-  const authUserPhone = (req as any).user?.phone;
 
+  if (!authUserId) {
+    res.status(401).json({ error: "Authentication required", code: "AUTH_REQUIRED" });
+    return;
+  }
   if (!orderId && !orderNumber) {
-    res.status(400).json({ error: "orderId or orderNumber is required to initiate a return" });
+    res.status(400).json({ error: "orderId or orderNumber is required to initiate a return", code: "ORDER_REQUIRED" });
     return;
   }
 
-  let order = null;
-  if (orderId) {
-    order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
+  const order = await prisma.order.findUnique({
+    where: orderId ? { id: String(orderId) } : { orderNumber: String(orderNumber) },
+    include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
+  });
+
+  // Same answer for "not found" and "not yours": don't reveal other users' orders.
+  if (!order || order.userId !== authUserId) {
+    res.status(404).json({ error: "Order not found to initiate return", code: "ORDER_NOT_FOUND" });
+    return;
+  }
+
+  // The product being returned must be one of this order's lines. No catalog fallback, no silent "first item".
+  const picked = pickOrderItem(order.items, productId ? String(productId) : undefined, variantId ? String(variantId) : undefined);
+  if (!picked.item) {
+    res.status(400).json({ error: picked.error, code: picked.code });
+    return;
+  }
+  const item = picked.item;
+  const cashbackUsedPaise = toPaise(await getMallCashbackUsedForOrder(order.orderNumber));
+
+  // Duplicate guard + creation under a row lock on the order, so two taps can't both create a return.
+  const outcome = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${order.id} FOR UPDATE`;
+    const fresh = await tx.order.findUniqueOrThrow({
+      where: { id: order.id },
+      select: { status: true, deliveredAt: true, rewardLockedAt: true, isPointsRedemption: true },
     });
-  } else if (orderNumber) {
-    order = await prisma.order.findUnique({
-      where: { orderNumber },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
-    });
-  }
+    const freshItem = await tx.orderItem.findUniqueOrThrow({ where: { id: item.id } });
+    const openQty = await openReturnQty(tx, order.id, item);
+    const avail = availableReturnQty(freshItem, openQty);
+    // Default quantity = everything still returnable on this line.
+    const quantity = req.body.quantity === undefined || req.body.quantity === null ? Math.max(1, avail) : Number(req.body.quantity);
+    const elig = evaluateReturnEligibility(
+      { ...fresh, items: [{ product: item.product }] },
+      { item: { quantity: freshItem.quantity, returnedQty: freshItem.returnedQty, openQty }, quantity }
+    );
+    if (!elig.ok) return { elig };
 
-  if (!order) {
-    res.status(404).json({ error: "Order not found to initiate return" });
-    return;
-  }
-
-  // Authorization check: User can only return their own order
-  if (authUserId && order.userId && order.userId !== authUserId) {
-    res.status(403).json({ error: "Unauthorized: You can only return your own orders" });
-    return;
-  }
-  if (authUserPhone && order.user?.phone && order.user.phone !== authUserPhone && (!order.userId || order.userId !== authUserId)) {
-    res.status(403).json({ error: "Unauthorized: You can only return your own orders" });
-    return;
-  }
-
-  // CI Points were redeemed early while this order was protected → Return/Cancellation locked.
-  if ((order as any).rewardLockedAt) {
-    res.status(403).json(REWARD_LOCKED_ERROR);
-    return;
-  }
-
-  let prodId = productId;
-  if (!prodId && order.items && order.items.length > 0) {
-    prodId = order.items[0].productId;
-  }
-  if (!prodId) {
-    const anyProd = await prisma.product.findFirst();
-    prodId = anyProd?.id;
-  }
-
-  const maxAllowed = Number(order.totalAmount);
-  const requestedAmount = refundAmount !== undefined ? Number(refundAmount) : maxAllowed;
-  if (isNaN(requestedAmount) || requestedAmount <= 0) {
-    res.status(400).json({ error: "Invalid refund amount requested" });
-    return;
-  }
-  const effectiveRefundAmount = Math.min(requestedAmount, maxAllowed);
-
-  // =========================================================================
-  // SCENARIO 1: ORDER IS IN-TRANSIT (Cancellation / Return before delivery)
-  // No seller approval required! Automatic instant refund & escrow clawback.
-  // =========================================================================
-  const isInTransit = (order.status as any) !== "DELIVERED";
-
-  if (isInTransit) {
-    // 1. Create Return marked as APPROVED directly
-    const ret = await prisma.return.create({
+    const lineTotalPaise = toPaise(freshItem.unitPrice) * quantity;
+    const allItems = await tx.orderItem.findMany({ where: { orderId: order.id } });
+    const siblings = await tx.return.findMany({ where: { orderId: order.id, isExchange: false, status: { in: [ReturnStatus.REQUESTED, ReturnStatus.APPROVED, ReturnStatus.REFUNDED] } } });
+    const subtotal = allItems.reduce((s, i) => s + toPaise(i.unitPrice) * i.quantity, 0);
+    const before = siblings.reduce((s, r) => s + toPaise(r.lineTotal), 0);
+    const cbBefore = siblings.reduce((s, r) => s + toPaise(r.cashbackRestored), 0);
+    let estimate = 0;
+    try {
+      const p = planItemReturn({
+        orderTotalPaise: toPaise(order.totalAmount), itemsSubtotalPaise: subtotal, cashbackUsedPaise,
+        lineTotalPaise, returnedValueBeforePaise: before, cashbackRestoredBeforePaise: cbBefore,
+      });
+      estimate = (p.originalRefundPaise + p.deltaRefundPaise) / 100;
+    } catch {
+      return { elig: { ok: false as const, httpStatus: 409, code: "RETURN_QTY_EXCEEDED", error: "That quantity can't be returned." } };
+    }
+    const created = await tx.return.create({
       data: {
         orderId: order.id,
-        productId: prodId,
-        reason: reason || "In-transit Return / Cancellation by customer",
-        refundAmount: effectiveRefundAmount,
-        status: ReturnStatus.APPROVED,
+        productId: item.productId,
+        orderItemId: item.id,
+        variantId: item.variantId ?? null,
+        quantity,
+        lineTotal: lineTotalPaise / 100,
+        reason: reason ? String(reason).slice(0, 500) : "Product return requested after delivery",
+        refundAmount: estimate,
+        status: ReturnStatus.REQUESTED,
       },
       include: { order: true, product: true },
     });
-
-    // 2. Mark order as RETURNED
-    await prisma.order.update({
-      where: { id: order.id },
-      data: { status: "RETURNED" as any },
-    });
-
-    // 3. Find pending settlement on hold and claw back money from seller linked account
-    let clawbackResult: any = null;
-    let customerRefundResult: any = null;
-
-    const settlement = await prisma.settlement.findFirst({
-      where: {
-        sellerId: order.sellerId,
-        transferStatus: "ON_HOLD",
-        razorpayTransferId: { not: null },
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    if (settlement && settlement.razorpayTransferId) {
-      const refundPaise = Math.round(effectiveRefundAmount * 100);
-      clawbackResult = await razorpayRouteService.reverseTransfer(
-        settlement.razorpayTransferId,
-        refundPaise,
-        `In-transit Return RTO for Order #${order.orderNumber}`
-      );
-
-      if (clawbackResult.success) {
-        await prisma.settlement.update({
-          where: { id: settlement.id },
-          data: {
-            transferStatus: "REVERSED",
-            status: "CANCELLED",
-            failureReason: `In-transit return initiated by customer for Order #${order.orderNumber}. Escrow hold reversed and removed from active settlements.`,
-          } as any,
-        });
-      }
-
-      // 4. Instant Customer Refund to Card/UPI
-      if (settlement.razorpayPaymentId) {
-        customerRefundResult = await razorpayService.refundPayment(
-          settlement.razorpayPaymentId,
-          refundPaise,
-          {
-            returnId: ret.id,
-            orderNumber: order.orderNumber,
-            reason: "Instant In-Transit Return Refund",
-          }
-        );
-      }
-    }
-
-    // 5. In-App Notification to Seller (Returns Category)
-    await prisma.notification.create({
-      data: {
-        sellerId: order.sellerId,
-        type: NotificationType.ORDER,
-        title: `Order Returned in Transit (RTO): #${order.orderNumber}`,
-        body: `Customer returned parcel while in transit. Escrow hold reversed (₹${effectiveRefundAmount.toFixed(2)}) and removed from active settlements. Courier is turning back to origin. Reason: ${ret.reason}`,
-        metadata: {
-          returnId: ret.id,
-          orderId: order.id,
-          orderNumber: order.orderNumber,
-          inTransit: true,
-          refundAmount: effectiveRefundAmount,
-        },
-      },
-    }).catch(() => {});
-
-    if (order.userId) {
-      await createUserNotificationSafely({
-        userId: order.userId,
-        category: "orders",
-        title: `In-Transit Return Approved · #${order.orderNumber}`,
-        body: `₹${effectiveRefundAmount.toFixed(2)} instant refund initiated for your cancelled transit parcel.`,
-        screen: "orders",
-        params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-        actionLabel: "Track Order",
-        metadata: { type: "RETURN_UPDATE", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
-      });
-    }
-
-  res.status(201).json({
-      success: true,
-      inTransit: true,
-      autoApproved: true,
-      message: "Order was in transit. Return auto-approved with instant customer refund and escrow payout clawback.",
-      data: ret,
-      clawbackResult,
-      customerRefundResult,
-    });
-    return;
-  }
-
-  // =========================================================================
-  // SCENARIO 2: ORDER ALREADY DELIVERED (Post-Delivery Return)
-  // Requires seller inspection & approval with proper reasoning.
-  // =========================================================================
-  const ret = await prisma.return.create({
-    data: {
-      orderId: order.id,
-      productId: prodId,
-      reason: reason || "Product return requested after delivery",
-      refundAmount: effectiveRefundAmount,
-      status: ReturnStatus.REQUESTED,
-    },
-    include: {
-      order: true,
-      product: true,
-    },
+    return { elig, created };
   });
 
-  // Notify seller of incoming return request requiring approval
+  if (!outcome.elig.ok) {
+    res.status(outcome.elig.httpStatus).json({ success: false, code: outcome.elig.code, error: outcome.elig.error });
+    return;
+  }
+  const ret = outcome.created!;
+
+  // Seller Dashboard notification
   await prisma.notification.create({
     data: {
       sellerId: order.sellerId,
       type: NotificationType.ORDER,
       title: `Return Requested (Approval Required): #${order.orderNumber}`,
-      body: `Customer requested return for ${ret.product?.name || "delivered item"}. Reason: ${ret.reason}. Please inspect and approve/reject in your Seller Dashboard.`,
+      body: `Customer requested return of ${ret.quantity} x ${ret.product?.name || "delivered item"}. Reason: ${ret.reason}. Please approve or reject within ${SELLER_RETURN_SLA_HOURS} hours in your Seller Dashboard.`,
       metadata: {
         returnId: ret.id,
         orderId: order.id,
@@ -473,18 +413,40 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
     },
   }).catch(() => {});
 
-  if (order.userId) {
-    await createUserNotificationSafely({
-      userId: order.userId,
-      category: "orders",
-      title: `Return Requested · #${order.orderNumber}`,
-      body: `We received your return request for ${ret.product?.name || "your item"}. Seller review is underway.`,
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "Track Order",
-      metadata: { type: "RETURN_REQUESTED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
-    });
+  // WhatsApp template to the seller (fails soft: the dashboard notification and SLA cron still cover it)
+  try {
+    const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
+    if (sellerPhone) {
+      const wa = await metaWhatsAppService.sendReturnRequestAlert({
+        sellerPhone,
+        sellerName: order.seller?.businessName || undefined,
+        orderNumber: order.orderNumber,
+        productName: ret.product?.name || "Product",
+        reason: ret.reason || "",
+        slaHours: SELLER_RETURN_SLA_HOURS,
+      });
+      if (wa.success && wa.messageId) {
+        await prisma.return.update({ where: { id: ret.id }, data: { sellerWhatsappMessageId: wa.messageId } }).catch(() => {});
+      } else if (!wa.success) {
+        console.warn(`[Return] WhatsApp to seller failed for return ${ret.id}: ${wa.error}`);
+      }
+    } else {
+      console.warn(`[Return] No seller phone on file for return ${ret.id}; WhatsApp skipped.`);
+    }
+  } catch (waErr: any) {
+    console.warn(`[Return] WhatsApp to seller errored for return ${ret.id}: ${waErr?.message}`);
   }
+
+  await createUserNotificationSafely({
+    userId: authUserId,
+    category: "orders",
+    title: `Return Requested · #${order.orderNumber}`,
+    body: `We received your return request for ${ret.product?.name || "your item"}. The seller will respond within ${SELLER_RETURN_SLA_HOURS} hours.`,
+    screen: "orders",
+    params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+    actionLabel: "Track Order",
+    metadata: { type: "RETURN_REQUESTED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+  });
 
   res.status(201).json({
     success: true,
@@ -496,116 +458,14 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
 });
 
 /**
- * POST /api/returns/exchange
- * Automated Exchange Handler (Zero seller approval required!)
- * Handles:
- * 1. Same-Seller vs Cross-Seller brand routing
- * 2. New Price > Old Price (charge customer delta; route delta to same seller or shift total to new seller)
- * 3. New Price < Old Price (instant refund delta to customer; adjust down or shift to new seller)
- * 4. New Price == Old Price (size/color swap)
+ * Settlement routing of an approved exchange (seller notifications, payout hold / cross-seller shift).
+ * Runs once per exchange (caller claims `exchangeRoutedAt`). `delta` is in rupees, signed, for the exchanged line.
  */
-export const createExchange = asyncHandler(async (req: Request, res: Response) => {
-  const { orderId, orderNumber, productId, newProductId, newVariantId, reason } = req.body;
-  const authUserId = (req as any).user?.id;
-  const authUserPhone = (req as any).user?.phone;
-
-  if (!newProductId) {
-    res.status(400).json({ error: "newProductId is required to process an exchange" });
-    return;
-  }
-
-  if (!orderId && !orderNumber) {
-    res.status(400).json({ error: "orderId or orderNumber is required to process an exchange" });
-    return;
-  }
-
-  let order = null;
-  if (orderId) {
-    order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
-    });
-  } else if (orderNumber) {
-    order = await prisma.order.findUnique({
-      where: { orderNumber },
-      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
-    });
-  }
-
-  if (!order) {
-    res.status(404).json({ error: "Original order not found for exchange" });
-    return;
-  }
-
-  // Authorization check: User can only exchange their own order
-  if (authUserId && order.userId && order.userId !== authUserId) {
-    res.status(403).json({ error: "Unauthorized: You can only exchange your own orders" });
-    return;
-  }
-  if (authUserPhone && order.user?.phone && order.user.phone !== authUserPhone && (!order.userId || order.userId !== authUserId)) {
-    res.status(403).json({ error: "Unauthorized: You can only exchange your own orders" });
-    return;
-  }
-
-  const newProduct = await prisma.product.findUnique({
-    where: { id: newProductId },
-    include: { variants: true },
-  });
-
-  if (!newProduct) {
-    res.status(404).json({ error: "Replacement product not found in catalog" });
-    return;
-  }
-
-  let origProdId = productId;
-  if (!origProdId && order.items && order.items.length > 0) {
-    origProdId = order.items[0].productId;
-  }
-  if (!origProdId) {
-    origProdId = newProduct.id;
-  }
-
-  const oldPrice = Number(order.totalAmount);
-  const newPrice = Number(newProduct.price);
-  const delta = newPrice - oldPrice;
-  const isSameSeller = order.sellerId === newProduct.sellerId;
-
-  // 1. Create Return record auto-approved for exchange
-  const ret = await prisma.return.create({
-    data: {
-      orderId: order.id,
-      productId: origProdId,
-      reason: `EXCHANGE: ${reason || "Exchange request"} (Exchanged for: ${newProduct.name})`,
-      refundAmount: delta < 0 ? Math.abs(delta) : 0,
-      status: ReturnStatus.APPROVED,
-    },
-    include: { order: true, product: true },
-  });
-
-  // 1b. Trigger EXCHANGE status for the order in dashboard summary & order lists
-  await prisma.order.update({
-    where: { id: order.id },
-    data: { status: "EXCHANGE" as any },
-  });
-
-  // 2. Book the reverse pickup for the old parcel (real buyer + seller warehouse data)
-  let reverseDetails: any = null;
-  try {
-    reverseDetails = await bookReturnPickup(ret, order, { refundAmount: delta < 0 ? Math.abs(delta) : 0 });
-  } catch (shipErr: any) {
-    // The exchange is already recorded; flag it loudly so ops can rebook the pickup.
-    console.error(`[Exchange] Return pickup NOT booked for #${order.orderNumber}: ${shipErr.message}`);
-    await prisma.notification.create({
-      data: {
-        sellerId: order.sellerId,
-        type: NotificationType.ORDER,
-        title: `Action needed: return pickup not booked #${order.orderNumber}`,
-        body: `Exchange recorded, but the pickup of the old item could not be booked: ${shipErr.message}`,
-        metadata: { returnId: ret.id, orderId: order.id },
-      },
-    }).catch(() => {});
-  }
-
+async function routeExchange(ctx: {
+  order: any; ret: any; newProduct: any; oldPrice: number; newPrice: number; delta: number; isSameSeller: boolean;
+  reverseDetails: any; itemsSubtotalPaise: number; lineValuePaise: number;
+}) {
+  const { order, ret, newProduct, oldPrice, newPrice, delta, isSameSeller, reverseDetails, itemsSubtotalPaise, lineValuePaise } = ctx;
   // 3. Locate THIS order's settlement on hold (never another order's)
   const settlement = await prisma.settlement.findFirst({
     where: {
@@ -617,7 +477,6 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
   });
 
   let clawbackResult: any = null;
-  let customerRefundResult: any = null;
   let routingSummary: any = null;
 
   // =========================================================================
@@ -633,8 +492,8 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
         oldPrice,
         newPrice,
         customerDifferenceDue: delta,
-        action: "CUSTOMER_CHARGE_REQUIRED",
-        message: `Customer must pay remaining ₹${delta.toFixed(2)}. Extra funds will route to Seller #${order.sellerId}. Payout hold extended by T+7.`,
+        action: "CUSTOMER_CHARGED",
+        message: `Customer paid the difference of ₹${delta.toFixed(2)}. Extra funds will route to Seller #${order.sellerId}. Payout hold extended by T+7.`,
       };
 
       if (settlement) {
@@ -649,17 +508,7 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
       }
     } else if (delta < 0) {
       // DOWNGRADE: Customer gets instant refund of delta
-      const refundPaise = Math.round(Math.abs(delta) * 100);
-      if (settlement?.razorpayPaymentId) {
-        customerRefundResult = await razorpayService.refundPayment(
-          settlement.razorpayPaymentId,
-          refundPaise,
-          {
-            orderNumber: order.orderNumber,
-            reason: `Exchange downgrade refund: ${Math.abs(delta)} INR`,
-          }
-        );
-      }
+      // The delta refund was already issued (idempotently) before routing.
 
       routingSummary = {
         type: "SAME_SELLER_DOWNGRADE",
@@ -723,20 +572,29 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
   else {
     // 1. Claw back 100% of held payout from Seller A (Old Seller)
     if (settlement?.razorpayTransferId) {
-      clawbackResult = await razorpayRouteService.reverseTransfer(
-        settlement.razorpayTransferId,
-        undefined, // reverse 100%
-        `Cross-brand exchange from Seller ${order.sellerId} to Seller ${newProduct.sellerId}`
-      );
-
-      await prisma.settlement.update({
-        where: { id: settlement.id },
-        data: {
-          transferStatus: "REVERSED",
-          status: "CANCELLED",
-          failureReason: `Exchanged for Product from another brand (Seller #${newProduct.sellerId}). Payout shifted to new seller.`,
-        } as any,
+      // Only the exchanged item's share of the held payout moves (not the whole order), once per exchange.
+      const netPaise = toPaise(settlement.netPayable);
+      const itemShare = itemsSubtotalPaise > 0 ? Math.min(1, lineValuePaise / itemsSubtotalPaise) : 1;
+      const wholeOrder = itemShare >= 0.9999;
+      clawbackResult = await reverseTransferOnce({
+        transferId: settlement.razorpayTransferId,
+        amountPaise: Math.max(1, wholeOrder ? netPaise : Math.floor(netPaise * itemShare)),
+        reverseAll: wholeOrder,
+        reversalKey: `EXCHANGE:${ret.id}:TRANSFER`,
+        reason: `Cross-brand exchange from Seller ${order.sellerId} to Seller ${newProduct.sellerId}`,
       });
+      if (!clawbackResult.success) throw new Error(`Seller transfer reversal failed: ${clawbackResult.error}`);
+
+      if (wholeOrder) {
+        await prisma.settlement.update({
+          where: { id: settlement.id },
+          data: {
+            transferStatus: "REVERSED",
+            status: "CANCELLED",
+            failureReason: `Exchanged for Product from another brand (Seller #${newProduct.sellerId}). Payout shifted to new seller.`,
+          } as any,
+        });
+      }
     }
 
     // 2. Alert Old Seller of clawback
@@ -807,18 +665,6 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
         message: `Payout reversed from Seller A. Customer charged ₹${delta.toFixed(2)}. Entire ₹${newPrice.toFixed(2)} shifts to Seller B (minus ₹129.80 overall exchange shipping).`,
       };
     } else if (delta < 0) {
-      const refundPaise = Math.round(Math.abs(delta) * 100);
-      if (settlement?.razorpayPaymentId) {
-        customerRefundResult = await razorpayService.refundPayment(
-          settlement.razorpayPaymentId,
-          refundPaise,
-          {
-            orderNumber: order.orderNumber,
-            reason: `Cross-brand exchange downgrade refund: ${Math.abs(delta)} INR`,
-          }
-        );
-      }
-
       routingSummary = {
         type: "CROSS_SELLER_DOWNGRADE",
         oldSellerId: order.sellerId,
@@ -863,6 +709,351 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     }).catch(() => {});
   }
 
+
+  return { routingSummary, clawbackResult };
+}
+
+/** Replacement unit price: variant price when the variant has one, else the product price. */
+function replacementUnitPrice(product: any, variantId?: string | null): { price: number; variantOk: boolean } {
+  if (!variantId) return { price: Number(product.price), variantOk: true };
+  const v = (product.variants || []).find((x: any) => x.id === variantId);
+  if (!v) return { price: Number(product.price), variantOk: false };
+  return { price: v.price != null ? Number(v.price) : Number(product.price), variantOk: true };
+}
+
+/** Exchange state of an order for the app: slots used / left and the open exchange of an item, if any. */
+async function exchangeSummary(orderId: string, exchangeCount: number) {
+  const used = Math.min(MAX_EXCHANGES_PER_ORDER, exchangeCount);
+  return { exchangesUsed: used, exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - used) };
+}
+
+/**
+ * GET /api/returns/exchange/eligibility?orderId=&productId=[&variantId=][&newProductId=][&newVariantId=]
+ * User auth. { eligible, code, reason, exchangesUsed, exchangesLeft, windowEndsAt, priceDelta? }
+ */
+export const getExchangeEligibility = asyncHandler(async (req: Request, res: Response) => {
+  const userId = (req as any).user?.id;
+  if (!userId) {
+    res.status(401).json({ error: "Authentication required", code: "AUTH_REQUIRED" });
+    return;
+  }
+  const orderId = String(req.query.orderId || "");
+  const orderNumber = String(req.query.orderNumber || "");
+  if (!orderId && !orderNumber) {
+    res.status(400).json({ success: false, error: "orderId is required", code: "ORDER_REQUIRED" });
+    return;
+  }
+  const order = await prisma.order.findUnique({
+    where: orderId ? { id: orderId } : { orderNumber },
+    include: { items: { include: { product: true } } },
+  });
+  if (!order || order.userId !== userId) {
+    res.status(404).json({ success: false, error: "Order not found", code: "ORDER_NOT_FOUND" });
+    return;
+  }
+  const picked = pickOrderItem(order.items, req.query.productId ? String(req.query.productId) : undefined, req.query.variantId ? String(req.query.variantId) : undefined);
+  if (!picked.item) {
+    res.status(400).json({ success: false, error: picked.error, code: picked.code });
+    return;
+  }
+  const item = picked.item;
+  const elig = evaluateExchangeEligibility({ ...order, items: [{ product: item.product }] });
+  const summary = await exchangeSummary(order.id, order.exchangeCount);
+  let priceDelta: number | undefined;
+  let newItemPrice: number | undefined;
+  if (req.query.newProductId) {
+    const np = await prisma.product.findUnique({ where: { id: String(req.query.newProductId) }, include: { variants: true } });
+    if (np) {
+      const { price } = replacementUnitPrice(np, req.query.newVariantId ? String(req.query.newVariantId) : null);
+      newItemPrice = price;
+      priceDelta = exchangeDeltaPaise(Number(item.unitPrice), price, item.quantity) / 100;
+    }
+  }
+  res.json({
+    success: true,
+    eligible: elig.ok,
+    code: elig.ok ? null : elig.code,
+    reason: elig.ok ? null : elig.error,
+    ...summary,
+    windowEndsAt: elig.ok ? elig.deadline?.toISOString() ?? null : buildItemFlags(order as any, item as any).returnWindowEndsAt,
+    ...(priceDelta !== undefined ? { priceDelta, currentItemTotal: Number(item.unitPrice) * item.quantity, newItemPrice } : {}),
+  });
+});
+
+/**
+ * POST /api/returns/exchange
+ * Body: { orderId|orderNumber, productId, variantId?, newProductId, newVariantId?, reason?,
+ *         razorpayOrderId?, razorpayPaymentId?, razorpaySignature? }  (payment triple only for upgrades)
+ *
+ * Money is settled BEFORE the exchange is recorded as done:
+ *  - upgrade (delta > 0): first call -> 402 EXCHANGE_PAYMENT_REQUIRED with a server-created Razorpay order for the delta
+ *    (computed from the exchanged ITEM, never the order total). Second call with the payment triple verifies it
+ *    (signature, order notes, amount) and only then claims a slot.
+ *  - downgrade (delta < 0): slot claimed as a pending exchange, the difference refunded idempotently
+ *    (reversalKey per order/item/slot); only a successful refund approves the exchange. A failure releases the slot.
+ * The order stays DELIVERED; exchanges are Return rows (isExchange) + Order.exchangeCount, capped at 2 atomically.
+ */
+export const createExchange = asyncHandler(async (req: Request, res: Response) => {
+  const { orderId, orderNumber, productId, variantId, newProductId, newVariantId, reason, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
+  const authUserId = (req as any).user?.id;
+
+  if (!authUserId) {
+    res.status(401).json({ error: "Authentication required", code: "AUTH_REQUIRED" });
+    return;
+  }
+  if (!newProductId) {
+    res.status(400).json({ error: "newProductId is required to process an exchange", code: "NEW_PRODUCT_REQUIRED" });
+    return;
+  }
+  if (!orderId && !orderNumber) {
+    res.status(400).json({ error: "orderId or orderNumber is required to process an exchange", code: "ORDER_REQUIRED" });
+    return;
+  }
+
+  const order = await prisma.order.findUnique({
+    where: orderId ? { id: String(orderId) } : { orderNumber: String(orderNumber) },
+    include: { items: { include: { product: true } }, seller: { include: { onboarding: true } }, user: true },
+  });
+
+  if (!order || order.userId !== authUserId) {
+    res.status(404).json({ error: "Original order not found for exchange", code: "ORDER_NOT_FOUND" });
+    return;
+  }
+
+  const picked = pickOrderItem(order.items, productId ? String(productId) : undefined, variantId ? String(variantId) : undefined);
+  if (!picked.item) {
+    res.status(400).json({ error: picked.error, code: picked.code });
+    return;
+  }
+  const origItem = picked.item;
+
+  // A pending exchange of this item (slot claimed earlier, refund/approval not finished) is resumed, not re-claimed.
+  let pending: any = await prisma.return.findFirst({
+    where: { orderId: order.id, isExchange: true, status: ReturnStatus.REQUESTED, productId: origItem.productId },
+    include: { order: true, product: true },
+    orderBy: { createdAt: "asc" },
+  });
+
+  if (!pending) {
+    // Delivered, inside the window, seller policy allows it, fewer than 2 used. (Reward-locked orders may still exchange.)
+    const elig = evaluateExchangeEligibility({ ...order, items: [{ product: origItem.product }] });
+    if (!elig.ok) {
+      res.status(elig.httpStatus).json({ success: false, code: elig.code, error: elig.error });
+      return;
+    }
+  }
+
+  const newProduct = await prisma.product.findUnique({ where: { id: String(pending?.newProductId || newProductId) }, include: { variants: true } });
+  if (!newProduct) {
+    res.status(404).json({ error: "Replacement product not found in catalog", code: "NEW_PRODUCT_NOT_FOUND" });
+    return;
+  }
+  const rep = replacementUnitPrice(newProduct, newVariantId ? String(newVariantId) : null);
+  if (!rep.variantOk) {
+    res.status(400).json({ error: "That replacement variant does not exist.", code: "NEW_VARIANT_NOT_FOUND" });
+    return;
+  }
+
+  // Price of the EXCHANGED ITEM only (line), never the whole order total.
+  const oldUnit = Number(origItem.unitPrice);
+  const newPrice = rep.price * origItem.quantity;
+  const oldPrice = oldUnit * origItem.quantity;
+  const deltaPaise = pending ? toPaise(pending.exchangeDelta) : exchangeDeltaPaise(oldUnit, rep.price, origItem.quantity);
+  const delta = deltaPaise / 100;
+  const isSameSeller = order.sellerId === newProduct.sellerId;
+
+  const settlement0 = await prisma.settlement.findFirst({
+    where: { OR: [{ orderId: order.id }, { orderNumber: order.orderNumber }] },
+    orderBy: { createdAt: "desc" },
+  });
+
+  // ---- Upgrade: collect the money before anything is recorded ------------------------------------------------
+  let verifiedPaymentId: string | null = pending?.deltaPaymentId ?? null;
+  if (!pending && deltaPaise > 0) {
+    if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      try {
+        const rz = await razorpayService.createOrder({
+          amount: deltaPaise,
+          receipt: `exch_${order.id.slice(0, 8)}_${order.exchangeCount + 1}`,
+          notes: {
+            kind: "EXCHANGE_DELTA", orderId: order.id, orderItemId: origItem.id, newProductId: newProduct.id,
+            newVariantId: String(newVariantId || ""), userId: authUserId, amountPaise: String(deltaPaise),
+          },
+        });
+        res.status(402).json({
+          success: false,
+          code: "EXCHANGE_PAYMENT_REQUIRED",
+          error: `Pay the price difference of ₹${delta.toFixed(2)} to complete this exchange.`,
+          priceDelta: delta,
+          amountPaise: deltaPaise,
+          razorpay: { orderId: rz.order_id, keyId: rz.key_id, amount: rz.amount, currency: rz.currency },
+        });
+      } catch (e: any) {
+        res.status(502).json({ success: false, code: "EXCHANGE_PAYMENT_ORDER_FAILED", error: e?.message || "Could not start the payment." });
+      }
+      return;
+    }
+    try {
+      if (!razorpayService.verifyPaymentSignature(String(razorpayOrderId), String(razorpayPaymentId), String(razorpaySignature))) {
+        res.status(400).json({ success: false, code: "EXCHANGE_PAYMENT_INVALID", error: "Payment signature could not be verified." });
+        return;
+      }
+      const paid = await razorpayService.fetchVerifiedPayment(String(razorpayOrderId), String(razorpayPaymentId));
+      if (paid && paid.amountPaise < deltaPaise) {
+        res.status(400).json({ success: false, code: "EXCHANGE_PAYMENT_INVALID", error: "The payment is lower than the price difference." });
+        return;
+      }
+      if (paid) {
+        const notes = await razorpayService.fetchOrderNotes(String(razorpayOrderId));
+        const bound =
+          notes.kind === "EXCHANGE_DELTA" && notes.orderId === order.id && notes.orderItemId === origItem.id &&
+          notes.newProductId === newProduct.id && notes.userId === authUserId && Number(notes.amountPaise) === deltaPaise;
+        if (!bound) {
+          res.status(400).json({ success: false, code: "EXCHANGE_PAYMENT_INVALID", error: "This payment was not made for this exchange." });
+          return;
+        }
+      }
+    } catch (e: any) {
+      res.status(400).json({ success: false, code: "EXCHANGE_PAYMENT_INVALID", error: e?.message || "Payment could not be verified." });
+      return;
+    }
+    verifiedPaymentId = String(razorpayPaymentId);
+  }
+
+  // ---- 1. Claim an exchange slot atomically (cap 2 per order) --------------------------------------------------
+  let ret: any = pending;
+  let slot = order.exchangeCount;
+  if (!ret) {
+    try {
+      const claimed = await prisma.$transaction(async (tx) => {
+        const upd = await tx.order.updateMany({
+          where: { id: order.id, status: OrderStatus.DELIVERED, exchangeCount: { lt: MAX_EXCHANGES_PER_ORDER } },
+          data: { exchangeCount: { increment: 1 } },
+        });
+        if (upd.count === 0) return null;
+        const after = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { exchangeCount: true } });
+        const row = await tx.return.create({
+          data: {
+            orderId: order.id,
+            productId: origItem.productId,
+            orderItemId: origItem.id,
+            variantId: origItem.variantId ?? null,
+            quantity: origItem.quantity,
+            lineTotal: oldPrice,
+            newProductId: newProduct.id,
+            exchangeDelta: delta,
+            deltaPaymentId: verifiedPaymentId,
+            reason: `EXCHANGE: ${reason || "Exchange request"} (Exchanged for: ${newProduct.name})`,
+            refundAmount: delta < 0 ? Math.abs(delta) : 0,
+            status: ReturnStatus.REQUESTED, // becomes APPROVED only after the money side succeeded
+            isExchange: true,
+          },
+          include: { order: true, product: true },
+        });
+        return { row, slot: after.exchangeCount };
+      });
+      if (!claimed) {
+        if (verifiedPaymentId) {
+          // Paid but no slot left: give the money back (idempotent, keyed on the payment).
+          const undo = await issueRefundOnce({ paymentId: verifiedPaymentId, amountPaise: deltaPaise, reversalKey: `EXCHANGE_DELTA_UNDO:${verifiedPaymentId}`, notes: { orderNumber: order.orderNumber }, reason: "Exchange not possible" }).catch((e: any) => ({ success: false, error: e.message }));
+          if (!undo.success) console.error(`[Exchange][ALERT] #${order.orderNumber}: payment ${verifiedPaymentId} taken but exchange refused AND undo-refund failed: ${(undo as any).error}`);
+        }
+        res.status(409).json({
+          success: false,
+          code: "EXCHANGE_LIMIT_REACHED",
+          error: `This order can't be exchanged again (maximum ${MAX_EXCHANGES_PER_ORDER}, or its status just changed).${verifiedPaymentId ? " Your payment is being refunded." : ""}`,
+        });
+        return;
+      }
+      ret = claimed.row;
+      slot = claimed.slot;
+    } catch (e: any) {
+      if (e?.code === "P2002") {
+        res.status(409).json({ success: false, code: "EXCHANGE_PAYMENT_ALREADY_USED", error: "This payment was already used for an exchange." });
+        return;
+      }
+      throw e;
+    }
+  }
+
+  // ---- 2. Downgrade: refund the difference (idempotent), approval only after success ---------------------------
+  let customerRefundResult: any = null;
+  if (deltaPaise < 0) {
+    const refundPaise = Math.abs(deltaPaise);
+    const key = `EXCHANGE_DELTA:${order.id}:${origItem.id}:${slot || 1}`;
+    try {
+      if (!settlement0?.razorpayPaymentId) throw new SettlementMissingError(`No Razorpay payment found for order #${order.orderNumber}.`);
+      customerRefundResult = await issueRefundOnce({
+        paymentId: settlement0.razorpayPaymentId, amountPaise: refundPaise, reversalKey: key, orderId: order.id,
+        orderCapPaise: Math.max(0, toPaise(order.totalAmount)),
+        notes: { orderNumber: order.orderNumber, returnId: ret.id }, reason: "Exchange downgrade refund",
+      });
+    } catch (e: any) {
+      customerRefundResult = { success: false, error: e?.message || String(e), inProgress: e?.code === "REFUND_IN_PROGRESS" };
+    }
+    if (!customerRefundResult.success) {
+      console.error(`[Exchange][ALERT] #${order.orderNumber}: downgrade refund of ₹${refundPaise / 100} failed: ${customerRefundResult.error}`);
+      if (!customerRefundResult.inProgress) {
+        // Definite failure: free the slot and drop the pending exchange so the buyer can retry cleanly.
+        await prisma.$transaction(async (tx) => {
+          await tx.return.updateMany({ where: { id: ret.id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.REJECTED, reason: `${ret.reason} [refund failed: ${String(customerRefundResult.error).slice(0, 120)}]` } });
+          await tx.order.updateMany({ where: { id: order.id, exchangeCount: { gt: 0 } }, data: { exchangeCount: { decrement: 1 } } });
+        }).catch((er: any) => console.error(`[Exchange][ALERT] #${order.orderNumber}: slot release failed: ${er.message}`));
+      }
+      res.status(502).json({
+        success: false,
+        code: customerRefundResult.inProgress ? "EXCHANGE_REFUND_PENDING" : "EXCHANGE_REFUND_FAILED",
+        error: customerRefundResult.inProgress
+          ? "The refund of the price difference is still being processed. Retry in a minute."
+          : "We could not refund the price difference, so the exchange was not recorded. Please try again.",
+      });
+      return;
+    }
+    await prisma.return.update({ where: { id: ret.id }, data: { deltaRefundId: customerRefundResult.providerId ?? null, cashRefunded: refundPaise / 100 } });
+  }
+
+  // ---- 3. Approve (only the winner continues: pickup, routing, notifications run once) -------------------------
+  const won = await prisma.return.updateMany({ where: { id: ret.id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.APPROVED } });
+  ret = await prisma.return.findUniqueOrThrow({ where: { id: ret.id }, include: { order: true, product: true } });
+  if (won.count === 0) {
+    res.status(200).json({ success: true, autoApproved: true, duplicate: true, data: ret, message: "Exchange already processed." });
+    return;
+  }
+
+  // Book the reverse pickup for the old parcel (real buyer + seller warehouse data)
+  let reverseDetails: any = null;
+  try {
+    reverseDetails = await bookReturnPickup(ret, order, { refundAmount: delta < 0 ? Math.abs(delta) : 0 });
+  } catch (shipErr: any) {
+    // The exchange is already recorded; flag it loudly so ops can rebook the pickup.
+    console.error(`[Exchange] Return pickup NOT booked for #${order.orderNumber}: ${shipErr.message}`);
+    await prisma.notification.create({
+      data: {
+        sellerId: order.sellerId,
+        type: NotificationType.ORDER,
+        title: `Action needed: return pickup not booked #${order.orderNumber}`,
+        body: `Exchange recorded, but the pickup of the old item could not be booked: ${shipErr.message}`,
+        metadata: { returnId: ret.id, orderId: order.id },
+      },
+    }).catch(() => {});
+  }
+
+  // Seller-side routing, exactly once.
+  let routing: { routingSummary: any; clawbackResult: any } = { routingSummary: null, clawbackResult: null };
+  const routeClaim = await prisma.return.updateMany({ where: { id: ret.id, exchangeRoutedAt: null }, data: { exchangeRoutedAt: new Date() } });
+  if (routeClaim.count === 1) {
+    try {
+      routing = await routeExchange({
+        order, ret, newProduct, oldPrice, newPrice, delta, isSameSeller, reverseDetails,
+        itemsSubtotalPaise: order.items.reduce((s, i) => s + toPaise(i.unitPrice) * i.quantity, 0),
+        lineValuePaise: toPaise(oldPrice),
+      });
+    } catch (e: any) {
+      console.error(`[Exchange][ALERT] #${order.orderNumber}: seller routing failed (${e.message}); exchange stays approved, ops must fix the payout.`);
+      await prisma.return.updateMany({ where: { id: ret.id }, data: { exchangeRoutedAt: null } }).catch(() => {});
+    }
+  }
+
   if (order.userId) {
     await createUserNotificationSafely({
       userId: order.userId,
@@ -887,9 +1078,10 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     message: "Exchange request approved and processed automatically without seller approval delay.",
     data: ret,
     reverseDetails,
-    routingSummary,
-    clawbackResult,
+    routingSummary: routing.routingSummary,
+    clawbackResult: routing.clawbackResult,
     customerRefundResult,
+    exchangesUsed: slot,
+    exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - slot),
   });
 });
-

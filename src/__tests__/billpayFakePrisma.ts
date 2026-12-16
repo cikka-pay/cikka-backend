@@ -62,9 +62,46 @@ export function createFakePrisma() {
     txns: [] as Row[],
     users: [] as Row[],
     ledger: [] as Row[],
+    pending: [] as Row[],
+    shortfalls: [] as Row[],
+    holds: [] as Row[],
   };
 
-  const prisma = {
+  const prisma: any = {
+    async $transaction(fn: (tx: any) => Promise<any>) {
+      return fn(prisma);
+    },
+    rewardHold: {
+      async updateMany({ where, data }: { where: Row; data: Row }) {
+        const rows = db.holds.filter((h) => h.userId === where.userId && h.status === where.status);
+        rows.forEach((r) => Object.assign(r, data));
+        return { count: rows.length };
+      },
+    },
+    pendingBbpsReward: {
+      async upsert({ where, create }: { where: Row; create: Row }) {
+        let r = db.pending.find((x) => x.bbpsTxnId === where.bbpsTxnId);
+        if (!r) { r = { id: nextId("pend"), appliedAt: null, ...create }; db.pending.push(r); }
+        return { ...r };
+      },
+      async findMany({ where }: { where: Row }) {
+        return db.pending.filter((x) => matches(x, where)).map((x) => ({ ...x }));
+      },
+      async update({ where, data }: { where: Row; data: Row }) {
+        const r = db.pending.find((x) => x.id === where.id);
+        if (r) Object.assign(r, data);
+        return { ...r };
+      },
+    },
+    reversalShortfall: {
+      async upsert({ where, update, create }: { where: Row; update: Row; create: Row }) {
+        const r = db.shortfalls.find((x) => x.refKey === where.refKey);
+        if (r) { Object.assign(r, update); return { ...r }; }
+        const row = { id: nextId("sf"), pointsShort: 0, cashPaiseShort: 0, ...create };
+        db.shortfalls.push(row);
+        return { ...row };
+      },
+    },
     bbpsWebhookEvent: {
       async create({ data }: { data: Row }) {
         if (db.events.some((e) => e.dedupeKey === data.dedupeKey)) throw uniqueError("dedupeKey");
@@ -148,6 +185,9 @@ export function createFakePrisma() {
     db.txns.length = 0;
     db.users.length = 0;
     db.ledger.length = 0;
+    db.pending.length = 0;
+    db.shortfalls.length = 0;
+    db.holds.length = 0;
   }
 
   return { prisma, db, reset };

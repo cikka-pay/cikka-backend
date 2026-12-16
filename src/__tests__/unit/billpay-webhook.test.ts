@@ -39,8 +39,20 @@ vi.mock("../../services/wallet.service", async () => {
       fakePrisma.db.ledger.push(row);
       return { ledgerEntryId: row.id };
     });
+  class InsufficientBalanceError extends Error {
+    code = "INSUFFICIENT_BALANCE";
+  }
   return {
+    InsufficientBalanceError,
+    applyEntryTx: vi.fn(async (_tx: any, e: any) => {
+      const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === e.idempotencyKey);
+      if (existing) return { duplicate: true, entry: existing };
+      const row = { id: `led-${fakePrisma.db.ledger.length + 1}`, pointsDelta: 0, cashPaiseDelta: 0, ...e };
+      fakePrisma.db.ledger.push(row);
+      return { duplicate: false, entry: row };
+    }),
     walletService: {
+      getBalance: vi.fn(async () => ({ ciPoints: 1e9, cashPaise: 1e9, mainCiPoints: 0, mainCashPaise: 0 })),
       creditPoints: apply(1),
       debitPoints: apply(-1),
       creditCash: applyCash(1),
@@ -336,19 +348,12 @@ describe("BBPS slab rewards hook", () => {
   it("credits Utility slab CI Points and Cashback on success and reverses both on refund", async () => {
     const expected = RewardsCalcService.calculateCikkaPayRewards("ORD-1", 601, true);
     await send({ event: "bill_payment_success", ...base({ txnId: "TXN-1" }) });
-    expect(walletService.creditPoints).toHaveBeenCalledWith(
-      USER_ID,
-      expected.ciPointsEarned,
-      "EARN_BBPS",
-      expect.objectContaining({ idempotencyKey: "EARN_BBPS:ORD-1" })
-    );
+    const pts = db.ledger.find((l) => l.idempotencyKey === "EARN_BBPS:ORD-1");
+    expect(pts).toMatchObject({ userId: USER_ID, pointsDelta: expected.ciPointsEarned, txType: "EARN_BBPS" });
     if (expected.cashbackEarned > 0) {
-      expect(walletService.creditCash).toHaveBeenCalledWith(
-        USER_ID,
-        Math.round(expected.cashbackEarned * 100),
-        "EARN_CASHBACK",
-        expect.objectContaining({ idempotencyKey: "EARN_BBPS_CB:ORD-1" })
-      );
+      expect(db.ledger.find((l) => l.idempotencyKey === "EARN_BBPS_CB:ORD-1")).toMatchObject({
+        userId: USER_ID, cashPaiseDelta: Math.round(expected.cashbackEarned * 100), txType: "EARN_CASHBACK",
+      });
     }
 
     await send({ event: "bill_payment_refunded", ...base({ txnId: "TXN-1" }) });
@@ -382,18 +387,12 @@ describe("BBPS slab rewards hook", () => {
         amountPaid: "15000.00",
       }),
     });
-    expect(walletService.creditPoints).toHaveBeenCalledWith(
-      USER_ID,
-      expected.ciPointsEarned,
-      "EARN_BBPS",
-      expect.objectContaining({ idempotencyKey: "EARN_BBPS:ORD-CC" })
-    );
-    expect(walletService.creditCash).toHaveBeenCalledWith(
-      USER_ID,
-      Math.round(expected.cashbackEarned * 100),
-      "EARN_CASHBACK",
-      expect.objectContaining({ idempotencyKey: "EARN_BBPS_CB:ORD-CC" })
-    );
+    expect(db.ledger.find((l) => l.idempotencyKey === "EARN_BBPS:ORD-CC")).toMatchObject({
+      userId: USER_ID, pointsDelta: expected.ciPointsEarned, txType: "EARN_BBPS",
+    });
+    expect(db.ledger.find((l) => l.idempotencyKey === "EARN_BBPS_CB:ORD-CC")).toMatchObject({
+      userId: USER_ID, cashPaiseDelta: Math.round(expected.cashbackEarned * 100), txType: "EARN_CASHBACK",
+    });
   });
 
   it("does not credit an unknown user or a late success after a refund", async () => {

@@ -35,17 +35,18 @@ vi.mock("../../config/prisma", () => ({
         return { count: hits.length };
       }),
     },
-    panSubmission: { updateMany: vi.fn(async () => ({ count: 0 })) },
   },
 }));
 vi.mock("../../services/wallet.service", () => ({
   walletService: { creditPoints: vi.fn(async () => ({})), creditCash: vi.fn(async () => ({})) },
 }));
 vi.mock("../../utils/userNotifications", () => ({ createUserNotificationSafely: vi.fn(async () => {}) }));
+vi.mock("../../services/referral.service", () => ({ triggerReferralOnProfileComplete: vi.fn(async () => {}) }));
 
 import { walletService } from "../../services/wallet.service";
 import {
   applyRewardBoost,
+  creditJoinerBonus,
   getProfileCompletion,
   isValidAadhaar,
   maskAadhaar,
@@ -53,12 +54,11 @@ import {
   updateProfileDetails,
   verifyAlternatePhoneOtp,
 } from "../../services/profileCompletion.service";
-import { creditJoinerBonus } from "../../kyc/kycService";
 
 const VALID_AADHAAR = "234123412346"; // passes Verhoeff
 const user = (o: U = {}): U => ({
-  id: "u1", phone: "+919800000001", email: null, firstName: null, lastName: null, panNumber: "ABCPD1234F",
-  kycStatus: "pending", aadhaarNumber: null, aadhaarHash: null, alternatePhone: null, alternatePhoneVerifiedAt: null,
+  id: "u1", phone: "+919800000001", email: null, firstName: null, lastName: null,
+  aadhaarNumber: null, aadhaarHash: null, alternatePhone: null, alternatePhoneVerifiedAt: null,
   profileCompletedAt: null, joinerBonusCreditedAt: null, rewardBoostGrantedAt: null, rewardBoostUsedAt: null,
   rewardBoostUsedRef: null, ...o,
 });
@@ -93,7 +93,7 @@ describe("profile details", () => {
   });
 });
 
-describe("joiner bonus gate (TRACES verified + profile complete)", () => {
+describe("joiner bonus (paid once when the profile is complete)", () => {
   const completeProfile = async () => {
     db.addresses.push({ userId: "u1" });
     db.users[0].alternatePhone = "+919876543210";
@@ -102,38 +102,25 @@ describe("joiner bonus gate (TRACES verified + profile complete)", () => {
   };
 
   it("does not count the profile as complete without a verified alternate phone", async () => {
-    db.users[0].kycStatus = "verified";
     db.addresses.push({ userId: "u1" });
     await updateProfileDetails("u1", { email: "a@b.com" });
     expect(db.users[0].profileCompletedAt).toBeFalsy();
     expect(walletService.creditCash).not.toHaveBeenCalled();
   });
 
-  it("does not pay on TRACES verification alone", async () => {
-    db.users[0].kycStatus = "verified";
+  it("does not pay before the profile is complete", async () => {
     expect(await creditJoinerBonus("u1")).toBe(false);
     expect(walletService.creditCash).not.toHaveBeenCalled();
   });
 
-  it("does not pay on a complete profile alone", async () => {
+  it("pays once on profile completion (no PAN / KYC needed)", async () => {
     await completeProfile();
     expect(db.users[0].profileCompletedAt).toBeTruthy();
-    expect(walletService.creditCash).not.toHaveBeenCalled();
-  });
-
-  it("pays once when the profile is completed after TRACES", async () => {
-    db.users[0].kycStatus = "verified";
-    await completeProfile();
-    expect(walletService.creditCash).toHaveBeenCalledWith("u1", 5000, "EARN_CASHBACK", expect.anything());
-    expect(walletService.creditPoints).toHaveBeenCalledWith("u1", 300, "EARN_SIGNUP", expect.anything());
+    expect(walletService.creditCash).toHaveBeenCalledWith("u1", 5000, "EARN_CASHBACK", expect.objectContaining({ idempotencyKey: "JOINER_BONUS_CASH:u1" }));
+    expect(walletService.creditPoints).toHaveBeenCalledWith("u1", 300, "EARN_SIGNUP", expect.objectContaining({ idempotencyKey: "JOINER_BONUS_POINTS:u1" }));
     expect(db.users[0].rewardBoostGrantedAt).toBeTruthy();
     expect(await creditJoinerBonus("u1")).toBe(false); // no second payment
-  });
-
-  it("pays when TRACES verifies after the profile was completed", async () => {
-    await completeProfile();
-    db.users[0].kycStatus = "verified";
-    expect(await creditJoinerBonus("u1")).toBe(true);
+    expect(walletService.creditCash).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -176,9 +163,9 @@ describe("alternate number", () => {
 });
 
 describe("checklist", () => {
-  it("counts PAN + name + email + address + alternate phone", async () => {
+  it("counts name + email + address + alternate phone", async () => {
     const s = await getProfileCompletion("u1");
-    expect(s?.progress).toEqual({ done: 0, total: 5 });
+    expect(s?.progress).toEqual({ done: 0, total: 4 });
     expect(s?.items.alternatePhone.optional).toBe(false);
     expect(s?.boost.label).toBe("1.3X");
   });

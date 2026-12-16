@@ -1,7 +1,6 @@
-import kycAdminRoutes from "./kyc-admin.routes";
 import profileCompletionRoutes from "./profile-completion.routes";
 import { Router } from "express";
-import { optionalUserAuth, requireSellerAuth } from "../middleware/auth.middleware";
+import { optionalUserAuth, requireSellerAuth, requireUserAuth } from "../middleware/auth.middleware";
 import adminRoutes from "./admin.routes";
 import authRoutes from "./auth.routes";
 import userAuthRoutes from "./user-auth.routes";
@@ -35,6 +34,7 @@ import supportRoutes from "./support.routes";
 import supportAdminRoutes from "./supportAdmin.routes";
 import userVoucherRoutes from "./user-voucher.routes";
 import walletRoutes from "./wallet.routes";
+import referralRoutes from "./referral.routes";
 
 import hubbleRoutes from "./hubble.routes";
 import razorpayRouteRoutes from "./razorpay-route.routes";
@@ -80,7 +80,6 @@ router.use("/bbps", billpayHistoryRoutes);
 router.use("/bbps", billpayRoutes);
 // Setu BillPay webhook (X-BILL-WEBHOOK-API-KEY auth, no JWT)
 router.use("/webhooks/setu/billpay", billpayWebhookRoutes);
-router.use("/kyc-admin", kycAdminRoutes); // KYC Operations Portal
 router.use("/kyc", instantpayRoutes);
 router.use("/instantpay", instantpayRoutes);
 router.use("/pan", instantpayRoutes);
@@ -89,6 +88,7 @@ router.use("/hubble.sso", hubbleRoutes);
 
 // User Wallet & In-App Notifications
 router.use("/wallet", walletRoutes);
+router.use("/referral", referralRoutes);
 router.use("/user/vouchers", userVoucherRoutes);
 router.use("/user-vouchers", userVoucherRoutes);
 router.use("/vouchers", userVoucherRoutes);
@@ -113,10 +113,11 @@ router.use("/webhooks/whatsapp", whatsappRoutes);
 
 
 // Return Request Endpoint (Customer App / Postman)
-import { createExchange, createReturn } from "../controllers/returns.controller";
-router.post("/returns/request", optionalUserAuth, createReturn);
-router.post("/returns/create", optionalUserAuth, createReturn);
-router.post("/returns/exchange", optionalUserAuth, createExchange);
+import { createExchange, createReturn, getExchangeEligibility } from "../controllers/returns.controller";
+router.post("/returns/request", requireUserAuth, createReturn);
+router.post("/returns/create", requireUserAuth, createReturn);
+router.post("/returns/exchange", requireUserAuth, createExchange);
+router.get("/returns/exchange/eligibility", requireUserAuth, getExchangeEligibility);
 
 // Public Cikka Mall Catalog (Product exploration & single-loop exchanges)
 import { createOrder } from "../controllers/orders.controller";

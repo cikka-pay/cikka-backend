@@ -8,12 +8,40 @@
  */
 
 import { Request, Response } from "express";
+import crypto from "crypto";
 import {
   BillpayWebhookPayload,
   getBillpayWebhookApiKey,
   handleBillpayWebhook,
   verifyBillpayWebhookApiKey,
 } from "../services/billpayWebhook.service";
+
+/**
+ * Optional body signature. Setu's docs available to us only describe the shared API key, so the HMAC
+ * is enforced only when SETU_BILLPAY_WEBHOOK_HMAC_SECRET is set: hex HMAC-SHA256 of the raw body in
+ * the header named by SETU_BILLPAY_WEBHOOK_SIGNATURE_HEADER (default X-SETU-SIGNATURE). If
+ * SETU_BILLPAY_WEBHOOK_TIMESTAMP_HEADER is set, deliveries older than 5 minutes are rejected (replay window).
+ * Without a secret: shared key + event dedupe only (documented limitation).
+ */
+export function verifyBillpayWebhookSignature(req: Request): boolean {
+  const secret = process.env.SETU_BILLPAY_WEBHOOK_HMAC_SECRET?.trim();
+  if (!secret) return true;
+  const header = process.env.SETU_BILLPAY_WEBHOOK_SIGNATURE_HEADER?.trim() || "X-SETU-SIGNATURE";
+  const provided = String(req.get(header) || "").trim().replace(/^sha256=/i, "");
+  const raw: Buffer | undefined = (req as any).rawBody;
+  if (!provided || !raw) return false;
+  const expected = crypto.createHmac("sha256", secret).update(raw).digest("hex");
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  const tsHeader = process.env.SETU_BILLPAY_WEBHOOK_TIMESTAMP_HEADER?.trim();
+  if (tsHeader) {
+    const t = Number(req.get(tsHeader));
+    const ms = t > 1e12 ? t : t * 1000;
+    if (!Number.isFinite(ms) || Math.abs(Date.now() - ms) > 5 * 60 * 1000) return false;
+  }
+  return true;
+}
 
 export async function receiveBillpayWebhook(req: Request, res: Response): Promise<void> {
   if (!getBillpayWebhookApiKey()) {
@@ -22,6 +50,11 @@ export async function receiveBillpayWebhook(req: Request, res: Response): Promis
     return;
   }
   if (!verifyBillpayWebhookApiKey(req.get("X-BILL-WEBHOOK-API-KEY"))) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+
+  if (!verifyBillpayWebhookSignature(req)) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }

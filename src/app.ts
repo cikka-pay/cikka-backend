@@ -6,7 +6,11 @@ import morgan from "morgan";
 import routes from "./routes/index";
 import { errorHandler } from "./middleware/error.middleware";
 
+import { parseTrustProxy } from "./utils/trustProxy";
+
 const app = express();
+// Real client IP behind the proxy (see utils/trustProxy.ts; TRUST_PROXY env).
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
 
 const envOrigins = (process.env.CORS_ORIGIN || "http://localhost:5173").split(",").map(o => o.trim());
 

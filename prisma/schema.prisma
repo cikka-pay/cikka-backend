@@ -80,6 +80,8 @@ enum WalletTxType {
   EARN_BBPS // CI Points earned on a BBPS bill payment (behind BBPS_REWARDS_ENABLED)
   EARN_BOOST // Extra CI Points from the one-time profile-completion reward boost
   DEBIT_BBPS // CI Points reversed when a BBPS bill payment is refunded
+  WITHDRAW_TO_MAIN_POINTS // Rewards Wallet CI Points moved to the Main Account (both legs share this type)
+  WITHDRAW_TO_MAIN_CASH // Rewards Wallet cashback moved to the Main Account (both legs share this type)
 }
 
 // Lifecycle of a BBPS bill payment made on Setu's pre-built screens.
@@ -422,6 +424,10 @@ model Order {
   /// Set when the buyer redeemed CI Points while this order was in transit / in its return window.
   /// Locks Return & Cancellation for this order (Replacement/Exchange stays available).
   rewardLockedAt       DateTime?
+  /// C-Cart (paid with CI Points): never returnable or exchangeable.
+  isPointsRedemption   Boolean   @default(false)
+  /// Exchanges used on this order (hard cap 2, enforced atomically in createExchange).
+  exchangeCount        Int       @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -430,9 +436,11 @@ model Order {
   items       OrderItem[]
   returns     Return[]
   settlements Settlement[]
+  rewardGrant OrderRewardGrant?
 
   @@index([sellerId, createdAt])
   @@index([sellerId, status])
+  @@index([userId, status, createdAt])
   @@map("orders")
 }
 
@@ -450,6 +458,8 @@ model OrderItem {
   quantity  Int
   unitPrice Decimal @db.Decimal(10, 2)
   variantId String? // Optional — points to the chosen variant
+  /// Units already returned (approved partial / full returns). returnedQty <= quantity.
+  returnedQty Int @default(0)
 
   @@index([orderId])
   @@index([productId])
@@ -566,11 +576,41 @@ model Return {
   reverseLabelUrl       String?
   reverseShipwayOrderId String? @unique // Shipway order_id of the return shipment (RET-...)
 
+  /// Exchange rows are stored as auto-approved Returns; this separates them from real returns.
+  isExchange       Boolean   @default(false)
+  /// Seller SLA: reminder at ~24h, escalation to admin/support at 48h without a decision.
+  sellerReminderAt DateTime?
+  escalatedAt      DateTime?
+  sellerWhatsappMessageId String?
+
+  // Per-item returns (flag 67): which order line / how many units / money split of THIS return.
+  orderItemId       String?
+  variantId         String?
+  quantity          Int       @default(1)
+  lineTotal         Decimal?  @db.Decimal(10, 2)
+  cashRefunded      Decimal   @default(0) @db.Decimal(10, 2)
+  cashbackRestored  Decimal   @default(0) @db.Decimal(10, 2)
+  refundId          String?
+  transferReversalId String?
+  /// Set once cash refund + cashback + reward clawback + transfer reversal all completed (idempotent no-op afterwards).
+  settledAt         DateTime?
+  rewardsReversedAt DateTime?
+  /// Frozen money plan (paise) computed once under the order row lock: cashback share, cash refund, transfer share, reward fraction.
+  settlementPlan    Json?
+
+  // Exchange (flag 73): signed price delta (+ paid by buyer, - refunded to buyer), its payment/refund ids.
+  newProductId      String?
+  exchangeDelta     Decimal?  @db.Decimal(10, 2)
+  deltaPaymentId    String?   @unique
+  deltaRefundId     String?
+  exchangeRoutedAt  DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([orderId])
   @@index([productId])
+  @@index([orderId, productId, status])
   @@map("returns")
 }
 
@@ -659,7 +699,13 @@ model User {
   cashbackBalance  Decimal @default(0.00) @db.Decimal(10, 2)
   referralCode     String? @unique
   referredById     String?
+  /// LEGACY mirror only; ReferralReward.refereeId (unique) is the idempotency record.
   referralRewarded Boolean @default(false)
+  /// Abuse checks (referrer vs referee), captured at OTP verify.
+  signupDeviceId   String?
+  signupIp         String?
+  referralRewardsGiven    ReferralReward[] @relation("ReferrerRewards")
+  referralRewardsReceived ReferralReward[] @relation("RefereeReward")
 
   addresses        UserAddress[]
   savedCards       UserSavedCard[]
@@ -676,6 +722,7 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([referredById, profileCompletedAt])
   @@map("users")
 }
 
@@ -795,6 +842,7 @@ model BbpsTransaction {
   @@index([bbpsTxnId])
   @@index([status])
   @@index([userId, billerId, mobileNumber])
+  @@index([userId, status, createdAt])
   @@map("bbps_transactions")
 }
 
@@ -1164,7 +1212,13 @@ model UserWallet {
   lifetimeEarnedPaise    Int @default(0)
   lifetimeRedeemedPaise  Int @default(0)
 
-  version Int @default(0) // Optimistic-lock counter
+  // Main Account: the ONLY spendable balances (Reward Store / C-Cart spend mainCiPoints,
+  // Mall "Apply Cashback Discount" spends mainCashPaise). Filled by withdrawals from the
+  // Rewards Wallet above and by the joiner bonus.
+  mainCiPoints  Int @default(0)
+  mainCashPaise Int @default(0)
+
+  version Int @default(0) // Bumped on every mutation (kept for audit; writes are atomic, not version-checked)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1203,6 +1257,9 @@ model LoyaltyLedger {
   // Prevents re-applying the same business event (idempotency)
   // Format: `<txType>:<sourceId>` e.g. `EARN_ORDER:ORD-12345`
   idempotencyKey String? @unique
+
+  // Which balance this entry moved: WALLET (Rewards Wallet) or MAIN (Main Account)
+  pool String @default("WALLET")
 
   // Optional expiry for points (null = never expires)
   expiresAt DateTime?
@@ -1596,9 +1653,12 @@ model RewardHold {
 
   expiresAt  DateTime
   resolvedAt DateTime?
+  /// Setu orderId of the pending BbpsTransaction this hold was derived from (release/void key).
+  setuOrderId String?
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
 
+  @@index([setuOrderId])
   @@unique([userId, sessionId])
   @@index([userId, status])
   @@map("reward_holds")
@@ -1619,4 +1679,182 @@ model OrderAddressChange {
   @@index([orderId])
   @@index([userId, createdAt])
   @@map("order_address_changes")
+}
+
+
+// ============================================================
+// ORDER REWARD GRANT — per-order Mall rewards (Reward Sovereignty Lock)
+// One row per Mall order. ptsConsumed / cashPaiseConsumed grow when a Rewards Wallet ->
+// Main Account withdrawal had to dip into rewards of a still-protected order (FIFO).
+// ============================================================
+
+enum OrderRewardGrantStatus {
+  ACTIVE
+  REVERSED
+}
+
+model OrderRewardGrant {
+  id      String @id @default(uuid())
+  userId  String
+  orderId String @unique
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  ptsGranted          Int @default(0)
+  cashPaiseGranted    Int @default(0)
+  ptsConsumed         Int @default(0)
+  cashPaiseConsumed   Int @default(0)
+
+  /// Flag 58: reward value that could not be clawed back on reversal (wallet too low). Recorded, never forgiven.
+  ptsUnrecovered       Int @default(0)
+  cashPaiseUnrecovered Int @default(0)
+
+  status     OrderRewardGrantStatus @default(ACTIVE)
+  reversedAt DateTime?
+  createdAt  DateTime               @default(now())
+  updatedAt  DateTime               @updatedAt
+
+  @@index([userId, status, createdAt])
+  @@map("order_reward_grants")
+}
+
+
+// ============================================================
+// REFERRAL REWARD — one row per referee (refereeId UNIQUE = idempotency). See REWARDS_WALLET_CONTRACT.md.
+// ============================================================
+enum ReferralRewardStatus {
+  PENDING_HOLD
+  RELEASED
+  REVERSED
+  /// Audit row for a hold that was reversed BEFORE release (txn failed/refunded/cancelled). Frees B to qualify again.
+  VOID
+}
+
+enum ReferralTriggerType {
+  BBPS
+  MALL
+}
+
+model ReferralReward {
+  id          String               @id @default(uuid())
+  referrerId  String
+  referrer    User                 @relation("ReferrerRewards", fields: [referrerId], references: [id], onDelete: Cascade)
+  refereeId   String
+  referee     User                 @relation("RefereeReward", fields: [refereeId], references: [id], onDelete: Cascade)
+  slotNo      Int
+  points      Int
+  status      ReferralRewardStatus @default(PENDING_HOLD)
+  triggerType ReferralTriggerType
+  /// BBPS: sessionId (or setuOrderId); MALL: Order.id
+  triggerRef  String
+  /// Points that could not be clawed back when reversing an already RELEASED reward.
+  shortfallPoints Int              @default(0)
+  createdAt   DateTime             @default(now())
+  releasedAt  DateTime?
+  reversedAt  DateTime?
+  /// Stuck-hold handler: set when a PENDING_HOLD needs a human look (BBPS pending > 24h, Mall SHIPPED > 30d).
+  needsReviewAt DateTime?
+  reviewReason  String?
+
+  // At most one non-VOID row per referee: partial unique index `referral_rewards_referee_active_key`
+  // (WHERE status IN ('PENDING_HOLD','RELEASED','REVERSED')) lives in the migration SQL only.
+  @@index([refereeId])
+  @@index([referrerId, status])
+  @@index([status, triggerType])
+  @@index([status, releasedAt])
+  @@map("referral_rewards")
+}
+
+/// Payments hardening: Hubble coupon order attempts (debit -> partner call -> outcome).
+model HubbleOrder {
+  id             String   @id @default(uuid())
+  userId         String
+  orderReference String   @unique
+  productId      String
+  denomination   Int
+  quantity       Int
+  points         Int
+  /// DEBITED | PLACED | FAILED_REFUNDED | PENDING_RECONCILE | REFUNDED_BY_PARTNER
+  status         String   @default("DEBITED")
+  failureReason  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@map("hubble_orders")
+}
+
+/// Main cashback reserved (debited) at Mall payment-intent creation.
+model MallCashbackReservation {
+  id               String   @id @default(uuid())
+  userId           String
+  razorpayOrderId  String?  @unique
+  cashPaise        Int
+  quotedTotalPaise Int
+  /// RESERVED | CAPTURED | RESTORED
+  status           String   @default("RESERVED")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@map("mall_cashback_reservations")
+}
+
+/// Per-order share of a captured reservation (used to restore on cancel/return).
+model MallCashbackShare {
+  id            String   @id @default(uuid())
+  reservationId String
+  orderNumber   String   @unique
+  paise         Int
+  createdAt     DateTime @default(now())
+
+  @@map("mall_cashback_shares")
+}
+
+/// Reward clawback that could not be fully recovered (user already spent / withdrew).
+model ReversalShortfall {
+  id             String    @id @default(uuid())
+  userId         String
+  source         String
+  refKey         String    @unique
+  pointsShort    Int       @default(0)
+  cashPaiseShort Int       @default(0)
+  resolvedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@map("reversal_shortfalls")
+}
+
+/// BBPS reward computed at SUCCESS while the user could not be resolved; applied once userId is known.
+model PendingBbpsReward {
+  id          String    @id @default(uuid())
+  bbpsTxnId   String    @unique
+  createdAt   DateTime  @default(now())
+  appliedAt   DateTime?
+
+  @@map("pending_bbps_rewards")
+}
+
+
+/// Claim row that makes a Razorpay refund / Route transfer reversal idempotent (flag 66).
+/// One row per reversalKey; the lease serialises concurrent attempts; the provider id is persisted immediately.
+model RefundClaim {
+  id          String    @id @default(uuid())
+  reversalKey String    @unique
+  /// REFUND (targetId = payment id) | TRANSFER_REVERSAL (targetId = transfer id)
+  kind        String    @default("REFUND")
+  targetId    String
+  orderId     String?
+  amountPaise Int
+  /// CLAIMED | DONE
+  status      String    @default("CLAIMED")
+  providerId  String?
+  leaseUntil  DateTime?
+  attempts    Int       @default(0)
+  lastError   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([orderId])
+  @@index([targetId])
+  @@map("refund_claims")
 }

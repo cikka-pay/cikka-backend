@@ -1,12 +1,9 @@
 /**
  * Complete-profile flow.
  *
- * The ₹50 + 300 CI joiner bonus is paid only when BOTH are true:
- *   1. TRACES has verified the PAN (kycStatus = "verified"; the name comes from the first card
- *      bill fetch and is confirmed by the same TRACES result), and
- *   2. the user has completed their profile: email and at least one address
- *      (alternate number is optional).
- * Whichever happens last triggers the credit (see creditJoinerBonus in kyc/kycService).
+ * The ₹50 + 300 CI joiner bonus is paid once, the moment the user's profile is complete:
+ * email, at least one address and a verified alternate number (no PAN / KYC step).
+ * onProfileChanged() is the trigger; creditJoinerBonus() is idempotent and safe to retry.
  *
  * On the same gate the user also gets a one-time reward boost on their next Cikka Pay
  * (BBPS) or Cikka Mall earn. The multiplier shown in the app is read from here, so what the
@@ -17,8 +14,29 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { WalletTxType } from "../generated/prisma/client";
 import { normalizePhone } from "../utils/phone";
-import { getPanHashPepper } from "../utils/panValidation";
+import { createUserNotificationSafely } from "../utils/userNotifications";
 import { walletService } from "./wallet.service";
+import { triggerReferralOnProfileComplete } from "./referral.service";
+
+export const JOINER_BONUS_PAISE = 5000; // ₹50
+export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
+
+/**
+ * Secret for hashing Aadhaar (duplicate detection). Env name and derivation are unchanged from
+ * the legacy PAN hashing so existing aadhaarHash values stay valid.
+ */
+function getHashPepper(): string {
+  const explicit = (process.env.PAN_HASH_PEPPER || "").trim();
+  if (explicit) return explicit;
+  const fieldKey = (process.env.FIELD_ENCRYPTION_KEY || "").trim();
+  if (fieldKey) {
+    return crypto.createHmac("sha256", fieldKey).update("cikka:pan-hash-pepper:v1").digest("hex");
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("PAN_HASH_PEPPER (or FIELD_ENCRYPTION_KEY) must be set in production.");
+  }
+  return "cikka-dev-pan-pepper";
+}
 
 /** Extra CI Points multiplier for the next Cikka Pay / Cikka Mall earn. */
 export const REWARD_BOOST_MULTIPLIER = (() => {
@@ -58,7 +76,7 @@ export function isValidAadhaar(raw: string): boolean {
 }
 
 export const hashAadhaar = (aadhaar: string) =>
-  crypto.createHmac("sha256", getPanHashPepper()).update(`aadhaar:${normalizeAadhaar(aadhaar)}`).digest("hex");
+  crypto.createHmac("sha256", getHashPepper()).update(`aadhaar:${normalizeAadhaar(aadhaar)}`).digest("hex");
 
 export const maskAadhaar = (aadhaar?: string | null) => {
   const a = normalizeAadhaar(aadhaar || "");
@@ -78,7 +96,7 @@ export async function getProfileCompletion(userId: string) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: {
-      phone: true, email: true, firstName: true, lastName: true, panNumber: true, kycStatus: true,
+      phone: true, email: true, firstName: true, lastName: true,
       aadhaarNumber: true, alternatePhone: true, alternatePhoneVerifiedAt: true,
       profileCompletedAt: true, joinerBonusCreditedAt: true,
       rewardBoostGrantedAt: true, rewardBoostUsedAt: true,
@@ -87,16 +105,12 @@ export async function getProfileCompletion(userId: string) {
   });
   if (!user) return null;
 
-  const kyc = user.kycStatus;
-  const kycState: ItemState =
-    kyc === "verified" ? "done" : kyc === "action_required" ? "action_required" : user.panNumber ? "pending" : "missing";
   const hasName = Boolean(user.firstName && user.lastName);
 
   const items = {
-    pan: { state: kycState, label: "PAN verified by TRACES" },
     name: {
-      state: (hasName ? (kyc === "verified" ? "done" : kycState === "action_required" ? "action_required" : "pending") : "missing") as ItemState,
-      label: "Name confirmed by TRACES",
+      state: (hasName ? "done" : "missing") as ItemState,
+      label: "Name",
       value: hasName ? `${user.firstName} ${user.lastName}` : null,
     },
     email: { state: (user.email ? "done" : "missing") as ItemState, value: user.email },
@@ -110,11 +124,11 @@ export async function getProfileCompletion(userId: string) {
     },
   };
 
-  // Spec: PAN (TRACES) + Address + Alt Phone (+ email, which the app already collects).
+  // Email + Address + Alt Phone.
   // Aadhaar is in the spec but is not collected in the app, so it is not required here.
   const required = ["email", "address", "alternatePhone"] as const;
   const userPartDone = required.every((k) => items[k].state === "done");
-  const all = ["pan", "name", ...required] as const;
+  const all = ["name", ...required] as const;
   const doneCount = all.filter((k) => items[k].state === "done").length;
 
   return {
@@ -126,7 +140,6 @@ export async function getProfileCompletion(userId: string) {
       cashRupees: 50,
       ciPoints: 300,
       credited: Boolean(user.joinerBonusCreditedAt),
-      waitingForTraces: userPartDone && kyc !== "verified",
     },
     boost: {
       multiplier: REWARD_BOOST_MULTIPLIER,
@@ -187,15 +200,95 @@ export async function updateProfileDetails(userId: string, input: { email?: stri
 
 /**
  * Re-evaluates completion. Call after any profile change (details, address, alternate number).
- * Stamps profileCompletedAt once, then tries the bonus (it only pays if TRACES has verified).
+ * Stamps profileCompletedAt once, then credits the joiner bonus (once-only, idempotent).
  */
 export async function onProfileChanged(userId: string): Promise<void> {
   const status = await getProfileCompletion(userId);
   if (!status?.profileComplete) return;
   await prisma.user.updateMany({ where: { id: userId, profileCompletedAt: null }, data: { profileCompletedAt: new Date() } });
-  // Lazy import avoids a require cycle (kycService imports this file).
-  const { creditJoinerBonus } = await import("../kyc/kycService");
   await creditJoinerBonus(userId).catch((e: any) => console.error(`[Profile] bonus attempt failed for ${userId}: ${e?.message}`));
+  // Late-completing referee: pick up an already-made qualifying txn right away (safe, idempotent).
+  await triggerReferralOnProfileComplete(userId);
+}
+
+/* ─────────────── joiner bonus ─────────────── */
+
+/**
+ * Credits ₹50 + 300 CI once per user, when the profile is complete (profileCompletedAt set).
+ * Safe to call repeatedly: each ledger entry has a fixed idempotency key and
+ * `joinerBonusCreditedAt` is flipped atomically (only the first caller notifies).
+ * Also grants the one-time reward boost.
+ */
+export async function creditJoinerBonus(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { joinerBonusCreditedAt: true, profileCompletedAt: true },
+  });
+  if (!user || !user.profileCompletedAt) return false;
+  await grantRewardBoostIfEligible(userId);
+  if (user.joinerBonusCreditedAt) return false;
+
+  await walletService.creditCash(userId, JOINER_BONUS_PAISE, WalletTxType.EARN_CASHBACK, {
+    idempotencyKey: `JOINER_BONUS_CASH:${userId}`,
+    description: "Profile complete — joining cashback",
+    skipNotification: true,
+    pool: "MAIN", // joiner bonus lands straight in the Main Account
+  });
+  await walletService.creditPoints(userId, JOINER_BONUS_POINTS, WalletTxType.EARN_SIGNUP, {
+    idempotencyKey: `JOINER_BONUS_POINTS:${userId}`,
+    description: "Profile complete — Welcome Bonus",
+    skipNotification: true,
+    pool: "MAIN", // joiner bonus lands straight in the Main Account
+  });
+
+  const flipped = await prisma.user.updateMany({
+    where: { id: userId, joinerBonusCreditedAt: null },
+    data: { joinerBonusCreditedAt: new Date() },
+  });
+  if (flipped.count === 1) {
+    await createUserNotificationSafely({
+      userId,
+      category: "rewards",
+      title: "Your welcome bonus is here 🎉",
+      body: `Your profile is complete. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
+      screen: "wallet",
+      actionLabel: "View wallet",
+      metadata: { type: "JOINER_BONUS" },
+    });
+  }
+  return flipped.count === 1;
+}
+
+/* ─────────────── name from the first card bill fetch ─────────────── */
+
+/** "RAHUL KUMAR SHARMA" → { firstName: "Rahul Kumar", lastName: "Sharma" }. Last word = surname. */
+export function splitCardholderName(raw: string): { firstName: string; lastName: string } | null {
+  const cleaned = String(raw || "")
+    .replace(/^(MR|MRS|MS|MISS|DR|SHRI|SMT)\.?\s+/i, "")
+    .replace(/[^A-Za-z .'-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  const title = (w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const parts = cleaned.split(" ").map(title);
+  if (parts.length === 1) return { firstName: parts[0], lastName: parts[0] };
+  return { firstName: parts.slice(0, -1).join(" "), lastName: parts[parts.length - 1] };
+}
+
+/**
+ * Takes the cardholder name returned by the card bill fetch and stores it on the user when the
+ * user has no name yet. Callers must swallow errors so the fetch is never affected.
+ */
+export async function attachNameFromCardBill(userId: string, customerName?: string | null): Promise<boolean> {
+  if (!customerName) return false;
+  const name = splitCardholderName(customerName);
+  if (!name) return false;
+  const r = await prisma.user.updateMany({
+    where: { id: userId, firstName: null },
+    data: { firstName: name.firstName, lastName: name.lastName, name: `${name.firstName} ${name.lastName}` },
+  });
+  if (r.count === 1) await onProfileChanged(userId);
+  return r.count === 1;
 }
 
 /* ─────────────── alternate number ─────────────── */
@@ -275,10 +368,10 @@ export async function findUserByAlternatePhone(phone: string) {
 
 /* ─────────────── reward boost ─────────────── */
 
-/** Grants the one-time boost. Same gate as the joiner bonus (TRACES verified + profile complete). */
+/** Grants the one-time boost once the user completes their profile. */
 export async function grantRewardBoostIfEligible(userId: string): Promise<boolean> {
   const r = await prisma.user.updateMany({
-    where: { id: userId, kycStatus: "verified", profileCompletedAt: { not: null }, rewardBoostGrantedAt: null },
+    where: { id: userId, profileCompletedAt: { not: null }, rewardBoostGrantedAt: null },
     data: { rewardBoostGrantedAt: new Date() },
   });
   return r.count === 1;

@@ -57,20 +57,12 @@ export const createBillpayRewardHold = asyncHandler(async (req: Request, res: Re
   }
   const body = req.body || {};
   const sessionId = String(body.sessionId || "").trim();
-  const amount = Number(body.amount);
-  if (!sessionId || sessionId.length > 128 || !Number.isFinite(amount) || amount <= 0) {
+  if (!sessionId || sessionId.length > 128) {
     res.status(400).json({ success: false, error: "Invalid hold request" });
     return;
   }
-  const s = (v: unknown, max = 160) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
-  const hold = await createBbpsRewardHold(userId, {
-    sessionId,
-    amount,
-    billerName: s(body.billerName),
-    category: s(body.category, 80),
-    billerId: s(body.billerId, 80),
-    mobileNumber: s(body.mobileNumber, 20),
-  });
+  // Amount / biller / category are taken from the server-side pending BBPS transaction, not the client.
+  const hold = await createBbpsRewardHold(userId, { sessionId });
   res.set("Cache-Control", "no-store");
   res.status(200).json({
     success: true,
@@ -79,6 +71,7 @@ export const createBillpayRewardHold = asyncHandler(async (req: Request, res: Re
       ciPoints: hold.points,
       cashback: Number((hold.cashPaise / 100).toFixed(2)),
       showPopup: hold.showPopup,
+      ...(hold.reason ? { reason: hold.reason } : {}),
     },
   });
 });

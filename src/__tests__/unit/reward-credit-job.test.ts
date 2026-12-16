@@ -3,11 +3,14 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 vi.mock("../../services/wallet.service", () => ({
   walletService: { creditPoints: vi.fn(), creditCash: vi.fn() },
 }));
+vi.mock("../../services/orderRewardsReversal.service", () => ({ activeShareOfPayment: vi.fn().mockResolvedValue(1) }));
+vi.mock("../../services/orderRewardLock.service", () => ({ recordOrderRewardGrants: vi.fn().mockResolvedValue(1) }));
 vi.mock("../../jobs", () => ({ jobQueue: { enqueue: vi.fn() } }));
 vi.mock("../../services/profileCompletion.service", () => ({ applyRewardBoost: vi.fn().mockResolvedValue(0) }));
 
 import { walletService } from "../../services/wallet.service";
 import { jobQueue } from "../../jobs";
+import { recordOrderRewardGrants } from "../../services/orderRewardLock.service";
 import { rewardCreditHandler } from "../../jobs/handlers/reward-credit.handler";
 import { enqueueMallRewardCredit } from "../../controllers/payment.controller";
 
@@ -29,6 +32,8 @@ describe("reward.credit job handler", () => {
     expect(walletService.creditCash).toHaveBeenCalledWith("u1", 1200, "EARN_CASHBACK", expect.objectContaining({
       idempotencyKey: "EARN_CASHBACK:order_1",
     }));
+    // per-order grants (Reward Sovereignty Lock)
+    expect(recordOrderRewardGrants).toHaveBeenCalledWith({ userId: "u1", razorpayOrderId: "order_1", points: 420, cashPaise: 1200 });
   });
 
   it("skips zero amounts", async () => {

@@ -68,6 +68,7 @@ export const config = {
   // Meta App Secret — used to verify the X-Hub-Signature-256 header on inbound webhooks
   metaWhatsappAppSecret: process.env.META_WHATSAPP_APP_SECRET || process.env.WHATSAPP_APP_SECRET || "",
   metaWhatsappTemplateOrder: process.env.META_WHATSAPP_TEMPLATE_ORDER || "cikka_seller_new_order_alert",
+  metaWhatsappTemplateReturn: process.env.META_WHATSAPP_TEMPLATE_RETURN || "cikka_seller_return_request",
 
   // Razorpay Gateway & Route Config
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,

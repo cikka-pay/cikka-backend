@@ -11,7 +11,11 @@
 import { prisma } from "../config/prisma";
 import { WalletTxType } from "../generated/prisma/client";
 import { WalletNotificationMeta } from "../utils/userNotifications";
-import { isDevBypassPhone } from "./user-auth.service";
+// Lazy: user-auth.service -> referral.service -> orderRewardLock.service imports this module (cycle).
+async function isDevBypassPhone(phone: any): Promise<boolean> {
+  const m = await import("./user-auth.service");
+  return m.isDevBypassPhone(phone);
+}
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -24,6 +28,10 @@ export interface WalletBalance {
   lifetimeEarnedPaise: number;
   lifetimeRedeemedPaise: number;
   walletId: string;
+  /** Main Account (spendable) balances */
+  mainCiPoints: number;
+  mainCashPaise: number;
+  mainCashRupees: number;
 }
 
 export interface LedgerEntryInput {
@@ -41,6 +49,29 @@ export interface LedgerEntryInput {
   notificationMeta?: WalletNotificationMeta;
   /** Skip the per-entry wallet notification (caller sends its own combined one). Default false. */
   skipNotification?: boolean;
+  /**
+   * Which balance moves. WALLET (default) = Rewards Wallet (ciPoints / cashPaise);
+   * MAIN = Main Account (mainCiPoints / mainCashPaise), the only spendable balance.
+   */
+  pool?: WalletPool;
+}
+
+/** Interactive-transaction client of the (extended) prisma instance. */
+export type DbTx = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
+
+export type WalletPool = "WALLET" | "MAIN";
+
+export class InsufficientBalanceError extends Error {
+  code = "INSUFFICIENT_BALANCE" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "InsufficientBalanceError";
+  }
+}
+
+/** Dev-bypass wallets / phones exist only outside production. */
+export function isDevBypassAllowed(): boolean {
+  return process.env.NODE_ENV !== "production";
 }
 
 export interface LedgerResult {
@@ -50,6 +81,120 @@ export interface LedgerResult {
   balanceAfterPaise: number;
   /** Already-exists — returned only when idempotency key was already present */
   duplicate?: boolean;
+}
+
+export interface TxApplyResult {
+  entry: { id: string; balanceAfterPoints: number; balanceAfterPaise: number };
+  wallet: { id: string; ciPoints: number; cashPaise: number; mainCiPoints: number; mainCashPaise: number };
+  duplicate: boolean;
+}
+
+/**
+ * Core double-entry step; runs inside the caller's transaction so several entries
+ * (e.g. withdraw: wallet debit + main credit + grant consumption + order lock) commit together.
+ *
+ * Atomicity: debits use a conditional UPDATE (`balance >= n`) so two concurrent debits can never
+ * overdraw and never fail on a version conflict. Credits are plain increments. The idempotency
+ * key is checked inside the transaction; a racing duplicate surfaces as P2002 on the ledger insert,
+ * which `applyEntry` turns into `duplicate: true`.
+ */
+export async function applyEntryTx(tx: DbTx, input: LedgerEntryInput): Promise<TxApplyResult> {
+  const {
+    userId, txType, pointsDelta = 0, cashPaiseDelta = 0, idempotencyKey, orderId,
+    redemptionId, razorpayPaymentId, description, expiresAt, pool = "WALLET",
+  } = input;
+  if (pointsDelta === 0 && cashPaiseDelta === 0) {
+    throw new Error("WalletService: Both pointsDelta and cashPaiseDelta are zero — nothing to apply.");
+  }
+  if (!Number.isInteger(pointsDelta) || !Number.isInteger(cashPaiseDelta)) {
+    throw new Error("WalletService: amounts must be integers.");
+  }
+
+  if (idempotencyKey) {
+    const existing = await tx.loyaltyLedger.findUnique({ where: { idempotencyKey } });
+    if (existing) {
+      const w = await tx.userWallet.findUnique({ where: { userId } });
+      return {
+        entry: { id: existing.id, balanceAfterPoints: existing.balanceAfterPoints, balanceAfterPaise: existing.balanceAfterPaise },
+        wallet: {
+          id: w?.id ?? "", ciPoints: w?.ciPoints ?? 0, cashPaise: w?.cashPaise ?? 0,
+          mainCiPoints: w?.mainCiPoints ?? 0, mainCashPaise: w?.mainCashPaise ?? 0,
+        },
+        duplicate: true,
+      };
+    }
+  }
+
+  // Ensure user + wallet rows exist (ON CONFLICT DO NOTHING; safe under concurrency).
+  const userExists = await tx.user.findUnique({ where: { id: userId }, select: { id: true } });
+  if (!userExists) {
+    await tx.user.create({
+      data: {
+        id: userId,
+        phone: `+91${userId.replace(/\D/g, "").padEnd(10, "0").slice(0, 10)}`,
+        phoneVerified: true,
+      },
+    });
+  }
+  await tx.userWallet.createMany({ data: [{ userId }], skipDuplicates: true });
+
+  const ptsField = pool === "MAIN" ? "mainCiPoints" : "ciPoints";
+  const cashField = pool === "MAIN" ? "mainCashPaise" : "cashPaise";
+
+  const isEarn = isEarnType(txType);
+  const isRedeem = isRedeemType(txType);
+  const data: Record<string, any> = { version: { increment: 1 } };
+  const where: Record<string, any> = { userId };
+  if (pointsDelta !== 0) {
+    data[ptsField] = { increment: pointsDelta };
+    if (pointsDelta < 0) where[ptsField] = { gte: -pointsDelta };
+  }
+  if (cashPaiseDelta !== 0) {
+    data[cashField] = { increment: cashPaiseDelta };
+    if (cashPaiseDelta < 0) where[cashField] = { gte: -cashPaiseDelta };
+  }
+  // Lifetime analytics only track the Rewards Wallet.
+  if (pool === "WALLET") {
+    if (isEarn && pointsDelta > 0) data.lifetimeEarnedPoints = { increment: pointsDelta };
+    if (isRedeem && pointsDelta < 0) data.lifetimeRedeemedPoints = { increment: -pointsDelta };
+    if (isEarn && cashPaiseDelta > 0) data.lifetimeEarnedPaise = { increment: cashPaiseDelta };
+    if (isRedeem && cashPaiseDelta < 0) data.lifetimeRedeemedPaise = { increment: -cashPaiseDelta };
+  }
+
+  const updated = await tx.userWallet.updateMany({ where, data });
+  if (updated.count === 0) {
+    const w = await tx.userWallet.findUnique({ where: { userId } });
+    const label = pool === "MAIN" ? "Main Account" : "Rewards Wallet";
+    if (pointsDelta < 0) {
+      throw new InsufficientBalanceError(
+        `Insufficient CI Points in ${label}. Current: ${pool === "MAIN" ? w?.mainCiPoints : w?.ciPoints}, Attempted debit: ${Math.abs(pointsDelta)}`
+      );
+    }
+    throw new InsufficientBalanceError(
+      `Insufficient cash balance in ${label}. Current: ₹${(((pool === "MAIN" ? w?.mainCashPaise : w?.cashPaise) ?? 0) / 100).toFixed(2)}, Attempted debit: ₹${(Math.abs(cashPaiseDelta) / 100).toFixed(2)}`
+    );
+  }
+
+  // Row is locked by our UPDATE until commit, so this read is consistent.
+  const wallet = await tx.userWallet.findUniqueOrThrow({ where: { userId } });
+
+  if (pool === "WALLET") {
+    // Denormalised User mirror (cashbackBalance is Decimal: pass an exact string, never a float).
+    await tx.user.updateMany({
+      where: { id: userId },
+      data: { ciPoints: wallet.ciPoints, cashbackBalance: (wallet.cashPaise / 100).toFixed(2) },
+    });
+  }
+
+  const balanceAfterPoints = pool === "MAIN" ? wallet.mainCiPoints : wallet.ciPoints;
+  const balanceAfterPaise = pool === "MAIN" ? wallet.mainCashPaise : wallet.cashPaise;
+  const entry = await tx.loyaltyLedger.create({
+    data: {
+      userId, txType, pointsDelta, cashPaiseDelta, balanceAfterPoints, balanceAfterPaise,
+      orderId, redemptionId, razorpayPaymentId, description, idempotencyKey, expiresAt, pool,
+    },
+  });
+  return { entry, wallet, duplicate: false };
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -71,6 +216,8 @@ const REDEEM_TYPES = new Set<WalletTxType>([
   WalletTxType.DEBIT_BBPS,
   WalletTxType.DEBIT_ADMIN,
   WalletTxType.CASHBACK_REDEEM,
+  WalletTxType.WITHDRAW_TO_MAIN_POINTS,
+  WalletTxType.WITHDRAW_TO_MAIN_CASH,
 ]);
 
 function isEarnType(txType: WalletTxType): boolean {
@@ -90,13 +237,13 @@ export const walletService = {
    */
   async getBalance(userId: string): Promise<WalletBalance> {
     try {
-      let isBypass = userId === "dev-bypass-1" || userId === "dev-bypass-user-id";
-      if (!isBypass) {
+      let isBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
+      if (!isBypass && isDevBypassAllowed()) {
         const u = await prisma.user.findUnique({
           where: { id: userId },
           select: { phone: true },
         });
-        if (u && isDevBypassPhone(u.phone)) {
+        if (u && (await isDevBypassPhone(u.phone))) {
           isBypass = true;
         }
       }
@@ -111,6 +258,8 @@ export const walletService = {
                 userId,
                 ciPoints: 100000,
                 cashPaise: 1000000, // ₹10,000 in paise
+                mainCiPoints: 100000, // dev only: spendable too (isDevBypassAllowed)
+                mainCashPaise: 1000000,
                 lifetimeEarnedPoints: 100000,
                 lifetimeEarnedPaise: 1000000,
               },
@@ -118,13 +267,15 @@ export const walletService = {
           } catch (_wErr) {
             wallet = await prisma.userWallet.findUnique({ where: { userId } });
           }
-        } else if (wallet.ciPoints < 100000 || wallet.cashPaise < 1000000) {
+        } else if (wallet.ciPoints < 100000 || wallet.cashPaise < 1000000 || wallet.mainCiPoints < 100000 || wallet.mainCashPaise < 1000000) {
           try {
             wallet = await prisma.userWallet.update({
               where: { userId },
               data: {
                 ciPoints: Math.max(wallet.ciPoints, 100000),
                 cashPaise: Math.max(wallet.cashPaise, 1000000),
+                mainCiPoints: Math.max(wallet.mainCiPoints, 100000),
+                mainCashPaise: Math.max(wallet.mainCashPaise, 1000000),
                 lifetimeEarnedPoints: Math.max(wallet.lifetimeEarnedPoints, 100000),
                 lifetimeEarnedPaise: Math.max(wallet.lifetimeEarnedPaise, 1000000),
               },
@@ -143,6 +294,9 @@ export const walletService = {
           lifetimeEarnedPaise: 0,
           lifetimeRedeemedPaise: 0,
           walletId: "",
+          mainCiPoints: 0,
+          mainCashPaise: 0,
+          mainCashRupees: 0,
         };
       }
       return {
@@ -154,10 +308,13 @@ export const walletService = {
         lifetimeEarnedPaise: wallet.lifetimeEarnedPaise,
         lifetimeRedeemedPaise: wallet.lifetimeRedeemedPaise,
         walletId: wallet.id,
+        mainCiPoints: wallet.mainCiPoints,
+        mainCashPaise: wallet.mainCashPaise,
+        mainCashRupees: wallet.mainCashPaise / 100,
       };
     } catch (err: any) {
       console.warn(`[WalletService Warning] getBalance fallback: ${err.message}`);
-      const fallbackBypass = userId === "dev-bypass-1" || userId === "dev-bypass-user-id";
+      const fallbackBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
       return {
         ciPoints: fallbackBypass ? 100000 : 0,
         cashPaise: fallbackBypass ? 1000000 : 0,
@@ -167,6 +324,9 @@ export const walletService = {
         lifetimeEarnedPaise: fallbackBypass ? 1000000 : 0,
         lifetimeRedeemedPaise: 0,
         walletId: "",
+        mainCiPoints: 0,
+        mainCashPaise: 0,
+        mainCashRupees: 0,
       };
     }
   },
@@ -176,13 +336,13 @@ export const walletService = {
    */
   async getLedger(userId: string, limit = 20, cursor?: string) {
     try {
-      let isBypass = userId === "dev-bypass-1" || userId === "dev-bypass-user-id";
-      if (!isBypass) {
+      let isBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
+      if (!isBypass && isDevBypassAllowed()) {
         const u = await prisma.user.findUnique({
           where: { id: userId },
           select: { phone: true },
         });
-        if (u && isDevBypassPhone(u.phone)) {
+        if (u && (await isDevBypassPhone(u.phone))) {
           isBypass = true;
         }
       }
@@ -254,149 +414,64 @@ export const walletService = {
    */
   async applyEntry(input: LedgerEntryInput): Promise<LedgerResult> {
     const {
-      userId,
-      txType,
-      pointsDelta = 0,
-      cashPaiseDelta = 0,
-      idempotencyKey,
-      orderId,
-      redemptionId,
-      razorpayPaymentId,
-      description,
-      expiresAt,
-      notificationMeta,
-      skipNotification = false,
+      userId, txType, pointsDelta = 0, cashPaiseDelta = 0, idempotencyKey, orderId, redemptionId,
+      description, notificationMeta: _nm, skipNotification = false,
     } = input;
 
-    // Validate — exactly one dimension must be non-zero
     if (pointsDelta === 0 && cashPaiseDelta === 0) {
       throw new Error("WalletService: Both pointsDelta and cashPaiseDelta are zero — nothing to apply.");
     }
 
-    // 1. Idempotency check (fast-path, outside transaction)
-    if (idempotencyKey) {
-      const existing = await prisma.loyaltyLedger.findUnique({
-        where: { idempotencyKey },
-      });
-      if (existing) {
-        return {
-          ledgerEntryId: existing.id,
-          walletId: "",
-          balanceAfterPoints: existing.balanceAfterPoints,
-          balanceAfterPaise: existing.balanceAfterPaise,
-          duplicate: true,
-        };
+    // Idempotency is checked inside the transaction (applyEntryTx); a concurrent duplicate hits
+    // P2002 on the ledger key and is resolved to the existing entry. Deadlock/serialization
+    // conflicts (P2034) are retried a few times.
+    let result: TxApplyResult | undefined;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = await prisma.$transaction((tx) => applyEntryTx(tx, input));
+        break;
+      } catch (err: any) {
+        if (idempotencyKey && err?.code === "P2002") {
+          const existing = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey } });
+          if (existing) {
+            return {
+              ledgerEntryId: existing.id,
+              walletId: "",
+              balanceAfterPoints: existing.balanceAfterPoints,
+              balanceAfterPaise: existing.balanceAfterPaise,
+              duplicate: true,
+            };
+          }
+        }
+        if (err?.code === "P2034" && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.random() * 25));
+          continue;
+        }
+        throw err;
       }
     }
 
-    // 2. Run the double-entry inside a transaction
-    const result = await prisma.$transaction(async (tx) => {
-      // 2a. Ensure user exists so foreign key is always satisfied
-      await tx.user.upsert({
-        where: { id: userId },
-        create: {
-          id: userId,
-          phone: `+91${userId.replace(/\D/g, '').padEnd(10, '0').slice(0, 10)}`,
-          phoneVerified: true,
-        },
-        update: {},
-      }).catch(() => { });
-
-      // 2b. Upsert wallet and lock the row
-      const wallet = await tx.userWallet.upsert({
-        where: { userId },
-        create: {
-          userId,
-          ciPoints: 0,
-          cashPaise: 0,
-          version: 0,
-        },
-        update: {}, // Just locks the row; we'll update it below
-      });
-
-      // 2b. Guard against negative balances on debits
-      if (pointsDelta < 0) {
-        const newPoints = wallet.ciPoints + pointsDelta;
-        if (newPoints < 0) {
-          throw new Error(
-            `Insufficient CI Points. Current: ${wallet.ciPoints}, Attempted debit: ${Math.abs(pointsDelta)}`
-          );
-        }
-      }
-      if (cashPaiseDelta < 0) {
-        const newCash = wallet.cashPaise + cashPaiseDelta;
-        if (newCash < 0) {
-          throw new Error(
-            `Insufficient cash balance. Current: ₹${(wallet.cashPaise / 100).toFixed(2)}, Attempted debit: ₹${(Math.abs(cashPaiseDelta) / 100).toFixed(2)}`
-          );
-        }
-      }
-
-      // 2c. Compute new balances
-      const newCiPoints = wallet.ciPoints + pointsDelta;
-      const newCashPaise = wallet.cashPaise + cashPaiseDelta;
-
-      // 2d. Build lifetime analytics deltas
-      const isEarn = isEarnType(txType);
-      const isRedeem = isRedeemType(txType);
-
-      const lifetimePointsEarnDelta = isEarn && pointsDelta > 0 ? pointsDelta : 0;
-      const lifetimePointsRedeemDelta = isRedeem && pointsDelta < 0 ? Math.abs(pointsDelta) : 0;
-      const lifetimePaiseEarnDelta = isEarn && cashPaiseDelta > 0 ? cashPaiseDelta : 0;
-      const lifetimePaiseRedeemDelta = isRedeem && cashPaiseDelta < 0 ? Math.abs(cashPaiseDelta) : 0;
-
-      // 2e. Update the wallet atomically with optimistic-lock increment
-      const updatedWallet = await tx.userWallet.update({
-        where: { userId, version: wallet.version },
-        data: {
-          ciPoints: newCiPoints,
-          cashPaise: newCashPaise,
-          lifetimeEarnedPoints: { increment: lifetimePointsEarnDelta },
-          lifetimeRedeemedPoints: { increment: lifetimePointsRedeemDelta },
-          lifetimeEarnedPaise: { increment: lifetimePaiseEarnDelta },
-          lifetimeRedeemedPaise: { increment: lifetimePaiseRedeemDelta },
-          version: { increment: 1 },
-        },
-      });
-
-      // 2f. Synchronize User model denormalized balance. updateMany (not update) so a missing
-      // user row is a no-op rather than an error; cashbackBalance is Decimal, so pass an exact
-      // string, never a float.
-      await tx.user.updateMany({
-        where: { id: userId },
-        data: {
-          ciPoints: newCiPoints,
-          cashbackBalance: (newCashPaise / 100).toFixed(2),
-        },
-      });
-
-      // 2g. Append the immutable ledger entry
-      const entry = await tx.loyaltyLedger.create({
-        data: {
-          userId,
-          txType,
-          pointsDelta,
-          cashPaiseDelta,
-          balanceAfterPoints: newCiPoints,
-          balanceAfterPaise: newCashPaise,
-          orderId,
-          redemptionId,
-          razorpayPaymentId,
-          description,
-          idempotencyKey,
-          expiresAt,
-        },
-      });
-
-      return { entry, wallet: updatedWallet };
-    });
-
+    if (result.duplicate) {
+      return {
+        ledgerEntryId: result.entry.id,
+        walletId: result.wallet.id,
+        balanceAfterPoints: result.entry.balanceAfterPoints,
+        balanceAfterPaise: result.entry.balanceAfterPaise,
+        duplicate: true,
+      };
+    }
+    const pool = input.pool ?? "WALLET";
+    const shown = {
+      ciPoints: pool === "MAIN" ? result.wallet.mainCiPoints : result.wallet.ciPoints,
+      cashPaise: pool === "MAIN" ? result.wallet.mainCashPaise : result.wallet.cashPaise,
+      id: result.wallet.id,
+    };
     // 3. In-app notification — written AFTER the ledger transaction commits. Inside the
     // transaction a failed insert would abort the whole Postgres transaction and lose the
     // wallet entry; out here a failure only loses the notification.
     if (!skipNotification) try {
-      const newCiPoints = result.wallet.ciPoints;
-      const newCashPaise = result.wallet.cashPaise;
+      const newCiPoints = shown.ciPoints;
+      const newCashPaise = shown.cashPaise;
       let notifTitle = "Wallet Updated";
       let notifCategory = "rewards";
       let notifBody = description || "Your Cikka wallet balance has been updated.";
@@ -430,6 +505,7 @@ export const walletService = {
           body: notifBody,
           metadata: {
             txType,
+            pool,
             pointsDelta,
             cashPaiseDelta,
             balanceAfterPoints: newCiPoints,
@@ -445,9 +521,9 @@ export const walletService = {
 
     return {
       ledgerEntryId: result.entry.id,
-      walletId: result.wallet.id,
-      balanceAfterPoints: result.wallet.ciPoints,
-      balanceAfterPaise: result.wallet.cashPaise,
+      walletId: shown.id,
+      balanceAfterPoints: shown.ciPoints,
+      balanceAfterPaise: shown.cashPaise,
     };
   },
 

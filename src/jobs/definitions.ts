@@ -16,12 +16,23 @@ export const RewardCreditPayload = z.object({
   cashbackRupees: z.number().nonnegative(),
 });
 
+export const MallCashbackDebitPayload = z.object({
+  userId: z.string().min(1),
+  shares: z.array(z.object({ orderNumber: z.string().min(1), paise: z.number().int().positive() })).min(1),
+});
+
 export const jobs = defineJobs({
   /** Credit Cikka Mall purchase rewards (CI Points + cashback) to the buyer's wallet. */
   "reward.credit": defineJob({
     schema: RewardCreditPayload,
     retry: { limit: 8, delaySeconds: 10, backoff: true, maxDelaySeconds: 3600 },
     timeoutSeconds: 300,
+  }),
+  /** Guaranteed retry of a Mall cashback (main cash) debit that failed after the discount was given. */
+  "mall.cashback.debit": defineJob({
+    schema: MallCashbackDebitPayload,
+    retry: { limit: 12, delaySeconds: 15, backoff: true, maxDelaySeconds: 3600 },
+    timeoutSeconds: 120,
   }),
 });
 

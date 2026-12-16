@@ -2,7 +2,9 @@ import "dotenv/config";
 import app from "./app";
 import { config } from "./config/env";
 import { initOrderSLACron } from "./cron/order-sla.cron";
-import { initReturnSLACron } from "./cron/return-sla.cron";
+import { initReturnSellerSlaCron } from "./cron/return-seller-sla.cron";
+import { initReferralCron } from "./cron/referral.cron";
+import { initPaymentHardeningCron } from "./cron/paymentHardening.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
 import { HubbleRestClient } from "./services/hubble-rest.service";
@@ -27,8 +29,10 @@ const server = app.listen(port, "0.0.0.0", () => {
 
   // Start background cron jobs
   initSettlementCron();
-  initReturnSLACron();
+  initReturnSellerSlaCron();
   initOrderSLACron();
+  initReferralCron();
+  initPaymentHardeningCron();
 
   // Start async job queue + workers (pg-boss)
   RewardsConfigService.init().catch((err) => console.error("❌ [rewards-config] init failed:", err));

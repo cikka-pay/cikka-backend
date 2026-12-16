@@ -1,6 +1,14 @@
 import crypto from "crypto";
-import { redeemMallCashback } from "../services/mallCashback.service";
-import { awardReferralBonusIfEligible } from "../services/referral.service";
+import {
+  assertPaidCoversQuote,
+  attachReservationToRazorpayOrder,
+  captureMallCashbackReservation,
+  reserveMallCashback,
+  restoreMallCashbackForRazorpayOrder,
+  restoreMallCashbackReservation,
+  UnderpaidError,
+} from "../services/mallCashback.service";
+import { onMallOrdersPaid } from "../services/referral.service";
 import { Request, Response } from "express";
 import { config } from "../config/env";
 import { orderSlaService } from "../services/order-sla.service";
@@ -16,6 +24,7 @@ import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown, DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
+import { quoteSellerShipment } from "../services/shippingQuote.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
 /**
@@ -37,13 +46,11 @@ export const getPaymentConfig = asyncHandler(async (_req: Request, res: Response
  * Create a new Razorpay order for Cikka Mall purchases.
  */
 export const createOrder = asyncHandler(async (req: Request, res: Response) => {
-  const { amount, currency, receipt, notes } = req.body;
+  const { amount: clientAmount, currency, receipt, notes } = req.body;
+  const cartItems = req.body.items || req.body.cartItems;
 
-  if (amount === undefined || amount === null || isNaN(Number(amount))) {
-    res.status(400).json({
-      success: false,
-      error: "Amount in paise is required and must be a valid number",
-    });
+  if (!Array.isArray(cartItems) || cartItems.length === 0) {
+    res.status(400).json({ success: false, error: "items are required: the payable amount is computed on the server" });
     return;
   }
 
@@ -58,12 +65,31 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     return;
   }
 
-  const result = await razorpayService.createOrder({
-    amount: Number(amount),
-    currency,
-    receipt,
-    notes,
-  });
+  // Server-authoritative amount: items at DB prices (variant price) + fee - cashback actually reserved.
+  const wantCashback = req.body.use_cashback === true || req.body.use_cashback === "true";
+  const quote = await reserveMallCashback({ userId: req.user?.id || "", items: cartItems, wantCashback: wantCashback && !!req.user?.id });
+  if (quote.totalPaise <= 0) {
+    if (quote.reservationId) await restoreMallCashbackReservation(quote.reservationId).catch(() => {});
+    res.status(400).json({ success: false, error: "Could not price the cart" });
+    return;
+  }
+  if (clientAmount !== undefined && Number(clientAmount) !== quote.totalPaise) {
+    console.warn(`[Payment] client amount ${clientAmount} ignored; server total ${quote.totalPaise}`);
+  }
+
+  let result: any;
+  try {
+    result = await razorpayService.createOrder({
+      amount: quote.totalPaise,
+      currency,
+      receipt,
+      notes,
+    });
+    if (quote.reservationId) await attachReservationToRazorpayOrder(quote.reservationId, result.id || result.order_id || result.razorpay_order_id);
+  } catch (e) {
+    if (quote.reservationId) await restoreMallCashbackReservation(quote.reservationId).catch((err) => console.error(`[MallCashback][ALERT] restore after Razorpay failure failed: ${err?.message}`));
+    throw e;
+  }
 
   // Ensure a real Razorpay Customer ID (cust_...) for RBI Card Tokenisation
   let customerId: string | null = null;
@@ -97,6 +123,17 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     customer_id: customerId,
     ...result,
   });
+});
+
+/** POST /api/payment/cancel-order  { razorpay_order_id } : buyer abandoned/failed payment, restore reserved cashback. */
+export const cancelPaymentIntent = asyncHandler(async (req: Request, res: Response) => {
+  const rzp = String(req.body?.razorpay_order_id || "");
+  if (!req.user?.id || !rzp) {
+    res.status(400).json({ success: false, error: "razorpay_order_id required (signed in)" });
+    return;
+  }
+  const restoredPaise = await restoreMallCashbackForRazorpayOrder(rzp, req.user.id);
+  res.json({ success: true, restoredPaise });
 });
 
 /**
@@ -249,6 +286,23 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   }
   const authoritativeAmount = paidAmountPaise ?? amount; // body amount only in non-prod dev mocks
 
+  let reservationId: string | null = null;
+  try {
+    ({ reservationId } = await assertPaidCoversQuote({
+      razorpayOrderId: razorpay_order_id,
+      userId: req.user?.id,
+      items: req.body.items || req.body.cartItems,
+      paidAmountPaise,
+    }));
+  } catch (e: any) {
+    if (e instanceof UnderpaidError) {
+      console.error(`[Payment][ALERT] underpaid verify order=${razorpay_order_id} expected=${e.expectedPaise} paid=${e.paidPaise}`);
+      res.status(400).json({ success: false, verified: false, code: "UNDERPAID", error: "Paid amount is below the order total" });
+      return;
+    }
+    throw e;
+  }
+
   const processedOrders = await executeOrderFulfillmentPipeline({
     userId: req.user?.id,
     razorpay_order_id,
@@ -269,13 +323,7 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   });
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
-  const { cashbackUsed } = await redeemMallCashback({
-    userId: req.user?.id,
-    useCashback: req.body.use_cashback === true || req.body.use_cashback === "true",
-    items: req.body.items || req.body.cartItems,
-    paidAmountPaise,
-    processedOrders,
-  });
+  const { cashbackUsed } = await captureMallCashbackReservation(reservationId, processedOrders);
 
   // Calculate earned Rewards for Cikka Mall Purchase (Cashback & CI Points) from the paid amount
   const totalRupees = paidAmountPaise !== undefined
@@ -316,10 +364,10 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
 
-  // Referral: a referred friend's first paid Mall order also counts as their "first payment"
-  // (same once-only guard as BBPS bill pay).
+  // Referral: a referred friend's first real-money Mall order creates the referrer's HELD reward
+  // (C-Cart / points orders excluded; released after delivery + return window by the referral cron).
   if (req.user?.id && processedOrders.length > 0) {
-    await awardReferralBonusIfEligible(req.user.id).catch(() => {});
+    await onMallOrdersPaid(req.user.id, processedOrders.map((p: any) => p.order_id).filter(Boolean));
   }
 
   // Sync any newly tokenised Razorpay card (token_...) if customer_id + save: 1 was used
@@ -580,6 +628,14 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     const itemOrderId =
       sellerGroups.length > 1 ? `${razorpay_order_id}-${itemIdx}` : razorpay_order_id;
 
+    // Actual Shipway courier charge for this seller's shipment (weight × route); booked at Pack.
+    const shipQuote = await quoteSellerShipment({
+      sellerId: seller.id,
+      toPincode: String(destPincode || ""),
+      items: group.map((r) => ({ productId: r.productId, qty: Math.max(1, Number(r.item.qty) || 1) })),
+    });
+    const orderCourier = shipQuote.courierName || itemCarrier;
+
     try {
       const normalizedPhone = customer_phone
         ? String(customer_phone).replace(/\D/g, "").slice(-10) || String(customer_phone).trim()
@@ -613,7 +669,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           totalAmount: Number(itemPrice),
           status: OrderStatus.PENDING,
           trackingNumber: null,
-          courier: itemCarrier,
+          courier: orderCourier,
           items: {
             create: group.map((r) => ({
               productId: r.productId,
@@ -631,9 +687,10 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
       // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) 
       const profile = await getSellerSettlementProfile(seller.id, category);
+      // ₹15 + GST seller fee: once per seller per cart (this order holds all of the seller's items).
       const breakdown = calculateSettlementBreakdown(
         itemPrice,
-        profile.customConfig,
+        { ...profile.customConfig, shippingFee: shipQuote.charge },
         1,
         {
           // ₹11.79 buyer platform fee: once per cart, carried by the first seller order only.
@@ -678,6 +735,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             sellerAccountId: rzpAccountId,
             amountInPaise: netPaise,
             holdDays: profile.holdDays,
+            holdUntilDelivered: true,
             notes: {
               orderNumber: itemOrderId,
               sellerId: seller.id,
@@ -695,8 +753,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       }
 
       // 7. Write complete deterministic Settlement record
-      const holdUntil =
-        transferResult?.holdUntil || new Date(Date.now() + profile.holdDays * 86400000);
+      // T+${holdDays} starts at delivery (orderStatusMachine.startDeliveryHold); no release date until then.
+      const holdUntil: Date | null = null;
 
       const settlement = await prisma.settlement.create({
         data: {
@@ -734,7 +792,11 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           razorpayPaymentId: razorpay_payment_id,
           holdUntil,
           payoutDate: holdUntil,
-          ledgerBreakdown: breakdown as any,
+          ledgerBreakdown: {
+            ...breakdown,
+            holdDays: profile.holdDays,
+            shippingQuote: { source: shipQuote.source, courier: shipQuote.courierName, weightKg: shipQuote.weightKg },
+          } as any,
         } as any,
       });
 
@@ -744,12 +806,12 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         data: {
           sellerId: seller.id,
           type: NotificationType.SETTLEMENT,
-          title: `T+${profile.holdDays} Payout Scheduled: ₹${netSellerPayout.toFixed(2)}`,
-          body: `Net settlement transferred to your Razorpay Linked Account on T+${profile.holdDays} hold. Auto-release scheduled for ${holdUntil.toLocaleDateString("en-IN")}.`,
+          title: `Payout on hold: ₹${netSellerPayout.toFixed(2)}`,
+          body: `Net settlement for #${itemOrderId} is on hold. It releases ${profile.holdDays} days after the order is delivered.`,
           metadata: {
             orderNumber: itemOrderId,
             transferId: transferResult?.transferId,
-            holdUntil: holdUntil.toISOString(),
+            holdDays: profile.holdDays,
           },
         },
       }).catch(() => { });
@@ -758,6 +820,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       void notifySellerNewOrder(createdOrder.id);
 
       processedOrders.push({
+        order_id: createdOrder.id,
         order_number: itemOrderId,
         awb: null,
         courier: itemCarrier,
@@ -996,6 +1059,22 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     paidAmountPaise = serverPaise;
   }
 
+  let reservationId: string | null = null;
+  try {
+    ({ reservationId } = await assertPaidCoversQuote({
+      razorpayOrderId: order_id,
+      userId: req.user?.id,
+      items: items || req.body.cartItems,
+      paidAmountPaise,
+    }));
+  } catch (e: any) {
+    if (e instanceof UnderpaidError) {
+      res.status(400).json({ success: false, verified: false, code: "UNDERPAID", error: "Paid amount is below the order total" });
+      return;
+    }
+    throw e;
+  }
+
   // Generate authentic signature for order-payment confirmation
   const signature = razorpayService.generatePaymentSignature(order_id, payment_id);
 
@@ -1020,13 +1099,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
   void amount; // client amount is never used
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
-  const { cashbackUsed } = await redeemMallCashback({
-    userId: req.user?.id,
-    useCashback: req.body.use_cashback === true || req.body.use_cashback === "true",
-    items: items || req.body.cartItems,
-    paidAmountPaise,
-    processedOrders,
-  });
+  const { cashbackUsed } = await captureMallCashbackReservation(reservationId, processedOrders);
 
   const totalRupees = paidAmountPaise !== undefined
     ? paidAmountPaise / 100

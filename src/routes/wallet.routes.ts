@@ -21,7 +21,9 @@ router.get("/ledger", getWalletLedger);
 // choose how many points/cash it is credited. Credits come only from server-side events
 // (Setu BBPS webhook, verified Razorpay purchases via the reward.credit job).
 
-// POST /api/wallet/withdraw      — withdraw cashback or CI points atomically
+// POST /api/wallet/withdraw-to-main — Rewards Wallet -> Main Account (CI points or cashback), atomic.
+// /withdraw is a kept alias for older app builds.
+router.post("/withdraw-to-main", withdrawFunds);
 router.post("/withdraw", withdrawFunds);
 
 export default router;

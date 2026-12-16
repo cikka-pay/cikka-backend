@@ -50,7 +50,10 @@ export const userVerifyOtp = asyncHandler(async (req: Request, res: Response) =>
   const { phone: phoneRaw, otp, referralCode } = req.body;
 
   try {
-    const result = await verifyUserOtpService(phoneRaw, otp, referralCode);
+    const result = await verifyUserOtpService(phoneRaw, otp, referralCode, {
+      deviceId: String(req.headers["x-device-id"] || "").trim().slice(0, 128) || null,
+      ip: req.ip || null,
+    });
     res.status(200).json({
       message: "Mobile App login successful",
       token: result.token,

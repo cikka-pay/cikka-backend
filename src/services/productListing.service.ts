@@ -79,7 +79,6 @@ export const REVIEWED_FIELDS = [
   "videoUrl",
   "weightGrams",
   "returnPolicy",
-  "sellerTier",
   "pickupAddress",
 ] as const;
 
@@ -91,11 +90,8 @@ export function pickSellerProductFields(body: Record<string, any>): Record<strin
     if (!isReturnPolicy(body.returnPolicy)) throw new Error("Choose a valid return / exchange policy");
     out.returnPolicy = body.returnPolicy;
   }
-  if (body.sellerTier !== undefined) {
-    if (!isSellerTier(body.sellerTier)) throw new Error("Choose a valid seller tier");
-    out.sellerTier = body.sellerTier;
-    out.commissionRate = SELLER_TIERS[body.sellerTier as SellerTier].commissionRate;
-  }
+  // Normal / Special is the SELLER's tier (applies to all their products), set by admin on the seller.
+  // A per-product tier sent by the client is ignored.
   if (body.pickupAddress !== undefined) {
     out.pickupAddress = parsePickupAddress(body.pickupAddress);
   }

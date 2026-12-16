@@ -17,7 +17,10 @@ import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { restoreMallCashbackForOrder } from "../services/mallCashback.service";
 import { paymentOrderIdOf, reverseMallPurchaseRewards } from "../services/orderRewardsReversal.service";
 import { DEFAULT_SETTLEMENT_CONFIG } from "../services/settlementCalculator.service";
+import { settleOrderCancellation, settleRtoReversal, markRtoReversalPending, restockOrderItems, isRewardsStoreOrder, CART_PLATFORM_FEE_TOTAL, isWholeCartCancelled } from "../services/orderSettlement.service";
 import { canTransition, startDeliveryHold } from "../services/orderStatusMachine";
+import { buildItemFlags, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
+import { availableReturnQty } from "../services/returnMath";
 import { applySellerStrike } from "../services/sellerOrderOps.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
@@ -288,6 +291,28 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     return;
   }
 
+  // RETURNED: only an RTO (courier returned a SHIPPED parcel) can be set by the seller, and it runs the full money path
+  // (restock + refund + reward reversal + transfer reversal). Delivered orders go through the customer return flow.
+  if (status === OrderStatus.RETURNED && order.status !== OrderStatus.RETURNED) {
+    if (order.status !== OrderStatus.SHIPPED) {
+      res.status(400).json({ success: false, code: "USE_RETURNS_FLOW", error: "Delivered orders are returned through the customer return request flow." });
+      return;
+    }
+    const moved = await prisma.order.updateMany({ where: { id: order.id, status: OrderStatus.SHIPPED }, data: { status: OrderStatus.RETURNED } });
+    if (moved.count === 1) {
+      try {
+        await restockOrderItems(order.id);
+        await settleRtoReversal(order);
+      } catch (e: any) {
+        console.error(`[updateOrderStatus RTO][ALERT] #${order.orderNumber}: ${e.message}. Flagged for retry sweep.`);
+        await markRtoReversalPending(order).catch(() => {});
+      }
+    }
+    const done = await prisma.order.findUnique({ where: { id: order.id } });
+    res.json({ ...done, labelUrl: null });
+    return;
+  }
+
   let assignedAwb = trackingNumber || order.trackingNumber;
   let assignedCourier = courier || order.courier;
   let assignedShipwayOrderId = order.shipwayOrderId;
@@ -480,9 +505,13 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
               sku: true,
               category: true,
               brandName: true,
+              returnPolicy: true,
             },
           },
         },
+      },
+      returns: {
+        select: { orderItemId: true, productId: true, quantity: true, status: true, isExchange: true, settledAt: true },
       },
       seller: {
         select: {
@@ -492,6 +521,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
     },
   });
 
+  const flagNow = new Date();
   const formattedOrders = orders.map((o) => {
     const isPending = o.status === OrderStatus.PENDING;
     const isPacked = o.status === OrderStatus.PACKED;
@@ -532,6 +562,14 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       },
     ];
 
+    const itemFlags = o.items.map((it) => {
+      const openQty = (o.returns || [])
+        .filter((r) => !r.isExchange && r.status === "REQUESTED" && (r.orderItemId ? r.orderItemId === it.id : r.productId === it.productId))
+        .reduce((n, r) => n + (r.quantity || 1), 0);
+      const flags = buildItemFlags(o as any, { quantity: it.quantity, returnedQty: it.returnedQty, openQty, product: it.product as any }, flagNow);
+      return { it, flags, returnedQty: it.returnedQty, returnableQty: availableReturnQty(it, openQty), openReturn: openQty > 0 };
+    });
+
     const firstItem = o.items[0];
     const rawImages = firstItem?.product?.imageUrls;
     let resolvedImage = "";
@@ -561,7 +599,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
       date: new Date(o.createdAt).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
       status: o.status,
-      statusText: o.status === OrderStatus.DELIVERED ? "Delivered" : o.status === OrderStatus.SHIPPED ? "In Transit" : o.status === OrderStatus.PACKED ? "Packed" : o.status === OrderStatus.CANCELLED ? "Cancelled" : "Confirmed",
+      statusText: o.status === OrderStatus.DELIVERED ? "Delivered" : o.status === OrderStatus.RETURNED ? "Returned" : o.status === OrderStatus.SHIPPED ? "In Transit" : o.status === OrderStatus.PACKED ? "Packed" : o.status === OrderStatus.CANCELLED ? "Cancelled" : "Confirmed",
       statusSubtext: o.status === OrderStatus.DELIVERED
         ? `Delivered on ${o.deliveredAt ? new Date(o.deliveredAt).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "recent"}`
         : o.trackingNumber
@@ -573,14 +611,34 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       shipwayShipmentId: o.shipwayShipmentId || null,
       shippingLabelUrl: o.shippingLabelUrl || null,
       trackingHistory,
-      items: o.items.map((it) => ({
+      items: itemFlags.map(({ it, flags, returnedQty, returnableQty, openReturn }) => ({
         id: it.id,
         productId: it.productId,
+        variantId: it.variantId ?? null,
         name: it.product?.name || "Product",
         quantity: it.quantity,
         unitPrice: Number(it.unitPrice),
+        returnedQty,
+        returnableQty,
+        hasActiveReturn: openReturn,
+        canReturn: flags.canReturn,
+        canExchange: flags.canExchange,
+        returnWindowEnded: flags.returnWindowEnded,
+        returnWindowEndsAt: flags.returnWindowEndsAt,
+        returnPolicy: flags.returnPolicy,
+        returnBlockedCode: flags.returnCode,
+        exchangeBlockedCode: flags.exchangeCode,
+        rewardWithdrawn: Boolean(o.rewardLockedAt),
       })),
       canCancel: (isPending || isPacked) && !o.rewardLockedAt,
+      canReturn: itemFlags.some((x) => x.flags.canReturn),
+      canExchange: itemFlags.some((x) => x.flags.canExchange),
+      returnWindowEnded: itemFlags.length > 0 && itemFlags.every((x) => x.flags.returnWindowEnded) && (isDelivered || o.status === OrderStatus.RETURNED),
+      returnWindowEndsAt: itemFlags.map((x) => x.flags.returnWindowEndsAt).filter(Boolean).sort().pop() ?? null,
+      returnPolicy: Array.from(new Set(itemFlags.map((x) => x.flags.returnPolicy))).join(", "),
+      exchangesUsed: o.exchangeCount,
+      exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - o.exchangeCount),
+      returnedSummary: { returnedQty: itemFlags.reduce((n, x) => n + x.returnedQty, 0), totalQty: o.items.reduce((n, i) => n + i.quantity, 0) },
       // Return & cancellation locked after an early CI Points redemption (server-side record).
       rewardWithdrawn: Boolean(o.rewardLockedAt),
       // Address can change only before the seller packs (no AWB yet). Server re-checks the whole checkout.
@@ -609,21 +667,6 @@ export async function cancelInShipwayIfBooked(order: { orderNumber: string; stat
   return shipwayService.cancelOrder({ orderNumber: order.orderNumber, awb: order.trackingNumber });
 }
 
-/** Buyer platform fee charged once per cart: ₹9.99 + 18% GST. */
-const CART_PLATFORM_FEE_TOTAL = Math.round(
-  DEFAULT_SETTLEMENT_CONFIG.customerPlatformFee * (1 + DEFAULT_SETTLEMENT_CONFIG.gstRate / 100) * 100
-) / 100;
-
-/** True when every seller order created by this cart's payment is cancelled. */
-async function isWholeCartCancelled(orderNumber: string): Promise<boolean> {
-  const rzpOrderId = paymentOrderIdOf(orderNumber);
-  const siblings = await prisma.order.findMany({
-    where: { OR: [{ orderNumber: rzpOrderId }, { orderNumber: { startsWith: `${rzpOrderId}-` } }] },
-    select: { status: true },
-  });
-  return siblings.length > 0 && siblings.every((o) => o.status === OrderStatus.CANCELLED);
-}
-
 /** Statuses from which a buyer may still cancel: the parcel has not left the seller yet. */
 const CANCELLABLE_STATUSES: OrderStatus[] = [OrderStatus.PENDING, OrderStatus.PACKED];
 
@@ -635,108 +678,7 @@ const CANCEL_REASONS: Record<string, string> = {
   offer: "Found better privilege / redemption offer",
 };
 
-const isRewardsStoreOrder = (order: { orderNumber: string; customerName: string | null }) =>
-  order.orderNumber.startsWith("ORD-RW-") || Boolean(order.customerName && order.customerName.includes("RDM-"));
-
-/**
- * Runs every refund side-effect of a cancellation. Each step is idempotent, so a retry after a
- * partial failure (the order is already CANCELLED) completes the remaining steps without paying twice.
- *  1. CI Points burned at checkout  -> back to the user's Rewards Wallet (UserWallet.ciPoints)
- *  2. Cashback used as a discount     -> back to the Rewards Wallet (cashback is never paid out)
- *  3. Cash actually paid via Razorpay -> refunded to the original payment method
- *  4. Seller's on-hold Route transfer -> reversed
- * (Stock is restored once, at the status transition, in cancelUserOrder.)
- */
-export async function settleOrderCancellation(order: any, reasonLabel: string) {
-  const settlement = await prisma.settlement.findFirst({
-    where: {
-      OR: [
-        { orderId: order.id },
-        { orderNumber: order.orderNumber },
-        // Rewards Store orders store the order number inside the breakdown
-        { ledgerBreakdown: { path: ["orderId"], equals: order.orderNumber } },
-      ],
-    },
-    orderBy: { createdAt: "desc" },
-  });
-  const ledger: any = (settlement?.ledgerBreakdown as any) || {};
-
-  // 1. Points -> Rewards Wallet. Use the exact points burned at checkout; fall back to the
-  //    product value at the fixed 6 CI Points = ₹1 rate (never the raw rupee amount).
-  let pointsRestored = 0;
-  if (order.userId && isRewardsStoreOrder(order)) {
-    const burned = Number(ledger.pointsBurned);
-    pointsRestored =
-      Number.isFinite(burned) && burned > 0
-        ? Math.round(burned)
-        : Math.round(Number(order.totalAmount) * RewardsCalcService.CI_POINTS_PER_RUPEE);
-    if (pointsRestored > 0) {
-      await walletService.creditPoints(order.userId, pointsRestored, WalletTxType.EARN_ADMIN, {
-        description: `Order #${order.orderNumber} cancelled • CI Points restored to Rewards Wallet`,
-        idempotencyKey: `ORDER_CANCEL_REFUND:${order.id}`,
-        orderId: order.id,
-      });
-    }
-  }
-
-  // 2. Cashback used on this order -> back to the Rewards Wallet
-  const cashbackRestored = await restoreMallCashbackForOrder(order);
-
-  // 2b. Rewards this purchase EARNED (CI Points, cashback, boost) -> taken back
-  const rewardsReversed = await reverseMallPurchaseRewards(order);
-
-  // 3. Cash actually paid -> original payment method.
-  //    Rewards Store: only the fee was paid in cash. Mall: the order total minus the cashback discount.
-  let cashRefunded = 0;
-  let cashRefundId: string | undefined = ledger.cancelRefundId;
-  //    Mall: this order's items (minus cashback used) + the ₹11.79 platform fee ONLY when this
-  //    cancellation leaves the whole cart cancelled (the fee is charged once per cart).
-  let feePaid: number;
-  if (ledger.customerFeePaid !== undefined) {
-    feePaid = Number(ledger.customerFeePaid);
-  } else {
-    const itemsValue = Number(settlement?.grossSales ?? 0);
-    const cartFullyCancelled = await isWholeCartCancelled(order.orderNumber);
-    const cartFee = cartFullyCancelled ? CART_PLATFORM_FEE_TOTAL : 0;
-    feePaid = Math.max(0, Math.round((itemsValue - cashbackRestored + cartFee) * 100) / 100);
-  }
-  if (settlement?.razorpayPaymentId && feePaid > 0 && !cashRefundId) {
-    const refund = await razorpayService.refundPayment(settlement.razorpayPaymentId, Math.round(feePaid * 100), {
-      orderNumber: order.orderNumber,
-      reason: "Order cancelled before dispatch",
-    });
-    if (!refund.success) throw new Error(`Fee refund failed: ${refund.error}`);
-    cashRefundId = refund.refundId;
-    cashRefunded = feePaid;
-  } else if (cashRefundId) {
-    cashRefunded = feePaid;
-  }
-
-  // 4. Reverse the seller's held payout
-  let transferReversed = settlement?.transferStatus === "REVERSED";
-  if (settlement?.razorpayTransferId && !transferReversed && settlement.transferStatus === "ON_HOLD") {
-    const rev = await razorpayRouteService.reverseTransfer(
-      settlement.razorpayTransferId,
-      undefined,
-      `Order #${order.orderNumber} cancelled by buyer before dispatch`
-    );
-    if (!rev.success) throw new Error(`Seller transfer reversal failed: ${rev.error}`);
-    transferReversed = true;
-  }
-
-  if (settlement) {
-    await prisma.settlement.update({
-      where: { id: settlement.id },
-      data: {
-        ...(transferReversed ? { transferStatus: "REVERSED" } : {}),
-        failureReason: `Order cancelled by buyer before dispatch (${reasonLabel})`,
-        ledgerBreakdown: { ...ledger, cancelRefundId: cashRefundId ?? null, cancelledAt: new Date().toISOString() },
-      },
-    });
-  }
-
-  return { pointsRestored, cashbackRestored, cashRefunded, cashRefundId, transferReversed, rewardsReversed };
-}
+export { settleOrderCancellation };
 
 /**
  * A seller cancels an order (dashboard or WhatsApp). Same money path as a buyer cancellation:
@@ -856,11 +798,17 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
     }
 
     // Atomic transition: a concurrent dispatch or double-tap can't both win.
+    // rewardLockedAt: null closes the race with a concurrent withdrawal that locks the order (flag 74).
     const { count } = await prisma.order.updateMany({
-      where: { id: order.id, status: { in: CANCELLABLE_STATUSES } },
+      where: { id: order.id, status: { in: CANCELLABLE_STATUSES }, rewardLockedAt: null },
       data: { status: OrderStatus.CANCELLED },
     });
     if (count === 0) {
+      const now = await prisma.order.findUnique({ where: { id: order.id }, select: { rewardLockedAt: true } });
+      if (now?.rewardLockedAt) {
+        res.status(403).json({ success: false, ...REWARD_LOCKED_ERROR });
+        return;
+      }
       res.status(409).json({ success: false, error: "Order status just changed (it may have been dispatched). Please refresh and try again." });
       return;
     }

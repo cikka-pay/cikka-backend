@@ -13,6 +13,8 @@ import { prisma } from "../config/prisma";
 import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
 import { canTransition, startDeliveryHold } from "../services/orderStatusMachine";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
+import { getReturnWindowDays } from "../services/orderRewardLock.service";
+import { restockOrderItems, settleRtoReversal, settleOrderCancellation, markRtoReversalPending, finalizeReturnRefund } from "../services/orderSettlement.service";
 
 /**
  * Maps Shipway Status Codes to Cikka Prisma OrderStatus Enum
@@ -858,6 +860,29 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
               metadata: { returnId: ret.id, orderId: ret.order.id, shipwayStatus: current_status, awbno },
             },
           }).catch(() => {});
+          // Reverse shipment received by the seller: settle the refund now (settle-on-pickup, flag 13). Idempotent;
+          // a failure is logged and the seller's REFUNDED action / the next webhook retries it.
+          const reverseCode = String(current_status || "").toUpperCase();
+          const received = ["DEL", "RDEL", "RCLO"].includes(reverseCode);
+          if (received && !ret.isExchange && (ret.status === "APPROVED" || (ret.status === "REFUNDED" && !ret.settledAt))) {
+            try {
+              const out = await finalizeReturnRefund(ret.id, `Return #${ret.id} received`);
+              const buyer = await prisma.order.findUnique({ where: { id: ret.order.id }, select: { userId: true, orderNumber: true } });
+              if (buyer?.userId && !out.alreadyReversed) {
+                await createUserNotificationSafely({
+                  userId: buyer.userId,
+                  category: "orders",
+                  title: `Refund Processed · #${buyer.orderNumber}`,
+                  body: `We received your returned item. ₹${out.cashRefunded.toLocaleString("en-IN")} is on its way to your original payment method.`,
+                  screen: "orders",
+                  params: { highlightOrderId: ret.order.id, orderNumber: buyer.orderNumber },
+                  actionLabel: "Track Order",
+                }).catch(() => null);
+              }
+            } catch (settleErr: any) {
+              console.error(`[Shipway Return][ALERT] refund settlement failed for return ${ret.id} (#${ret.order.orderNumber}): ${settleErr.message}`);
+            }
+          }
           processedOrders.push(String(order_id));
         }
         continue;
@@ -907,8 +932,10 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
         const isDelivered = mappedStatus === OrderStatus.DELIVERED && statusChanged;
         const deliveredAt = isDelivered ? (dbOrder.deliveredAt || new Date()) : undefined;
 
-        await prisma.order.update({
-          where: { id: dbOrder.id },
+        const isRto = statusChanged && mappedStatus === OrderStatus.RETURNED && dbOrder.status === OrderStatus.SHIPPED;
+        // Conditional on the status we read, so a concurrent duplicate webhook can't run the RTO path twice.
+        const upd = await prisma.order.updateMany({
+          where: { id: dbOrder.id, status: dbOrder.status },
           data: {
             ...(statusChanged && { status: mappedStatus! }),
             ...(awbno && { trackingNumber: awbno }),
@@ -916,9 +943,38 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
             ...(deliveredAt && { deliveredAt }),
           },
         });
+        if (upd.count === 0) {
+          processedOrders.push(dbOrder.orderNumber);
+          continue;
+        }
+
+        // RTO (failed delivery, courier returned the parcel): full reverse path, idempotent per order.
+        if (isRto) {
+          try {
+            await restockOrderItems(dbOrder.id);
+            await settleRtoReversal(dbOrder);
+          } catch (rtoErr: any) {
+            console.error(`[Shipway RTO][ALERT] reversal failed for #${dbOrder.orderNumber}: ${rtoErr.message}. Flagged for retry sweep.`);
+            await markRtoReversalPending(dbOrder).catch(() => {});
+          }
+        }
+
+        // CAN / PCAN (cancelled in Shipway): same money path as a buyer / seller cancel. The conditional status update above
+        // is the guard, so restock + refund run once; a failure is flagged for the retry sweep (settlement is idempotent).
+        if (statusChanged && mappedStatus === OrderStatus.CANCELLED) {
+          try {
+            await restockOrderItems(dbOrder.id);
+            await settleOrderCancellation(dbOrder, `Cancelled via Shipway (${current_status})`);
+          } catch (cancelErr: any) {
+            console.error(`[Shipway Cancel][ALERT] refund failed for #${dbOrder.orderNumber}: ${cancelErr.message}. Flagged for retry sweep.`);
+            await markRtoReversalPending(dbOrder, "CANCEL").catch(() => {});
+          }
+        }
 
         // Delivered: start the T+7 hold for THIS order's settlement only.
         if (isDelivered && deliveredAt) {
+          const withPolicy = await prisma.order.findUnique({ where: { id: dbOrder.id }, select: { items: { select: { product: { select: { returnPolicy: true } } } } } }).catch(() => null);
+          const returnWindowDays = getReturnWindowDays(withPolicy);
           const holdUntil = await startDeliveryHold(dbOrder, deliveredAt);
 
           await prisma.notification.create({
@@ -926,7 +982,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
               sellerId: dbOrder.sellerId,
               type: NotificationType.SETTLEMENT,
               title: `Order Delivered: #${dbOrder.orderNumber}`,
-              body: `Package delivered to customer on ${deliveredAt.toLocaleDateString("en-IN")}. Strict T+7 return window countdown started. Expected auto-settlement on ${holdUntil.toLocaleDateString("en-IN")}.`,
+              body: `Package delivered to customer on ${deliveredAt.toLocaleDateString("en-IN")}. ${returnWindowDays}-day return window countdown started (per product policy). Expected auto-settlement on ${holdUntil.toLocaleDateString("en-IN")}.`,
               metadata: {
                 orderId: dbOrder.id,
                 orderNumber: dbOrder.orderNumber,

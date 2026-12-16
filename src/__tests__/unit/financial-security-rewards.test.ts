@@ -63,15 +63,13 @@ describe("Financial Ledger, Rewards & Security Guard Verification", () => {
       // Mock prisma transaction to simulate a wallet with 100 points
       const mockPrisma = vi.spyOn(prisma, "$transaction").mockImplementation(async (callback: any) => {
         const fakeTx = {
-          user: { upsert: vi.fn().mockResolvedValue({}) },
+          loyaltyLedger: { findUnique: vi.fn().mockResolvedValue(null) },
+          user: { findUnique: vi.fn().mockResolvedValue({ id: "usr-low-bal" }) },
           userWallet: {
-            upsert: vi.fn().mockResolvedValue({
-              id: "w-1",
-              userId: "usr-low-bal",
-              ciPoints: 100,
-              cashPaise: 0,
-              version: 1,
-            }),
+            createMany: vi.fn().mockResolvedValue({ count: 0 }),
+            // conditional debit (balance >= n) matches nothing -> insufficient
+            updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+            findUnique: vi.fn().mockResolvedValue({ id: "w-1", userId: "usr-low-bal", ciPoints: 100, cashPaise: 0, mainCiPoints: 0, mainCashPaise: 0 }),
           },
         };
         return callback(fakeTx);
@@ -85,11 +83,14 @@ describe("Financial Ledger, Rewards & Security Guard Verification", () => {
     });
 
     it("should enforce idempotency and avoid duplicate credits when key already exists", async () => {
-      const mockFindUnique = vi.spyOn(prisma.loyaltyLedger, "findUnique").mockResolvedValue({
-        id: "led-existing",
-        balanceAfterPoints: 500,
-        balanceAfterPaise: 2000,
-      } as any);
+      const mockFindUnique = vi.spyOn(prisma, "$transaction").mockImplementation(async (callback: any) =>
+        callback({
+          loyaltyLedger: {
+            findUnique: vi.fn().mockResolvedValue({ id: "led-existing", balanceAfterPoints: 500, balanceAfterPaise: 2000 }),
+          },
+          userWallet: { findUnique: vi.fn().mockResolvedValue({ id: "w-1", ciPoints: 500, cashPaise: 2000, mainCiPoints: 0, mainCashPaise: 0 }) },
+        })
+      );
 
       const result = await walletService.applyEntry({
         userId: "usr-test-idem",

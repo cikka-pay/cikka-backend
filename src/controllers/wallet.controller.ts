@@ -6,7 +6,10 @@
  */
 
 import { Request, Response } from "express";
-import { lockProtectedOrdersAfterRedemption } from "../services/orderRewardLock.service";
+import { getFreeWithdrawable } from "../services/orderRewardLock.service";
+import { InsufficientBalanceError } from "../services/wallet.service";
+import { RewardLockAckRequiredError, withdrawToMain } from "../services/mainAccount.service";
+import { randomUUID } from "crypto";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 import { walletService } from "../services/wallet.service";
@@ -38,11 +41,23 @@ export const getWalletBalance = asyncHandler(async (req: Request, res: Response)
     getHeldTotals(userId),
   ]);
   const appRatingClaimed = Boolean(ratingRewardEntry);
+  const freeWithdrawable = await getFreeWithdrawable(userId, balance);
 
   res.status(200).json({
     success: true,
     userId,
     app_rating_claimed: appRatingClaimed,
+    // Rewards Wallet: where earnings land. Holds are display-only.
+    wallet: {
+      ciPoints: balance.ciPoints,
+      cashPaise: balance.cashPaise,
+      heldPoints: held.heldPoints,
+      heldCashPaise: held.heldCashPaise,
+    },
+    // Main Account: the only spendable balances (Reward Store / C-Cart / Mall cashback discount).
+    main: { ciPoints: balance.mainCiPoints, cashPaise: balance.mainCashPaise },
+    // What can be withdrawn to Main without touching rewards of protected (in-transit / in-window) orders.
+    freeWithdrawable,
     balance: {
       ci_points: balance.ciPoints,
       cash_paise: balance.cashPaise,
@@ -61,6 +76,44 @@ export const getWalletBalance = asyncHandler(async (req: Request, res: Response)
   });
 });
 
+/** Ledger rows are CLEARED, except refund/reversal debits which are REVERSED. */
+export function ledgerStatus(txType: string): "CLEARED" | "REVERSED" {
+  return txType === "DEBIT_REFUND" || txType === "DEBIT_BBPS" ? "REVERSED" : "CLEARED";
+}
+
+/** Display-only pending Pay (BBPS) and referral holds: [{id,label,points,cash_paise,cash_rupees,status:"HOLD",source}]. */
+async function getPendingHolds(userId: string) {
+  const out: any[] = [];
+  try {
+    const pay = await prisma.rewardHold.findMany({
+      where: { userId, status: "HELD", expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    });
+    for (const h of pay) {
+      out.push({
+        id: h.id, source: h.source || "BBPS",
+        label: h.billerName ? `Bill payment: ${h.billerName}` : "Bill payment reward",
+        points: h.points, cash_paise: h.cashPaise, cash_rupees: h.cashPaise / 100, status: "HOLD", created_at: h.createdAt,
+      });
+    }
+    const refs = await prisma.referralReward.findMany({
+      where: { referrerId: userId, status: "PENDING_HOLD" },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    });
+    for (const r of refs) {
+      out.push({
+        id: r.id, source: "REFERRAL", label: "Referral reward (pending)",
+        points: r.points, cash_paise: 0, cash_rupees: 0, status: "HOLD", created_at: r.createdAt,
+      });
+    }
+  } catch (e: any) {
+    console.warn(`[Wallet] holds lookup failed: ${e?.message}`);
+  }
+  return out;
+}
+
 // ── GET /api/wallet/ledger ────────────────────────────────────────────────────
 /**
  * Paginated ledger history for the authenticated user.
@@ -77,6 +130,7 @@ export const getWalletLedger = asyncHandler(async (req: Request, res: Response) 
   const cursor = req.query.cursor as string | undefined;
 
   const { entries, nextCursor } = await walletService.getLedger(userId, limit, cursor);
+  const holds = cursor ? [] : await getPendingHolds(userId);
 
   res.status(200).json({
     success: true,
@@ -90,130 +144,35 @@ export const getWalletLedger = asyncHandler(async (req: Request, res: Response) 
       balance_after_points: e.balanceAfterPoints,
       balance_after_paise: e.balanceAfterPaise,
       balance_after_rupees: e.balanceAfterPaise / 100,
+      pool: e.pool,
       order_id: e.orderId,
       redemption_id: e.redemptionId,
       description: formatCustomerLedgerDescription(e.description, e.txType),
+      status: ledgerStatus(e.txType),
       expires_at: e.expiresAt,
       created_at: e.createdAt,
     })),
+    holds,
     next_cursor: nextCursor,
   });
 });
 
-// ── POST /api/wallet/earn-points ─────────────────────────────────────────────
+// ── POST /api/wallet/withdraw  (alias: /withdraw-to-main) ──────────────────────
 /**
- * Credit CI Points for an order or event.
- * Requires a server-verified source — callers should supply an orderId or
- * idempotency key so the same purchase cannot be credited twice.
- *
- * Body: { points, tx_type?, order_id?, description?, idempotency_key? }
+ * Move Rewards Wallet balance to the Main Account. See REWARDS_WALLET_CONTRACT.md.
+ * Body: { amount: int>0, currency: "POINTS" | "CASH" (paise), acknowledgeLock?: boolean, idempotencyKey?: string }
+ * Legacy body { type: "points"|"cashback", amount, idempotency_key } is still accepted.
  */
-// Zod v4 dropped nativeEnum — use z.enum with explicit string literals
-const EARN_TX_TYPES = [
-  "EARN_ORDER",
-  "EARN_SIGNUP",
-  "EARN_REFERRAL",
-  "EARN_CASHBACK",
-  "EARN_ADMIN",
-] as const;
-
-const EarnPointsSchema = z.object({
-  points: z.number().int().positive(),
-  tx_type: z.enum(EARN_TX_TYPES).optional().default("EARN_ORDER"),
-  order_id: z.string().optional(),
-  description: z.string().optional(),
-  idempotency_key: z.string().optional(),
-});
-
-export const earnPoints = asyncHandler(async (req: Request, res: Response) => {
-  const userId = req.user?.id;
-  if (!userId) {
-    res.status(401).json({ success: false, error: "Authentication required" });
-    return;
-  }
-
-  const parse = EarnPointsSchema.safeParse(req.body);
-  if (!parse.success) {
-    res.status(400).json({ success: false, error: parse.error.flatten() });
-    return;
-  }
-
-  const { points, tx_type, order_id, description, idempotency_key } = parse.data;
-
-  // Build idempotency key automatically if caller didn't supply one
-  const idem = idempotency_key ?? (order_id ? `${tx_type}:${order_id}` : undefined);
-
-  const result = await walletService.creditPoints(userId, points, tx_type as WalletTxType, {
-    orderId: order_id,
-    description,
-    idempotencyKey: idem,
-  });
-
-  res.status(200).json({
-    success: true,
-    duplicate: result.duplicate ?? false,
-    ledger_entry_id: result.ledgerEntryId,
-    balance_after_points: result.balanceAfterPoints,
-    balance_after_cash_rupees: result.balanceAfterPaise / 100,
-  });
-});
-
-// ── POST /api/wallet/earn-cashback ────────────────────────────────────────────
-/**
- * Credit ₹5 cashback (or any amount in paise) for an order.
- * Body: { amount_paise, order_id?, description?, idempotency_key? }
- */
-const EarnCashbackSchema = z.object({
-  amount_paise: z.number().int().positive(),
-  order_id: z.string().optional(),
-  description: z.string().optional(),
-  idempotency_key: z.string().optional(),
-});
-
-export const earnCashback = asyncHandler(async (req: Request, res: Response) => {
-  const userId = req.user?.id;
-  if (!userId) {
-    res.status(401).json({ success: false, error: "Authentication required" });
-    return;
-  }
-
-  const parse = EarnCashbackSchema.safeParse(req.body);
-  if (!parse.success) {
-    res.status(400).json({ success: false, error: parse.error.flatten() });
-    return;
-  }
-
-  const { amount_paise, order_id, description, idempotency_key } = parse.data;
-  const idem = idempotency_key ?? (order_id ? `EARN_CASHBACK:${order_id}` : undefined);
-
-  const result = await walletService.creditCash(userId, amount_paise, WalletTxType.EARN_CASHBACK, {
-    orderId: order_id,
-    description: description ?? `₹${(amount_paise / 100).toFixed(2)} cashback`,
-    idempotencyKey: idem,
-  });
-
-  res.status(200).json({
-    success: true,
-    duplicate: result.duplicate ?? false,
-    ledger_entry_id: result.ledgerEntryId,
-    balance_after_points: result.balanceAfterPoints,
-    balance_after_cash_rupees: result.balanceAfterPaise / 100,
-  });
-});
-
-// ── POST /api/wallet/withdraw ────────────────────────────────────────────────
-/**
- * Withdraw cashback or CI Points to Cikka Account.
- * Debits the authoritative server-side wallet balance atomically with double-entry.
- * Body: { type: "cashback" | "points", amount: number, description?: string }
- */
-const WithdrawSchema = z.object({
-  type: z.enum(["cashback", "points"]),
-  amount: z.number().positive(),
-  description: z.string().optional(),
-  // Required: a client-generated key (e.g. a UUID per withdrawal attempt) so retries never debit twice
-  idempotency_key: z.string().min(8).max(128),
-});
+const WithdrawSchema = z
+  .object({
+    amount: z.number().positive(),
+    currency: z.enum(["POINTS", "CASH"]).optional(),
+    type: z.enum(["points", "cashback"]).optional(),
+    acknowledgeLock: z.boolean().optional(),
+    idempotencyKey: z.string().min(8).max(128).optional(),
+    idempotency_key: z.string().min(8).max(128).optional(),
+  })
+  .refine((v) => v.currency || v.type, { message: "currency is required" });
 
 export const withdrawFunds = asyncHandler(async (req: Request, res: Response) => {
   const userId = req.user?.id;
@@ -221,70 +180,78 @@ export const withdrawFunds = asyncHandler(async (req: Request, res: Response) =>
     res.status(401).json({ success: false, error: "Authentication required" });
     return;
   }
-
-  const parse = WithdrawSchema.safeParse(req.body);
+  const parse = WithdrawSchema.safeParse({
+    ...req.body,
+    currency: typeof req.body?.currency === "string" ? req.body.currency.toUpperCase() : req.body?.currency,
+  });
   if (!parse.success) {
     const first = parse.error.issues[0];
     res.status(400).json({
       success: false,
-      error: first?.path?.[0] === "idempotency_key"
-        ? "Please update the app to withdraw."
-        : `Invalid withdrawal request${first?.message ? `: ${first.message}` : ""}`,
+      error: `Invalid withdrawal request${first?.message ? `: ${first.message}` : ""}`,
       details: parse.error.flatten(),
     });
     return;
   }
-
-  const { type, amount, description, idempotency_key } = parse.data;
-
-  // Cashback is not withdrawable as cash: it's used as a discount at Cikka Mall checkout.
-  if (type === "cashback") {
-    res.status(400).json({
-      success: false,
-      code: "CASHBACK_NOT_WITHDRAWABLE",
-      error: "Cashback can't be withdrawn as cash. Use it as a discount at checkout.",
-    });
-    return;
-  }
-
-  // Safeguard limits
-  if (type === "points" && amount > 100000) {
+  const v = parse.data;
+  const currency = v.currency ?? (v.type === "cashback" ? "CASH" : "POINTS");
+  if (currency === "POINTS" && v.amount > 100000) {
     res.status(400).json({ success: false, error: "Maximum single withdrawal limit for CI Points is 100,000 pts" });
     return;
   }
-
-  const idem = `WITHDRAW:${userId}:${idempotency_key}`;
+  // CASH is paise (integer). Legacy {type:"cashback"} may send rupees with decimals: convert to whole paise.
+  let amount = v.amount;
+  if (currency === "CASH" && !Number.isInteger(amount)) {
+    if (v.type === "cashback" && !v.currency) amount = Math.round(amount * 100);
+    else {
+      res.status(400).json({ success: false, error: "Invalid withdrawal request: CASH amount must be whole paise" });
+      return;
+    }
+  }
+  if (currency === "POINTS" && !Number.isInteger(amount)) {
+    res.status(400).json({ success: false, error: "Invalid withdrawal request: points must be a whole number" });
+    return;
+  }
+  if (amount < 1) {
+    res.status(400).json({ success: false, error: "Invalid withdrawal request: amount too small" });
+    return;
+  }
+  const idempotencyKey = v.idempotencyKey ?? v.idempotency_key ?? (req.get("Idempotency-Key") || randomUUID());
 
   try {
-      const points = Math.round(amount);
-      const result = await walletService.debitPoints(
-        userId,
-        points,
-        WalletTxType.REDEEM_REWARD,
-        {
-          idempotencyKey: idem,
-          description: formatCustomerLedgerDescription(description, WalletTxType.REDEEM_REWARD) || "CI Points Redemption",
-        }
-      );
-      // Early redemption locks Return & Cancellation on orders still in transit / return window
-      // (the Wallet's caution sheet warns about this before confirming). Never blocks the redemption.
-      const lockedOrders = await lockProtectedOrdersAfterRedemption(userId).catch((e) => {
-        console.warn(`[Withdraw] reward lock failed for ${userId}:`, e?.message || e);
-        return [] as string[];
-      });
-      res.status(200).json({
-        success: true,
-        type: "points",
-        locked_orders: lockedOrders,
-        withdrawn_points: points,
-        balance_after_points: result.balanceAfterPoints,
-        balance_after_cash_rupees: result.balanceAfterPaise / 100,
-      });
-  } catch (err: any) {
-    res.status(422).json({
-      success: false,
-      error: err.message || "Withdrawal failed",
+    const r = await withdrawToMain({
+      userId,
+      currency,
+      amount,
+      acknowledgeLock: v.acknowledgeLock === true,
+      idempotencyKey,
     });
+    res.status(200).json({
+      success: true,
+      duplicate: r.duplicate,
+      currency: r.currency,
+      amount: r.amount,
+      wallet: r.wallet,
+      main: r.main,
+      lockedOrders: r.lockedOrders,
+    });
+  } catch (err: any) {
+    if (err instanceof RewardLockAckRequiredError) {
+      res.status(409).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        affectedOrders: err.affectedOrders,
+        freeWithdrawable: err.freeWithdrawable,
+      });
+      return;
+    }
+    if (err instanceof InsufficientBalanceError) {
+      res.status(422).json({ success: false, code: err.code, error: err.message });
+      return;
+    }
+    console.error(`[Withdraw] failed for ${userId}:`, err?.message || err);
+    res.status(500).json({ success: false, error: "Withdrawal failed. Nothing was changed." });
   }
 });
 

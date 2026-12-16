@@ -3,6 +3,7 @@ import {
   getPaymentConfig,
   createOrder,
   verifyPayment,
+  cancelPaymentIntent,
   processCustomPayment,
   payWithCard,
   verifyCardOtp,
@@ -24,6 +25,7 @@ router.post("/create-order", createOrder);
 
 // Verify Razorpay payment signature
 router.post("/verify-payment", verifyPayment);
+router.post("/cancel-order", cancelPaymentIntent);
 
 // Dedicated Tokenized Card Checkout (Bank 3DS OTP Authentication)
 router.post("/pay-with-card", payWithCard);

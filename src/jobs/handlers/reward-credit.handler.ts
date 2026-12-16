@@ -2,6 +2,7 @@ import { walletService } from "../../services/wallet.service";
 import { applyRewardBoost } from "../../services/profileCompletion.service";
 import { WalletTxType } from "../../generated/prisma/client";
 import { activeShareOfPayment } from "../../services/orderRewardsReversal.service";
+import { recordOrderRewardGrants } from "../../services/orderRewardLock.service";
 import type { JobHandler } from "../../lib/jobs";
 import type { CikkaPayload } from "../definitions";
 
@@ -21,6 +22,7 @@ export const rewardCreditHandler: JobHandler<CikkaPayload<"reward.credit">> = as
   if (share <= 0) return;
   p = { ...p, ciPoints: Math.round(p.ciPoints * share), cashbackRupees: Math.round(p.cashbackRupees * share * 100) / 100 };
 
+  let grantedPoints = 0;
   if (p.ciPoints > 0) {
     await walletService.creditPoints(p.userId, p.ciPoints, WalletTxType.EARN_ORDER, {
       ...opts,
@@ -28,7 +30,8 @@ export const rewardCreditHandler: JobHandler<CikkaPayload<"reward.credit">> = as
       idempotencyKey: `${WalletTxType.EARN_ORDER}:${p.razorpayOrderId}`,
     });
     // One-time profile-completion boost (no-op unless the user has an unused boost).
-    await applyRewardBoost(p.userId, p.ciPoints, `ORDER:${p.razorpayOrderId}`, `Cikka Mall order ${p.razorpayOrderId}`);
+    const boost = await applyRewardBoost(p.userId, p.ciPoints, `ORDER:${p.razorpayOrderId}`, `Cikka Mall order ${p.razorpayOrderId}`);
+    grantedPoints = p.ciPoints + (Number(boost) || 0);
   }
 
   const cashbackPaise = Math.round(p.cashbackRupees * 100);
@@ -39,4 +42,13 @@ export const rewardCreditHandler: JobHandler<CikkaPayload<"reward.credit">> = as
       idempotencyKey: `${WalletTxType.EARN_CASHBACK}:${p.razorpayOrderId}`,
     });
   }
+
+  // Per-order tracking for the Reward Sovereignty Lock (idempotent: existing grants are untouched).
+  // A failure rethrows so the queue retries this (idempotent) job.
+  await recordOrderRewardGrants({
+    userId: p.userId,
+    razorpayOrderId: p.razorpayOrderId,
+    points: grantedPoints,
+    cashPaise: cashbackPaise,
+  });
 };

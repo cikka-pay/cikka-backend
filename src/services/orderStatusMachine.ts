@@ -34,11 +34,14 @@ export const T_PLUS_HOLD_DAYS = 7;
  * matched by orderId / orderNumber, never by seller.
  */
 export async function startDeliveryHold(order: { id: string; orderNumber: string }, deliveredAt: Date) {
-  const holdUntil = new Date(deliveredAt.getTime() + T_PLUS_HOLD_DAYS * 86400000);
   const settlements = await prisma.settlement.findMany({
     where: { OR: [{ orderId: order.id }, { orderNumber: order.orderNumber }] },
   });
+  let holdUntil = new Date(deliveredAt.getTime() + T_PLUS_HOLD_DAYS * 86400000);
   for (const s of settlements) {
+    // Seller's settlement cycle (T+7 / T+14) is stored on the settlement's ledger breakdown.
+    const days = Number((s as any).ledgerBreakdown?.holdDays) === 14 ? 14 : T_PLUS_HOLD_DAYS;
+    holdUntil = new Date(deliveredAt.getTime() + days * 86400000);
     await prisma.settlement
       .update({ where: { id: s.id }, data: { holdUntil, payoutDate: holdUntil } })
       .catch((e) => console.warn(`[DeliveryHold] settlement ${s.id}: ${e.message}`));

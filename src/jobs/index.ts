@@ -12,6 +12,7 @@ import { createJobQueue, type JobHandlers } from "../lib/jobs";
 import { PgBossAdapter } from "../lib/jobs/adapters/pgboss";
 import { jobs, type CikkaJobs } from "./definitions";
 import { rewardCreditHandler } from "./handlers/reward-credit.handler";
+import { mallCashbackDebitHandler } from "./handlers/mall-cashback-debit.handler";
 
 export * from "./definitions";
 
@@ -26,6 +27,7 @@ export const jobQueue = createJobQueue({
 /** Every job's worker. Typed: a handler's payload must match its job's schema. */
 export const handlers: JobHandlers<CikkaJobs> = {
   "reward.credit": rewardCreditHandler,
+  "mall.cashback.debit": mallCashbackDebitHandler,
 };
 
 /**

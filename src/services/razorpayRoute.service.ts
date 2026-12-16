@@ -38,6 +38,8 @@ export interface RouteTransferParams {
   sellerAccountId: string;
   amountInPaise: number;
   holdDays?: number; // Default 7 for strict T+7
+  /** Hold with NO release date; the T+7 clock starts at delivery (orderStatusMachine.startDeliveryHold). */
+  holdUntilDelivered?: boolean;
   notes?: Record<string, string>;
 }
 
@@ -266,7 +268,7 @@ export const razorpayRouteService = {
    * Endpoint: POST /v1/payments/{payment_id}/transfers
    */
   async transferPaymentWithT7Hold(params: RouteTransferParams): Promise<RouteTransferResult> {
-    const { paymentId, sellerAccountId, amountInPaise, holdDays = 7, notes = {} } = params;
+    const { paymentId, sellerAccountId, amountInPaise, holdDays = 7, holdUntilDelivered = false, notes = {} } = params;
     const headers = getRazorpayAuthHeaders();
 
     if (!paymentId) {
@@ -291,7 +293,8 @@ export const razorpayRouteService = {
           amount: Math.round(amountInPaise),
           currency: "INR",
           on_hold: 1, // Hold funds during return window
-          on_hold_until: holdUntilUnix, // Auto-release on T+7
+          // Mall / C-Cart orders: no release date yet; it's set to delivery + T+N when delivered.
+          ...(holdUntilDelivered ? {} : { on_hold_until: holdUntilUnix }),
           notes: {
             ...notes,
             settlementCycle: `T+${holdDays}`,
@@ -318,9 +321,11 @@ export const razorpayRouteService = {
         amount: firstTransfer?.amount ? firstTransfer.amount / 100 : amountInPaise / 100,
         currency: firstTransfer?.currency || "INR",
         onHold: true,
-        holdUntil: holdUntilDate,
+        holdUntil: holdUntilDelivered ? undefined : holdUntilDate,
         status: firstTransfer?.status || "processed",
-        message: `Transfer scheduled with T+${holdDays} hold until ${holdUntilDate.toISOString()}`,
+        message: holdUntilDelivered
+          ? `Transfer on hold until delivery + T+${holdDays}`
+          : `Transfer scheduled with T+${holdDays} hold until ${holdUntilDate.toISOString()}`,
         rawResponse: response.data,
       };
     } catch (err: any) {
@@ -429,12 +434,12 @@ export const razorpayRouteService = {
    * 5. Reverse a transfer on customer product return or cancellation
    * Endpoint: POST /v1/transfers/{transfer_id}/reversals
    */
-  async reverseTransfer(transferId: string, amountInPaise?: number, reason?: string): Promise<ReversalResult> {
+  async reverseTransfer(transferId: string, amountInPaise?: number, reason?: string, extraNotes?: Record<string, string>): Promise<ReversalResult> {
     if (!transferId) throw new Error("Transfer ID is required to execute reversal");
 
     const headers = getRazorpayAuthHeaders();
     const payload: any = {
-      notes: { reason: reason || "Order Return / Replacement" },
+      notes: { reason: reason || "Order Return / Replacement", ...(extraNotes || {}) },
     };
 
     if (amountInPaise && amountInPaise > 0) {
@@ -471,6 +476,23 @@ export const razorpayRouteService = {
       }
 
       return { success: false, error: errorMsg };
+    }
+  },
+
+  /** Existing reversal of a transfer carrying notes.reversalKey (retry safety for partial reversals). Null if none / lookup failed. */
+  async findReversalByKey(transferId: string, reversalKey: string): Promise<{ reversalId: string; amountPaise: number } | null> {
+    if (!transferId || transferId.startsWith("trf_test")) return null;
+    try {
+      const response = await axios.get(`${RAZORPAY_BASE_URL}/transfers/${transferId}/reversals`, {
+        headers: getRazorpayAuthHeaders(),
+        params: { count: 100 },
+        timeout: 15000,
+      });
+      const hit = (response.data?.items || []).find((r: any) => r?.notes?.reversalKey === reversalKey);
+      return hit ? { reversalId: String(hit.id), amountPaise: Number(hit.amount) } : null;
+    } catch (err: any) {
+      console.warn(`[Razorpay Route] reversal lookup failed for ${transferId}: ${err.response?.data?.error?.description || err.message}`);
+      return null;
     }
   },
 

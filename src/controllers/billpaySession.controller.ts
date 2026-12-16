@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { AUTH_ERRORS } from "../constants/errors";
-import { attachNameFromCardBill } from "../kyc/kycService";
+import { attachNameFromCardBill } from "../services/profileCompletion.service";
 import {
   createBillpaySessionService,
   fetchCardBillService,
@@ -44,7 +44,7 @@ export const fetchCardBillController = asyncHandler(async (req: Request, res: Re
   try {
     const result = await fetchCardBillService(userId, req.body);
     res.status(200).json({ success: true, ...result });
-    // KYC: the PAN step no longer asks for a name — take the cardholder name from this response.
+    // Onboarding: take the cardholder name from this response.
     // Runs after the response is sent and never affects the bill fetch.
     attachNameFromCardBill(userId, (result as any)?.customerName).catch((e: any) =>
       console.error(`[KYC] Could not attach card name for user ${userId}: ${e?.message}`)

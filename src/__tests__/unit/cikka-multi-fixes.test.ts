@@ -92,6 +92,9 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         ciPoints: 1150,
         cashPaise: 5000,
         cashRupees: 50,
+        mainCiPoints: 1150,
+        mainCashPaise: 5000,
+        mainCashRupees: 50,
         lifetimeEarnedPoints: 1150,
         lifetimeRedeemedPoints: 0,
         lifetimeEarnedPaise: 5000,
@@ -99,6 +102,7 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         walletId: "wal-1",
       });
       vi.spyOn(prisma.loyaltyLedger, "findUnique").mockResolvedValue({ id: "ledg-rate-1" } as any);
+      vi.spyOn(prisma.orderRewardGrant, "findMany").mockResolvedValue([]);
 
       const res = await request(app)
         .get("/api/wallet/balance")
@@ -107,6 +111,9 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
       expect(res.status).toBe(200);
       expect(res.body.app_rating_claimed).toBe(true);
       expect(res.body.balance.app_rating_claimed).toBe(true);
+      expect(res.body.main).toEqual({ ciPoints: 1150, cashPaise: 5000 });
+      expect(res.body.wallet).toMatchObject({ ciPoints: 1150, cashPaise: 5000 });
+      expect(res.body.freeWithdrawable).toEqual({ ciPoints: 1150, cashPaise: 5000 });
     });
   });
 
@@ -116,6 +123,9 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         ciPoints: 5000,
         cashPaise: 0,
         cashRupees: 0,
+        mainCiPoints: 5000,
+        mainCashPaise: 0,
+        mainCashRupees: 0,
         lifetimeEarnedPoints: 5000,
         lifetimeRedeemedPoints: 0,
         lifetimeEarnedPaise: 0,

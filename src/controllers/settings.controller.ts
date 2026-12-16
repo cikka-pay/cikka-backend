@@ -320,11 +320,27 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
   });
 });
 
+/**
+ * Admin cleanup of legacy strikes. The automatic strike / suspension cron was removed (flag 75), so these only ever
+ * REDUCE a seller's warning count (and lift a suspension once it is below 3).
+ */
 export const decrementWarning = asyncHandler(async (req: Request, res: Response) => {
-  const { decrementSellerWarning } = await import("../cron/return-sla.cron");
   const sellerId = (req.body.sellerId as string) || req.seller!.id;
-  const reason = (req.body.reason as string) || "Administrative / SLA compliance review";
-  const updatedSeller = await decrementSellerWarning(sellerId, reason);
+  const seller = await prisma.seller.findUnique({ where: { id: sellerId } });
+  if (!seller) {
+    res.status(404).json({ success: false, error: "Seller not found" });
+    return;
+  }
+  const newCount = Math.max(0, (seller.warningCount || 0) - 1);
+  const updatedSeller = await prisma.seller.update({
+    where: { id: sellerId },
+    data: {
+      warningCount: newCount,
+      isSuspended: newCount >= 3,
+      suspendedAt: newCount >= 3 ? seller.suspendedAt : null,
+      suspensionReason: newCount >= 3 ? seller.suspensionReason : null,
+    },
+  });
   res.json({
     success: true,
     message: "Seller warning count decremented successfully (vice-versa adjustment)",
@@ -333,10 +349,11 @@ export const decrementWarning = asyncHandler(async (req: Request, res: Response)
 });
 
 export const resetWarnings = asyncHandler(async (req: Request, res: Response) => {
-  const { resetSellerWarnings } = await import("../cron/return-sla.cron");
   const sellerId = (req.body.sellerId as string) || req.seller!.id;
-  const reason = (req.body.reason as string) || "Full compliance reset approved";
-  const updatedSeller = await resetSellerWarnings(sellerId, reason);
+  const updatedSeller = await prisma.seller.update({
+    where: { id: sellerId },
+    data: { warningCount: 0, isSuspended: false, suspendedAt: null, suspensionReason: null },
+  });
   res.json({
     success: true,
     message: "All seller warnings reset to 0/3 clean standing",

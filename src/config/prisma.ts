@@ -16,7 +16,7 @@ assertFieldEncryptionConfigured();
 
 /** Sensitive string columns encrypted at rest wherever they appear in write data. */
 const ENCRYPTED_STRING_FIELDS = new Set([
-  "panNumber", // User, SellerOnboarding
+  "panNumber", // SellerOnboarding (legacy User rows too)
   "signatoryPersonalPan", // SellerOnboarding
   "signatoryAadhaar", // SellerOnboarding
   "bankAccountNumber", // SellerOnboarding

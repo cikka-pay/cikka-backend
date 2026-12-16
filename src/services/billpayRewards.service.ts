@@ -3,8 +3,7 @@ import { applyRewardBoost } from "./profileCompletion.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
 import { RewardsConfigService } from "./rewardsConfig.service";
-import { awardReferralBonusIfEligible } from "./referral.service";
-import { walletService } from "./wallet.service";
+import { applyEntryTx, walletService, type DbTx } from "./wallet.service";
 
 export interface BbpsRewardSummary {
   cashbackEarned: number;
@@ -259,7 +258,8 @@ async function decideAndStore(
  * so a webhook retry re-applies the same decision without double crediting.
  */
 export async function creditBbpsSlabRewards(
-  txn: BbpsRewardTxnInput & { billerId?: string | null; mobileNumber?: string | null; paidOn?: Date | null; createdAt?: Date | null }
+  txn: BbpsRewardTxnInput & { billerId?: string | null; mobileNumber?: string | null; paidOn?: Date | null; createdAt?: Date | null },
+  opts?: { releaseHold?: (tx: DbTx) => Promise<void> }
 ): Promise<BbpsRewardSummary> {
   if (process.env.BBPS_REWARDS_ENABLED === "false") return ZERO_REWARDS;
   if (!txn.userId || txn.status !== BbpsTxnStatus.SUCCESS) return ZERO_REWARDS;
@@ -273,45 +273,88 @@ export async function creditBbpsSlabRewards(
   const canonicalKey = candidates[0];
   const isUtility = isUtilityBillCategory(txn.category, txn.billerName);
 
-  // Already credited under another key (e.g. before the row learned its orderId)? Report that, don't credit again.
-  for (const key of candidates) {
-    const ptsLedger = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS:${key}` } });
-    const cbLedger = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS_CB:${key}` } });
-    const pts = ptsLedger && ptsLedger.pointsDelta > 0 ? ptsLedger.pointsDelta : 0;
-    const cash = cbLedger && cbLedger.cashPaiseDelta > 0 ? cbLedger.cashPaiseDelta : 0;
-    if (pts > 0 || cash > 0) {
-      return {
-        cashbackEarned: Number((cash / 100).toFixed(2)),
-        ciPointsEarned: pts,
-        slabId: null,
-        hasCashback: cash > 0,
-        alreadyCredited: true,
-      };
+  // Each part (points / cashback / boost) is checked independently across all candidate keys, so a retry
+  // after a partial failure completes only the missing parts. (Credited under another key, e.g. before
+  // the row learned its orderId, counts as credited.)
+  const findLedger = async (prefix: string) => {
+    for (const key of candidates) {
+      const l = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `${prefix}${key}` } });
+      if (l) return l;
     }
+    return null;
+  };
+  const ptsLedger = await findLedger("EARN_BBPS:");
+  const cbLedger = await findLedger("EARN_BBPS_CB:");
+  const boostLedger = await findLedger("EARN_BOOST:BBPS:");
+  const priorPts = ptsLedger && ptsLedger.pointsDelta > 0 ? ptsLedger.pointsDelta : 0;
+  const priorCash = cbLedger && cbLedger.cashPaiseDelta > 0 ? cbLedger.cashPaiseDelta : 0;
+
+  // Legacy rows credited without a stored decision: report what exists, never re-decide.
+  const decided = txn.id ? await prisma.bbpsTransaction.findUnique({ where: { id: txn.id }, select: { rewardTier: true } }) : null;
+  if ((priorPts > 0 || priorCash > 0) && txn.id && !decided?.rewardTier) {
+    return {
+      cashbackEarned: Number((priorCash / 100).toFixed(2)),
+      ciPointsEarned: priorPts,
+      slabId: null,
+      hasCashback: priorCash > 0,
+      alreadyCredited: true,
+    };
   }
 
   const d = await decideAndStore(txn, amountNum, isUtility, canonicalKey);
   const label = txn.billerName ? ` to ${txn.billerName}` : "";
+  const missing = { points: 0, cash: 0 };
 
-  if (d.points > 0) {
-    await walletService.creditPoints(txn.userId, d.points, WalletTxType.EARN_BBPS, {
-      idempotencyKey: `EARN_BBPS:${canonicalKey}`,
-      description: `CI Points for bill payment${label} (${canonicalKey})`,
-    });
-    // One-time profile-completion boost: lands on the next rewarded payment (no-op unless unused).
+  // Boost first (idempotent, own claim): it must never block the main credit below.
+  if (d.points > 0 && !boostLedger) {
     await applyRewardBoost(txn.userId, d.points, `BBPS:${canonicalKey}`, `bill payment${label}`).catch((e: any) =>
       console.error(`[Boost] BBPS boost failed for ${txn.userId}: ${e?.message}`)
     );
   }
 
-  if (d.cashbackPaise > 0) {
-    await walletService.creditCash(txn.userId, d.cashbackPaise, WalletTxType.EARN_CASHBACK, {
-      idempotencyKey: `EARN_BBPS_CB:${canonicalKey}`,
-      description: `Cashback for bill payment${label} (${canonicalKey})`,
+  // Missing points + cashback credited, and the hold released, in ONE transaction: all or nothing, and the
+  // wallet total never double-counts (credit + hold) or dips in between.
+  const needPts = d.points > 0 && !ptsLedger;
+  const needCash = d.cashbackPaise > 0 && !cbLedger;
+  if (needPts || needCash || opts?.releaseHold) {
+    await prisma.$transaction(async (tx) => {
+      if (needPts) {
+        await applyEntryTx(tx, {
+          userId: txn.userId as string,
+          txType: WalletTxType.EARN_BBPS,
+          pointsDelta: d.points,
+          idempotencyKey: `EARN_BBPS:${canonicalKey}`,
+          description: `CI Points for bill payment${label} (${canonicalKey})`,
+        });
+        missing.points = d.points;
+      }
+      if (needCash) {
+        await applyEntryTx(tx, {
+          userId: txn.userId as string,
+          txType: WalletTxType.EARN_CASHBACK,
+          cashPaiseDelta: d.cashbackPaise,
+          idempotencyKey: `EARN_BBPS_CB:${canonicalKey}`,
+          description: `Cashback for bill payment${label} (${canonicalKey})`,
+        });
+        missing.cash = d.cashbackPaise;
+      }
+      if (opts?.releaseHold) await opts.releaseHold(tx);
     });
+    if ((missing.points > 0 || missing.cash > 0) && prisma.userNotification) {
+      await prisma.userNotification
+        .create({
+          data: {
+            userId: txn.userId,
+            category: "bills",
+            title: missing.points > 0 ? `+${missing.points.toLocaleString("en-IN")} CI Points Earned!` : `₹${(missing.cash / 100).toFixed(2)} Cashback Credited!`,
+            body: `Rewards for your bill payment${label} have been added to your Rewards Wallet.`,
+          } as any,
+        })
+        .catch(() => undefined);
+    }
   }
 
-  await awardReferralBonusIfEligible(txn.userId).catch(() => {});
+  // Referral trigger/release is driven from the Setu webhook (billpayWebhook.applyRewards) + the referral sweep.
 
   return {
     cashbackEarned: Number((d.cashbackPaise / 100).toFixed(2)),
@@ -323,71 +366,104 @@ export async function creditBbpsSlabRewards(
   };
 }
 
+type ClawCurrency = "POINTS" | "CASH";
+
+/**
+ * Claw back `amount` (points or paise): Rewards Wallet first, then Main (same currency) if the user
+ * already withdrew. Anything still short is recorded in ReversalShortfall with an [ALERT].
+ * Idempotent per (refKey, currency): the two ledger legs and the shortfall row are keyed.
+ */
+export async function clawbackWalletThenMain(p: {
+  userId: string;
+  amount: number;
+  currency: ClawCurrency;
+  keyBase: string; // wallet leg key; main leg = keyBase + ":MAIN"
+  description: string;
+  source: string;
+}): Promise<{ walletTaken: number; mainTaken: number; shortfall: number }> {
+  const { userId, amount, currency, keyBase } = p;
+  const mainKey = `${keyBase}:MAIN`;
+  const legAmount = (l: { pointsDelta: number; cashPaiseDelta: number } | null) =>
+    l ? Math.abs(currency === "POINTS" ? l.pointsDelta : l.cashPaiseDelta) : 0;
+
+  const debit = async (pool: "WALLET" | "MAIN", n: number, key: string) => {
+    const opts = { idempotencyKey: key, description: p.description, pool } as any;
+    return currency === "POINTS"
+      ? walletService.debitPoints(userId, n, WalletTxType.DEBIT_BBPS, opts)
+      : walletService.debitCash(userId, n, WalletTxType.DEBIT_BBPS, opts);
+  };
+
+  let walletTaken = legAmount(await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: keyBase } }));
+  if (walletTaken === 0) {
+    const bal = await walletService.getBalance(userId);
+    const avail = currency === "POINTS" ? bal.ciPoints : bal.cashPaise;
+    const take = Math.min(amount, Math.max(0, avail));
+    if (take > 0) {
+      await debit("WALLET", take, keyBase);
+      walletTaken = take;
+    }
+  }
+  let mainTaken = legAmount(await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: mainKey } }));
+  const remainder = amount - walletTaken;
+  if (remainder > 0 && mainTaken === 0) {
+    const bal = await walletService.getBalance(userId);
+    const avail = currency === "POINTS" ? bal.mainCiPoints : bal.mainCashPaise;
+    const take = Math.min(remainder, Math.max(0, avail));
+    if (take > 0) {
+      await debit("MAIN", take, mainKey);
+      mainTaken = take;
+    }
+  }
+  const shortfall = Math.max(0, amount - walletTaken - mainTaken);
+  if (shortfall > 0) {
+    console.error(
+      `[BillPay rewards][ALERT] reversal shortfall ${shortfall} ${currency === "POINTS" ? "pts" : "paise"} user=${userId} ref=${keyBase}`
+    );
+    await prisma.reversalShortfall.upsert({
+      where: { refKey: keyBase },
+      update: currency === "POINTS" ? { pointsShort: shortfall } : { cashPaiseShort: shortfall },
+      create: {
+        userId,
+        source: p.source,
+        refKey: keyBase,
+        pointsShort: currency === "POINTS" ? shortfall : 0,
+        cashPaiseShort: currency === "CASH" ? shortfall : 0,
+      },
+    });
+  }
+  return { walletTaken, mainTaken, shortfall };
+}
+
 /**
  * Reverse any CI Points and Cashback earned for a refunded BBPS bill payment.
+ * Wallet first, then Main; unrecovered amounts are recorded as a ReversalShortfall. Throws on
+ * unexpected errors so the caller can retry (it must not mark the webhook event processed).
  */
 export async function reverseBbpsSlabRewards(txn: BbpsRewardTxnInput): Promise<void> {
-  if (txn.status !== BbpsTxnStatus.REFUNDED) return;
+  if (txn.status !== BbpsTxnStatus.REFUNDED && txn.status !== BbpsTxnStatus.FAILED) return;
   const candidates = getCandidateKeys(txn);
 
   for (const key of candidates) {
-    const earnedPts = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS:${key}` },
-    });
+    const earnedPts = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS:${key}` } });
     if (earnedPts && earnedPts.pointsDelta > 0) {
-      try {
-        await walletService.debitPoints(earnedPts.userId, earnedPts.pointsDelta, WalletTxType.DEBIT_BBPS, {
-          idempotencyKey: `DEBIT_BBPS:${key}`,
-          description: `CI Points reversed: bill payment refunded (${key})`,
-        });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("Insufficient")) {
-          console.warn(
-            `[BillPay rewards] Could not reverse ${earnedPts.pointsDelta} pts for refunded txn ${key}: ${msg}`
-          );
-        } else {
-          throw e;
-        }
-      }
+      await clawbackWalletThenMain({
+        userId: earnedPts.userId, amount: earnedPts.pointsDelta, currency: "POINTS",
+        keyBase: `DEBIT_BBPS:${key}`, description: `CI Points reversed: bill payment refunded (${key})`, source: "BBPS_REFUND",
+      });
     }
-
-    // Profile-completion boost points paid on this bill (if any) are reversed too.
-    const earnedBoost = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BOOST:BBPS:${key}` },
-    });
+    const earnedBoost = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BOOST:BBPS:${key}` } });
     if (earnedBoost && earnedBoost.pointsDelta > 0) {
-      try {
-        await walletService.debitPoints(earnedBoost.userId, earnedBoost.pointsDelta, WalletTxType.DEBIT_BBPS, {
-          idempotencyKey: `DEBIT_BOOST:BBPS:${key}`,
-          description: `Boost CI Points reversed: bill payment refunded (${key})`,
-        });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!msg.includes("Insufficient")) throw e;
-        console.warn(`[BillPay rewards] Could not reverse ${earnedBoost.pointsDelta} boost pts for refunded txn ${key}: ${msg}`);
-      }
+      await clawbackWalletThenMain({
+        userId: earnedBoost.userId, amount: earnedBoost.pointsDelta, currency: "POINTS",
+        keyBase: `DEBIT_BOOST:BBPS:${key}`, description: `Boost CI Points reversed: bill payment refunded (${key})`, source: "BBPS_REFUND_BOOST",
+      });
     }
-
-    const earnedCb = await prisma.loyaltyLedger.findUnique({
-      where: { idempotencyKey: `EARN_BBPS_CB:${key}` },
-    });
+    const earnedCb = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `EARN_BBPS_CB:${key}` } });
     if (earnedCb && earnedCb.cashPaiseDelta > 0) {
-      try {
-        await walletService.debitCash(earnedCb.userId, earnedCb.cashPaiseDelta, WalletTxType.DEBIT_BBPS, {
-          idempotencyKey: `DEBIT_BBPS_CB:${key}`,
-          description: `Cashback reversed: bill payment refunded (${key})`,
-        });
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (msg.includes("Insufficient")) {
-          console.warn(
-            `[BillPay rewards] Could not reverse ₹${(earnedCb.cashPaiseDelta / 100).toFixed(2)} cashback for refunded txn ${key}: ${msg}`
-          );
-        } else {
-          throw e;
-        }
-      }
+      await clawbackWalletThenMain({
+        userId: earnedCb.userId, amount: earnedCb.cashPaiseDelta, currency: "CASH",
+        keyBase: `DEBIT_BBPS_CB:${key}`, description: `Cashback reversed: bill payment refunded (${key})`, source: "BBPS_REFUND_CB",
+      });
     }
   }
 }

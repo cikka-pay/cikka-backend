@@ -851,26 +851,6 @@ export function buildSupportTeamInviteHtml(payload: {
   return { subject, html };
 }
 
-/** KYC Operations Portal invite — same template as the Support CRM invite, KYC branding. */
-export async function sendKycPortalInviteEmail(payload: { to: string; name: string; role: string; password: string; loginUrl: string; isReset?: boolean }) {
-  const { subject, html } = buildSupportTeamInviteHtml({
-    ...payload,
-    brand: {
-      brandName: "Cikka KYC",
-      productName: "Cikka KYC Operations",
-      subject: payload.isReset ? "Your Cikka KYC Portal password was reset" : "You've been invited to the Cikka KYC Portal",
-      headline: payload.isReset ? "Your KYC Portal<br/>credentials updated" : "Welcome to Cikka<br/>KYC Operations",
-      subline: payload.isReset
-        ? "An administrator reset your password. Sign in below; you'll confirm with your authenticator app."
-        : "Review PAN submissions, export TRACES batches and reconcile results in one secure place.",
-      statementHtml:
-        'Sign in with the email and temporary password below, <span style="color:#a1a1aa;">then scan the QR code with Google Authenticator or any authenticator app.</span> Every sign-in after that needs a 6-digit code <span style="color:#a1a1aa;">from that app.</span>',
-      note: "Temporary password. Keep it private; access to this portal is audited.",
-    },
-  });
-  return sendResendMail({ to: payload.to, subject, html, templateName: "kyc_portal_invite" });
-}
-
 export async function sendSupportTeamInviteEmail(payload: {
   to: string;
   name: string;

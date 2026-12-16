@@ -142,7 +142,7 @@ export const razorpayService = {
   async fetchVerifiedPayment(
     razorpay_order_id: string,
     razorpay_payment_id: string
-  ): Promise<{ amountPaise: number; status: string } | null> {
+  ): Promise<{ amountPaise: number; status: string; method: string } | null> {
     if (
       !config.isProduction &&
       (razorpay_order_id.startsWith("order_dev_") || razorpay_payment_id.startsWith("pay_dev_"))
@@ -160,7 +160,7 @@ export const razorpayService = {
     if (payment.status !== "captured" && payment.status !== "authorized") {
       throw new Error(`Payment not completed (status: ${payment.status})`);
     }
-    return { amountPaise: Number(payment.amount), status: String(payment.status) };
+    return { amountPaise: Number(payment.amount), status: String(payment.status), method: String(payment.method || "") };
   },
 
   /** Server-set notes of a Razorpay order (used to bind a payment to its redemption terms). */
@@ -334,6 +334,36 @@ export const razorpayService = {
         };
       }
       return { success: false, error: errorMsg };
+    }
+  },
+
+  /**
+   * Existing refund of this payment whose notes.reversalKey matches (retry safety, flag 66).
+   * Returns null when none exists, or for dev/sandbox payment ids / when the lookup itself fails
+   * (the caller then proceeds under its DB claim).
+   */
+  async findRefundByReversalKey(paymentId: string, reversalKey: string): Promise<{ refundId: string; amountPaise: number } | null> {
+    if (!paymentId || !reversalKey || /^pay_(dev_|s2s_|test)/.test(paymentId)) return null;
+    try {
+      const { client } = getRazorpayClient();
+      const res: any = await (client.payments as any).fetchMultipleRefund(paymentId, { count: 100 });
+      const hit = (res?.items || []).find((r: any) => r?.notes?.reversalKey === reversalKey);
+      return hit ? { refundId: String(hit.id), amountPaise: Number(hit.amount) } : null;
+    } catch (err: any) {
+      console.warn(`[Razorpay Refund Lookup Notice]: ${err.error?.description || err.message}`);
+      return null;
+    }
+  },
+
+  /** Still-refundable paise of a payment (amount - amount_refunded); null for dev ids or on lookup failure. */
+  async fetchRefundableRemainder(paymentId: string): Promise<number | null> {
+    if (!paymentId || /^pay_(dev_|s2s_|test)/.test(paymentId)) return null;
+    try {
+      const { client } = getRazorpayClient();
+      const p: any = await client.payments.fetch(paymentId);
+      return Math.max(0, Number(p.amount) - Number(p.amount_refunded || 0));
+    } catch {
+      return null;
     }
   },
 

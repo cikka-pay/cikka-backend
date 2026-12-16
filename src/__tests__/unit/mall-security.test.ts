@@ -117,8 +117,9 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
         .set("Authorization", `Bearer ${userAToken}`)
         .send({ orderId: "ord-victim-1", reason: "Wrong Size" });
 
-      expect(res.status).toBe(403);
-      expect(res.body.error).toContain("You can only return your own orders");
+      // Same answer as "not found": other users' orders are never revealed.
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe("ORDER_NOT_FOUND");
     });
 
     it("rejects exchange creation on orders owned by another user", async () => {
@@ -143,8 +144,8 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
         .set("Authorization", `Bearer ${userAToken}`)
         .send({ orderId: "ord-victim-1", newProductId: "prod-new-1" });
 
-      expect(res.status).toBe(403);
-      expect(res.body.error).toContain("You can only exchange your own orders");
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe("ORDER_NOT_FOUND");
     });
   });
 

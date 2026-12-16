@@ -47,8 +47,6 @@ async function main() {
         phone: "+911111111112", // Unique phone to avoid constraint with +911111111111
         name: "DEV BYPASS USER",
         phoneVerified: true,
-        panVerified: true,
-        panNumber: "AAAAA1111A",
         ciPoints: 10000,
       },
     });
@@ -69,8 +67,6 @@ async function main() {
         phone: "+911111111113",
         name: "DEV BYPASS USER",
         phoneVerified: true,
-        panVerified: true,
-        panNumber: "AAAAA1111A",
         ciPoints: 10000,
       },
     });

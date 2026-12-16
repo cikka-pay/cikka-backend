@@ -1,3 +1,4 @@
+import { applyReferralCode, recordSignupContext } from "./referral.service";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { AUTH_ERRORS } from "../constants/errors";
@@ -26,6 +27,8 @@ async function resolveAlternateLogin(phone: string): Promise<{ id: string; phone
 const pendingOtps = new Map<string, { code: string; expiresAt: Date }>();
 
 export function isDevBypassPhone(raw: string): boolean {
+  // Bypass phones / auto-funded wallets exist only outside production.
+  if (process.env.NODE_ENV === "production") return false;
   if (!raw) return false;
   const digits = raw.replace(/\D/g, "");
   const without91 = digits.startsWith("91") && (digits.length === 12 || digits.length === 13)
@@ -48,7 +51,7 @@ export async function sendUserOtpService(phoneRaw: string) {
   const isBypassUser = isDevBypassPhone(phoneRaw) || isDevBypassPhone(phone);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
 
-  // Dev Bypass User: 1111111111 / 11111111111 (No SMS sent, MSG91 NEVER called, OTP: 111111, PAN: AAAAA1111A)
+  // Dev Bypass User: 1111111111 / 11111111111 (No SMS sent, MSG91 NEVER called, OTP: 111111)
   if (isBypassUser) {
     const bypassOtp = "111111";
     pendingOtps.set(phone, { code: bypassOtp, expiresAt });
@@ -57,7 +60,6 @@ export async function sendUserOtpService(phoneRaw: string) {
     console.log(`  Phone : ${maskPhone(phone)}`);
     console.log(`  ZERO REQUESTS TO MSG91 (Bypass active)`);
     console.log(`  OTP Bypass Code: ${bypassOtp}`);
-    console.log(`  PAN Bypass Code: AAAAA1111A`);
     console.log('='.repeat(50) + '\n');
     return {
       otp: bypassOtp,
@@ -100,13 +102,13 @@ export async function sendUserOtpService(phoneRaw: string) {
   // Store OTP in transient cache store
   pendingOtps.set(phone, { code: otp, expiresAt });
 
-  // Check if user already exists and has completed PAN onboarding (has name and verified)
+  // Check if user already exists and has a name
   let isExistingUser = false;
   let isVerified = false;
   try {
     const existing = await prisma.user.findUnique({ where: { phone } });
     isExistingUser = Boolean(existing && (existing.phoneVerified || existing.name));
-    isVerified = Boolean(existing && existing.panVerified && existing.name && existing.name !== 'DEV BYPASS USER');
+    isVerified = Boolean(existing && existing.name && existing.name !== 'DEV BYPASS USER');
   } catch (_e) {
     // If DB check fails in dev/test, fallback cleanly
   }
@@ -164,7 +166,8 @@ export async function resendUserOtpService(phoneRaw: string, retryType: "text" |
 export async function verifyUserOtpService(
   phoneRaw: string,
   otp: string,
-  referralCodeRaw?: string
+  referralCodeRaw?: string,
+  clientCtx: { deviceId?: string | null; ip?: string | null } = {}
 ) {
   const { phone } = normalizePhone(phoneRaw);
   const pending = pendingOtps.get(phone);
@@ -197,8 +200,6 @@ export async function verifyUserOtpService(
     phone,
     name: null as string | null,
     email: null as string | null,
-    panVerified: false,
-    panNumber: null as string | null,
     profilePic: null as string | null,
     referralCode: null as string | null,
   };
@@ -238,26 +239,17 @@ export async function verifyUserOtpService(
     if (cleanRef) {
       referralStatus = isExistingUser || dbUser.referredById ? "NOT_ELIGIBLE" : "INVALID"; // upgraded to APPLIED below
     }
-    if (!isExistingUser && !dbUser.referredById && cleanRef && cleanRef !== dbUser.referralCode) {
-      const referrer = await prisma.user.findFirst({
-        where: {
-          OR: [
-            { referralCode: cleanRef },
-            ...(cleanRef.startsWith('CI') && cleanRef.length >= 6
-              ? [{ id: { endsWith: cleanRef.slice(2).toLowerCase() } }]
-              : []),
-          ],
-        },
-        select: { id: true },
-      });
-
-      if (referrer && referrer.id !== dbUser.id) {
-        dbUser = await prisma.user.update({
-          where: { id: dbUser.id },
-          data: { referredById: referrer.id },
-        });
+    // Record device / IP (each only while null, so a later login that has the header completes it).
+    await recordSignupContext(dbUser.id, clientCtx);
+    if (!isExistingUser && !dbUser.referredById && cleanRef) {
+      const res = await applyReferralCode(dbUser.id, cleanRef, clientCtx);
+      if (res.status === "APPLIED") {
         referralApplied = true;
         referralStatus = "APPLIED";
+      } else if (res.status === "NOT_ELIGIBLE" || res.status === "ALREADY_REFERRED" || res.status === "SUSPECTED_ABUSE") {
+        referralStatus = "NOT_ELIGIBLE";
+      } else {
+        referralStatus = "INVALID";
       }
     }
 
@@ -280,14 +272,12 @@ export async function verifyUserOtpService(
       }).catch((e) => console.warn('[user-auth] Bypass wallet seeding error:', e.message));
     }
 
-    isVerified = Boolean(dbUser.panVerified && dbUser.name && dbUser.name !== 'DEV BYPASS USER');
+    isVerified = Boolean(dbUser.name && dbUser.name !== 'DEV BYPASS USER');
     updatedUser = {
       id: dbUser.id,
       phone: dbUser.phone,
       name: dbUser.name,
       email: dbUser.email,
-      panVerified: dbUser.panVerified,
-      panNumber: dbUser.panNumber,
       profilePic: dbUser.profilePic,
       referralCode: dbUser.referralCode,
     };
@@ -298,7 +288,7 @@ export async function verifyUserOtpService(
 
   // Generate Mobile App User Token with role "user" and audience "cikka-mobile-app"
   const token = signUserToken(updatedUser.id);
-  const onboardingStep = await getOnboardingStep(updatedUser.id).catch(() => "PAN_REQUIRED" as OnboardingStep);
+  const onboardingStep = await getOnboardingStep(updatedUser.id).catch(() => "CARD_REQUIRED" as OnboardingStep);
 
   return {
     token,
@@ -311,17 +301,14 @@ export async function verifyUserOtpService(
   };
 }
 
-export type OnboardingStep = "PAN_REQUIRED" | "CARD_REQUIRED" | "DONE";
+export type OnboardingStep = "CARD_REQUIRED" | "DONE";
 
 /**
  * Where the user is in mandatory onboarding (drives app routing after OTP and on cold start):
- *  PAN_REQUIRED  – PAN + DOB not saved yet
- *  CARD_REQUIRED – PAN saved, no credit card added yet (mandatory 1 card)
- *  DONE          – both done → app home
+ *  CARD_REQUIRED – no credit card added yet (mandatory 1 card)
+ *  DONE          – card added → app home
  */
 export async function getOnboardingStep(userId: string): Promise<OnboardingStep> {
-  const u = await prisma.user.findUnique({ where: { id: userId }, select: { panHash: true, dateOfBirth: true } });
-  if (!u?.panHash || !u.dateOfBirth) return "PAN_REQUIRED";
   const cards = await prisma.userSavedCard.count({ where: { userId } });
   return cards > 0 ? "DONE" : "CARD_REQUIRED";
 }
@@ -335,8 +322,6 @@ export async function getUserProfileService(userId: string) {
       name: true,
       email: true,
       phoneVerified: true,
-      panVerified: true,
-      panNumber: true,
       profilePic: true,
       ciPoints: true,
       cashbackBalance: true,
@@ -373,8 +358,6 @@ export async function getUserProfileService(userId: string) {
           name: true,
           email: true,
           phoneVerified: true,
-          panVerified: true,
-          panNumber: true,
           profilePic: true,
           ciPoints: true,
           cashbackBalance: true,
@@ -396,8 +379,6 @@ export async function getUserProfileService(userId: string) {
           name: true,
           email: true,
           phoneVerified: true,
-          panVerified: true,
-          panNumber: true,
           profilePic: true,
           ciPoints: true,
           cashbackBalance: true,
@@ -418,7 +399,9 @@ export async function getUserProfileService(userId: string) {
   }
 
   // Authoritative balance from double-entry UserWallet takes precedence
-  const isBypass = isDevBypassPhone(user.phone) || user.id === "dev-bypass-1" || user.id === "dev-bypass-user-id";
+  const isBypass =
+    process.env.NODE_ENV !== "production" &&
+    (isDevBypassPhone(user.phone) || user.id === "dev-bypass-1" || user.id === "dev-bypass-user-id");
   if (isBypass) {
     if (!user.wallet || user.wallet.ciPoints < 100000 || user.wallet.cashPaise < 1000000) {
       await prisma.userWallet.upsert({
@@ -447,7 +430,7 @@ export async function getUserProfileService(userId: string) {
     ? Math.max(user.wallet ? user.wallet.cashPaise / 100 : 0, 10000)
     : (user.wallet ? user.wallet.cashPaise / 100 : Number(user.cashbackBalance || 0));
 
-  const onboardingStep = await getOnboardingStep(user.id).catch(() => "PAN_REQUIRED" as OnboardingStep);
+  const onboardingStep = await getOnboardingStep(user.id).catch(() => "CARD_REQUIRED" as OnboardingStep);
   return {
     ...user,
     onboardingStep,
@@ -495,8 +478,6 @@ export async function updateUserProfileService(
             name: true,
             email: true,
             phoneVerified: true,
-            panVerified: true,
-            panNumber: true,
             profilePic: true,
             createdAt: true,
           },
@@ -523,8 +504,6 @@ export async function updateUserProfileService(
       name: true,
       email: true,
       phoneVerified: true,
-      panVerified: true,
-      panNumber: true,
       profilePic: true,
       createdAt: true,
     },

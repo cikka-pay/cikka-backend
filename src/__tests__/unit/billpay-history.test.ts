@@ -40,8 +40,20 @@ vi.mock("../../services/wallet.service", async () => {
       fakePrisma.db.ledger.push(row);
       return { ledgerEntryId: row.id };
     });
+  class InsufficientBalanceError extends Error {
+    code = "INSUFFICIENT_BALANCE";
+  }
   return {
+    InsufficientBalanceError,
+    applyEntryTx: vi.fn(async (_tx: any, e: any) => {
+      const existing = fakePrisma.db.ledger.find((l) => l.idempotencyKey === e.idempotencyKey);
+      if (existing) return { duplicate: true, entry: existing };
+      const row = { id: `led-${fakePrisma.db.ledger.length + 1}`, pointsDelta: 0, cashPaiseDelta: 0, ...e };
+      fakePrisma.db.ledger.push(row);
+      return { duplicate: false, entry: row };
+    }),
     walletService: {
+      getBalance: vi.fn(async () => ({ ciPoints: 1e9, cashPaise: 1e9, mainCiPoints: 0, mainCashPaise: 0 })),
       creditPoints: apply(1),
       debitPoints: apply(-1),
       creditCash: applyCash(1),

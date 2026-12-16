@@ -1,3 +1,4 @@
+import { triggerReferralSafely } from "./referral.service";
 import { BbpsTxnStatus } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { previewBbpsReward } from "./billpayRewards.service";
@@ -14,6 +15,8 @@ import { previewBbpsReward } from "./billpayRewards.service";
  */
 
 export const REWARD_HOLD_TTL_MS = 30 * 60 * 1000;
+/** A hold whose BBPS transaction is still non-final keeps being extended, up to this age. */
+export const REWARD_HOLD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const MAX_ACTIVE_HOLDS = 5;
 const MAX_HOLD_AMOUNT_RUPEES = 500_000;
 
@@ -27,6 +30,8 @@ export interface CreateHoldResult {
   points: number;
   cashPaise: number;
   showPopup: boolean;
+  /** Set when status is NONE for a reason the client should surface. */
+  reason?: "MAX_ACTIVE_HOLDS";
 }
 
 const activeWhere = (userId: string) => ({
@@ -40,6 +45,7 @@ export async function getHeldTotals(userId: string): Promise<HeldTotals> {
   const db = prisma as any;
   if (!db.rewardHold) return { heldPoints: 0, heldCashPaise: 0 };
   try {
+    await refreshExpiredHolds(userId);
     const agg = await db.rewardHold.aggregate({
       where: activeWhere(userId),
       _sum: { points: true, cashPaise: true },
@@ -51,12 +57,43 @@ export async function getHeldTotals(userId: string): Promise<HeldTotals> {
   }
 }
 
+/**
+ * A hold must not vanish at the 30-minute TTL while its payment is still non-final (the webhook can
+ * be late): extend it while the BBPS transaction is PENDING (max age 24h), and settle it if the
+ * transaction already reached a final state.
+ */
+async function refreshExpiredHolds(userId: string): Promise<void> {
+  const db = prisma as any;
+  if (typeof db.rewardHold?.findMany !== "function") return;
+  const expired = await db.rewardHold.findMany({
+    where: { userId, status: "HELD", expiresAt: { lte: new Date() } },
+  });
+  for (const h of expired) {
+    const txn = await prisma.bbpsTransaction.findFirst({
+      where: {
+        userId,
+        OR: [...(h.setuOrderId ? [{ setuOrderId: h.setuOrderId }] : []), { sessionId: h.sessionId }],
+      },
+      orderBy: { updatedAt: "desc" },
+    });
+    if (txn && txn.status === BbpsTxnStatus.PENDING && Date.now() - new Date(h.createdAt).getTime() < REWARD_HOLD_MAX_AGE_MS) {
+      await db.rewardHold.updateMany({
+        where: { id: h.id, status: "HELD" },
+        data: { expiresAt: new Date(Date.now() + REWARD_HOLD_TTL_MS) },
+      });
+    } else if (txn && txn.status !== BbpsTxnStatus.PENDING) {
+      await resolveBbpsRewardHold(userId, h.sessionId, txn.status, h.setuOrderId);
+    }
+  }
+}
+
 /** Create (once per Setu session) the hold for a payment the app just saw succeed. */
 export async function createBbpsRewardHold(
   userId: string,
+  /** Only `sessionId` is used; amount / biller / category come from the server-side BbpsTransaction. */
   input: {
     sessionId: string;
-    amount: number;
+    amount?: number;
     billerName?: string | null;
     category?: string | null;
     billerId?: string | null;
@@ -64,8 +101,7 @@ export async function createBbpsRewardHold(
   }
 ): Promise<CreateHoldResult> {
   const none: CreateHoldResult = { status: "NONE", points: 0, cashPaise: 0, showPopup: false };
-  const amount = Number(input.amount);
-  if (!input.sessionId || !Number.isFinite(amount) || amount <= 0 || amount > MAX_HOLD_AMOUNT_RUPEES) return none;
+  if (!input.sessionId) return none;
 
   // Setu already answered for this session → report the real outcome, no hold needed.
   const settled = await prisma.bbpsTransaction.findFirst({
@@ -92,17 +128,29 @@ export async function createBbpsRewardHold(
     };
   }
 
+  // A hold is only created from a pending BBPS transaction that already exists server-side for this
+  // session (never from what the client claims).
+  if (!settled) return none;
+  // Referral: a payment in flight creates the referrer's HELD reward (released on Setu SUCCESS).
+  await triggerReferralSafely(userId, {
+    type: "BBPS",
+    ref: input.sessionId,
+    amountRupees: settled.billAmount == null ? null : Number(settled.billAmount), // billAmount only (never fees)
+  });
+  const amount = Number(settled.billAmount ?? settled.amountPaid ?? 0);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_HOLD_AMOUNT_RUPEES) return none;
+
   // Bound what an unconfirmed claim can show.
   const active = await prisma.rewardHold.count({ where: activeWhere(userId) });
-  if (active >= MAX_ACTIVE_HOLDS) return none;
+  if (active >= MAX_ACTIVE_HOLDS) return { ...none, reason: "MAX_ACTIVE_HOLDS" };
 
   const d = await previewBbpsReward({
     userId,
     amount,
-    category: input.category,
-    billerName: input.billerName,
-    billerId: input.billerId,
-    mobileNumber: input.mobileNumber,
+    category: settled.category,
+    billerName: settled.billerName,
+    billerId: settled.billerId,
+    mobileNumber: settled.mobileNumber,
     previewKey: `SESSION:${input.sessionId}`,
   });
   if (d.points <= 0 && d.cashbackPaise <= 0) return none;
@@ -115,7 +163,8 @@ export async function createBbpsRewardHold(
         points: d.points,
         cashPaise: d.cashbackPaise,
         amountPaise: Math.round(amount * 100),
-        billerName: input.billerName ?? null,
+        billerName: settled.billerName ?? null,
+        setuOrderId: settled.setuOrderId ?? null,
         tier: d.tier,
         expiresAt: new Date(Date.now() + REWARD_HOLD_TTL_MS),
       },
@@ -131,17 +180,31 @@ export async function createBbpsRewardHold(
 export async function resolveBbpsRewardHold(
   userId: string | null | undefined,
   sessionId: string | null | undefined,
-  status: BbpsTxnStatus
+  status: BbpsTxnStatus,
+  setuOrderId?: string | null,
+  /** Pass a transaction client to resolve atomically with the credit. */
+  client?: any,
+  /** Holds created with only a refId (no session / order id) are matched on it. */
+  refId?: string | null
 ): Promise<void> {
-  if (!userId || !sessionId) return;
-  const db = prisma as any;
+  if (!userId || (!sessionId && !setuOrderId && !refId)) return;
+  const db = (client ?? prisma) as any;
   if (!db.rewardHold) return;
   let next: "RELEASED" | "VOIDED" | null = null;
   if (status === BbpsTxnStatus.SUCCESS) next = "RELEASED";
   else if (status === BbpsTxnStatus.FAILED || status === BbpsTxnStatus.REFUNDED) next = "VOIDED";
   if (!next) return;
   await db.rewardHold.updateMany({
-    where: { userId, sessionId, status: "HELD" },
+    where: {
+      userId,
+      status: "HELD",
+      // Prefer the Setu orderId; the session id covers holds created before the order id was known.
+      OR: [
+        ...(setuOrderId ? [{ setuOrderId }] : []),
+        ...(sessionId ? [{ sessionId }] : []),
+        ...(refId ? [{ sessionId: refId }] : []),
+      ],
+    },
     data: { status: next, resolvedAt: new Date() },
   });
 }
