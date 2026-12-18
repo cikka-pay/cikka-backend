@@ -256,7 +256,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
 export const updateOrderStatus = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const sellerId = req.seller!.id;
-  const { status, trackingNumber, courier } = req.body;
+  const { status, courier } = req.body;
 
   const order = await prisma.order.findFirst({
     where: { id, sellerId },
@@ -315,7 +315,8 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     return;
   }
 
-  let assignedAwb = trackingNumber || order.trackingNumber;
+  // The AWB only ever comes from Shipway (booked below or already stored on the order); a client-sent trackingNumber is ignored.
+  let assignedAwb = order.trackingNumber;
   let assignedCourier = courier || order.courier;
   let assignedShipwayOrderId = order.shipwayOrderId;
   let assignedShipwayShipmentId = order.shipwayShipmentId;
@@ -466,7 +467,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       metaWhatsAppService.sendShippingLabelDocument({
         sellerPhone,
         orderNumber: order.orderNumber,
-        awbNumber: assignedAwb,
+        awbNumber: assignedAwb as string,
         courierName: assignedCourier,
         labelUrl,
       }).catch((waErr: any) => {

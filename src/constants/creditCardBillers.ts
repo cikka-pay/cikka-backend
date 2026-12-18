@@ -56,17 +56,17 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   "CUBC00000NATGR": {
     name: "CUB Credit Card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Primary Credit Card Number"
+    cardParamName: "Last 4 digits of Credit Card Number"
   },
   "DBSB00000NATPR": {
     name: "DBS Bank Credit Card",
-    mobileParamName: "Mobile Number",
-    cardParamName: "Last 4 digits of Credit Card Number"
+    mobileParamName: "Registered Mobile Number",
+    cardParamName: "Last 4 digits of Primary Credit Card Number"
   },
   "DCBB00017NATCL": {
     name: "DCB Bank Credit Card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Credit Card Number"
+    cardParamName: "Last 4 digits of Primary Credit Card Number"
   },
   "DHAN00000NAT6X": {
     name: "Dhanlaxmi Bank Limited",
@@ -81,7 +81,7 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   "ESAF00000NATPB": {
     name: "ESAF Bank Credit Card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Credit Card Number"
+    cardParamName: "Last 4 Digits of Primary Credit Card Number"
   },
   "FEDE00000NATDL": {
     name: "Federal Bank Credit Card",
@@ -126,7 +126,7 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   "INDI00000NATFA": {
     name: "Indian bank credit card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Primary Credit Card Number"
+    cardParamName: "Last 4 digits of Credit Card Number"
   },
   "INDU00000NATL1": {
     name: "IndusInd Credit Card",
@@ -151,7 +151,7 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   "ONEB00000NATS1": {
     name: "BOBCARD One Credit Card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Primary Credit Card Number"
+    cardParamName: "Last 4 digits of Credit Card Number"
   },
   "PUNJ00000NATEY": {
     name: "Punjab National Bank Credit Card",
@@ -186,7 +186,7 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   "SOUT00000NAT68": {
     name: "SIB One Credit Card",
     mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Primary Credit Card Number"
+    cardParamName: "Last 4 digits of Credit Card"
   },
   "SURY00000NATNX": {
     name: "Suryoday Small Finance Bank Credit Card",
@@ -195,8 +195,8 @@ export const CC_BILLERS_MAP: Record<string, CCBillerEntry> = {
   },
   "TAMI00027NAT9C": {
     name: "Tamilnad Mercantile Bank Credit Card",
-    mobileParamName: "Registered Mobile Number",
-    cardParamName: "Last 4 digits of Credit Card Number"
+    mobileParamName: "Registered Mobile No",
+    cardParamName: "Last 4 Digits of Credit Card"
   },
   "UNIO00000NATG9": {
     name: "Union Bank of India Credit Card",

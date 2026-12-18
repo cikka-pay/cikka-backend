@@ -4,7 +4,7 @@ export const instantpayStub: InstantPayClient = {
   async verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult> {
     const pan = typeof panOrOptions === "string" ? panOrOptions : panOrOptions.pan;
     const formattedPan = pan.toUpperCase();
-    console.log(`[INSTANTPAY STUB] Verification requested for PAN: ${formattedPan}`);
+    console.log(`[INSTANTPAY STUB] Verification requested for PAN: ${formattedPan.slice(0, 2)}******${formattedPan.slice(-2)}`);
 
     if (formattedPan.endsWith("X")) {
       return {

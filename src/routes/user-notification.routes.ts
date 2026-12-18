@@ -17,7 +17,7 @@ const router = Router();
 
 // Allow ?token= query param on SSE stream (for EventSource clients without custom headers)
 router.use((req: Request, _res: Response, next: NextFunction) => {
-  if (!req.headers.authorization && typeof req.query.token === "string" && req.query.token.trim()) {
+  if (req.path === "/stream" && !req.headers.authorization && typeof req.query.token === "string" && req.query.token.trim()) {
     req.headers.authorization = `Bearer ${req.query.token.trim()}`;
   }
   next();

@@ -137,18 +137,10 @@ export async function fetchCardBillService(
   }
 
   try {
-    // 3. Capture session cookies & active Next.js buildId
-    const initRes = await fetch(`https://billpay.setu.co/${sessionId}`, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
-      },
-    });
-
-    const rawCookies = (initRes.headers as any).getSetCookie
-      ? (initRes.headers as any).getSetCookie()
-      : [initRes.headers.get("set-cookie")].filter(Boolean);
-    const cookieHeader = rawCookies.map((c: string) => c.split(";")[0]).join("; ");
-    const html = await initRes.text();
+    // 3. Open the hosted page and capture session cookies & active Next.js buildId.
+    // Setu sets its session cookies on a redirect hop, so redirects are followed by hand and the cookies of EVERY hop are kept
+    // (reading them only from the final response gave Setu's "invalid-cookie-error" page and no TOTP secret).
+    const { cookieHeader, html } = await openSetuHostedPage(link);
     const buildIdMatch = html.match(/"buildId":"([^"]+)"/);
     const buildId = buildIdMatch ? buildIdMatch[1] : "EOTivP8xDYTyvWRNMSqAo";
 
@@ -285,4 +277,39 @@ export async function fetchCardBillService(
       sessionId,
     };
   }
+}
+
+const SETU_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15";
+
+/** GET the Setu hosted link, following redirects manually and keeping a cookie jar across hops. */
+async function openSetuHostedPage(startUrl: string): Promise<{ cookieHeader: string; html: string }> {
+  const jar = new Map<string, string>();
+  const take = (res: Response) => {
+    const list: string[] = (res.headers as any).getSetCookie
+      ? (res.headers as any).getSetCookie()
+      : [res.headers.get("set-cookie")].filter(Boolean) as string[];
+    for (const sc of list) {
+      const [kv, ...attrs] = sc.split(";");
+      const i = kv.indexOf("=");
+      if (i < 0) continue;
+      const name = kv.slice(0, i).trim();
+      const value = kv.slice(i + 1).trim();
+      if (!value || /max-age=-1/i.test(attrs.join(";"))) jar.delete(name);
+      else jar.set(name, value);
+    }
+  };
+  const header = () => Array.from(jar, ([k, v]) => `${k}=${v}`).join("; ");
+
+  let url = startUrl;
+  for (let hop = 0; hop < 8; hop++) {
+    const res = await fetch(url, { headers: { "User-Agent": SETU_UA, Cookie: header() }, redirect: "manual" });
+    take(res);
+    const loc = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && loc) {
+      url = new URL(loc, url).toString();
+      continue;
+    }
+    return { cookieHeader: header(), html: await res.text() };
+  }
+  throw new Error("Too many redirects opening Setu billpay page");
 }

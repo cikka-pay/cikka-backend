@@ -6,6 +6,7 @@ import { initReturnSellerSlaCron } from "./cron/return-seller-sla.cron";
 import { initReferralCron } from "./cron/referral.cron";
 import { initPaymentHardeningCron } from "./cron/paymentHardening.cron";
 import { initCcartPayoutCron } from "./cron/ccart-payout.cron";
+import { initTokenizeRefundCron } from "./cron/tokenize-refund.cron";
 import { initBbpsRatioCron } from "./cron/bbpsRatio.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
@@ -32,6 +33,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   // Start background cron jobs
   initSettlementCron();
   initCcartPayoutCron();
+  initTokenizeRefundCron();
   initReturnSellerSlaCron();
   initOrderSLACron();
   initReferralCron();

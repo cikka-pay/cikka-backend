@@ -220,7 +220,7 @@ export const razorpayTokenService = {
             razorpayCustomerId: params.customerId,
             razorpayTokenId: tokenId,
             bankName: t.card?.issuer || t.bank || "Card",
-            cardNetwork: t.card?.network || "Visa",
+            cardNetwork: t.card?.network || "Unknown",
             cardType: kind,
             savedFor: scopeForCardKind(kind),
             last4,
@@ -289,7 +289,7 @@ export const razorpayTokenService = {
 
     const cleanPhone = params.phone ? String(params.phone).replace(/\D/g, "").slice(-10) : undefined;
     const bankName = details.card?.issuer || "Card";
-    const cardNetwork = details.card?.network || "Visa";
+    const cardNetwork = details.card?.network || "Unknown";
     // Authoritative type: Razorpay's payment card entity, never a client-claimed value.
     const kind = normalizeCardType(details.card?.type);
     const expiryMonth = details.card?.expiry_month ? String(details.card.expiry_month) : undefined;

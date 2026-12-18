@@ -42,7 +42,7 @@ export async function verifyPanService(dto: VerifyPanDTO) {
     console.log("==================================================");
     console.log(`🔍 [InstantPay PAN Bypass Active]`);
     console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App Dev Bypass"}`);
-    console.log(`PAN: ${formattedPan} -> ZERO HTTP requests to InstantPay API`);
+    console.log(`PAN: ${maskPan(formattedPan)} -> ZERO HTTP requests to InstantPay API`);
     console.log("==================================================");
     return {
       verificationId: `v_pan_dev_${Date.now()}`,
@@ -65,7 +65,7 @@ export async function verifyPanService(dto: VerifyPanDTO) {
 
   console.log("==================================================");
   console.log(`🔍 [InstantPay PAN V1 Verification Result]`);
-  console.log(`PAN: ${formattedPan}`);
+  console.log(`PAN: ${maskPan(formattedPan)}`);
   console.log(`Valid: ${result.valid}`);
   console.log(`Registered Name: ${result.registeredName || "N/A"}`);
   console.log(`Category: ${result.category || "INDIVIDUAL"}`);
@@ -380,4 +380,8 @@ export async function verifyBankAccountService(dto: VerifyBankAccountDTO) {
     isPennyDrop: true,
     status: result.status || "VALID",
   };
+}
+
+function maskPan(p: string): string {
+  return p.length >= 4 ? `${p.slice(0, 2)}******${p.slice(-2)}` : "****";
 }

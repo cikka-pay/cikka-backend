@@ -1952,3 +1952,19 @@ model CardVariantChoiceUser {
   @@id([userId, iin])
   @@map("card_variant_choice_users")
 }
+
+/// Rs 1 card-verification charge: one row per captured payment so a failed refund is retried by a cron, never lost.
+model TokenizeRefund {
+  paymentId     String    @id
+  userId        String
+  status        String    @default("PENDING") // PENDING | REFUNDED | FAILED
+  attempts      Int       @default(0)
+  lastError     String?
+  refundId      String?
+  nextAttemptAt DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@map("tokenize_refunds")
+}

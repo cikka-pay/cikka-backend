@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { refundTokenizeCharge } from "../services/tokenizeRefund.service";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { isRealRazorpayToken, razorpayTokenService, DebitNotAllowedInPayError, normalizeCardType } from "../services/razorpayToken.service";
@@ -254,6 +255,10 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
   const expectedLast4 = String(req.body?.last4 || "").replace(/\D/g, "").slice(-4);
 
+  if (expectedLast4.length !== 4) {
+    res.status(400).json({ success: false, code: "LAST4_REQUIRED", error: "Card last 4 digits are required." });
+    return;
+  }
   if (!razorpayService.verifyPaymentSignature(razorpay_order_id, razorpay_payment_id, razorpay_signature)) {
     res.status(400).json({ success: false, code: "INVALID_SIGNATURE", error: "Card verification failed." });
     return;
@@ -264,10 +269,7 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
 
-  const refund = () =>
-    razorpayService
-      .refundPayment(razorpay_payment_id, TOKENIZE_VERIFY_AMOUNT_PAISE, { purpose: TOKENIZE_PURPOSE })
-      .catch((e: any) => ({ success: false, error: e?.message }));
+  const refund = () => refundTokenizeCharge(razorpay_payment_id, owner.userId);
 
   let saved: Awaited<ReturnType<typeof razorpayTokenService.syncTokenFromPayment>>;
   try {
@@ -288,7 +290,7 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
   }
   const refundRes = await refund();
   if (!refundRes?.success) {
-    console.warn(`[Tokenize] ₹1 verification refund failed for ${razorpay_payment_id}: ${(refundRes as any)?.error || "unknown"}`);
+    console.warn(`[Tokenize] ₹1 refund for ${razorpay_payment_id} failed; queued for automatic retry.`);
   }
 
   if (!saved || !isRealRazorpayToken(saved.razorpayTokenId)) {
@@ -296,7 +298,7 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
   // The card entered on Razorpay must be the Cikka Pay card the user tapped.
-  if (expectedLast4 && saved.last4 !== expectedLast4) {
+  if (saved.last4 !== expectedLast4) {
     if (saved.razorpayCustomerId) {
       await razorpayService.deleteCustomerToken(saved.razorpayCustomerId, saved.razorpayTokenId).catch(() => false);
     }
