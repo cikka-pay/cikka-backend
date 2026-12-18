@@ -76,11 +76,18 @@ describe("POST /api/bbps/session", () => {
   });
 
   it("returns 400 when the phone is not verified", async () => {
+    // The guard is only enforced when STRICT_PHONE_VERIFIED=true in production.
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("STRICT_PHONE_VERIFIED", "true");
+    try {
     findUnique.mockResolvedValueOnce({ id: USER_ID, phone: "+919876543210", phoneVerified: false });
     const res = await request(app).post("/api/bbps/session").set("Authorization", `Bearer ${token()}`).send({});
     expect(res.status).toBe(400);
     expect(res.body).toMatchObject({ success: false, code: "PHONE_NOT_VERIFIED" });
     expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("returns 400 for an invalid redirectTo", async () => {

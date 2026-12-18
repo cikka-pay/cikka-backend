@@ -3,6 +3,7 @@ import { applyRewardBoost } from "./profileCompletion.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "./rewardsCalc.service";
 import { RewardsConfigService } from "./rewardsConfig.service";
+import { resolveRewardMultiplier } from "./cardBillCache.service";
 import { applyEntryTx, walletService, type DbTx } from "./wallet.service";
 
 export interface BbpsRewardSummary {
@@ -100,19 +101,22 @@ export function decideBbpsReward(params: {
   priorSameBillCount: number;
   priorMicroRewardedCount: number;
   canonicalKey: string;
+  /** Golden Hour x streak multiplier (>= 1). Applied only to FULL / TIER1 so NONE / MICRO_CAP stay at 0. Default 1. */
+  multiplier?: number;
 }): { seq: number; tier: BbpsRewardTier; points: number; cashbackPaise: number; slabId: string | null } {
   const seq = params.priorSameBillCount + 1;
   if (seq >= 4) return { seq, tier: "NONE", points: 0, cashbackPaise: 0, slabId: null };
   if (params.amount <= MICRO_PAYMENT_MAX_RUPEES && params.priorMicroRewardedCount >= MICRO_REWARDED_LIMIT) {
     return { seq, tier: "MICRO_CAP", points: 0, cashbackPaise: 0, slabId: null };
   }
-  if (seq >= 2) return { seq, tier: "TIER1", points: TIER1_POINTS, cashbackPaise: 0, slabId: "TIER1" };
+  const mult = params.multiplier && params.multiplier > 1 ? params.multiplier : 1;
+  if (seq >= 2) return { seq, tier: "TIER1", points: Math.round(TIER1_POINTS * mult), cashbackPaise: 0, slabId: "TIER1" };
   const rolled = RewardsCalcService.calculateCikkaPayRewards(params.canonicalKey, params.amount, params.isUtility);
   return {
     seq,
     tier: "FULL",
-    points: rolled.ciPointsEarned,
-    cashbackPaise: Math.round(rolled.cashbackEarned * 100),
+    points: Math.round(rolled.ciPointsEarned * mult),
+    cashbackPaise: Math.round(Math.round(rolled.cashbackEarned * 100) * mult),
     slabId: rolled.slabId ?? null,
   };
 }
@@ -200,11 +204,15 @@ export async function previewBbpsReward(p: {
     at: new Date(),
     amount: p.amount,
   });
+  const mult = await resolveRewardMultiplier({
+    userId: p.userId, billerId: p.billerId, category: p.category, amountPaid: p.amount,
+  }).catch(() => ({ total: 1 }));
   const d = decideBbpsReward({
     amount: p.amount,
     isUtility: isUtilityBillCategory(p.category, p.billerName),
     ...counts,
     canonicalKey: p.previewKey,
+    multiplier: mult.total,
   });
   return { tier: d.tier, points: d.points, cashbackPaise: d.cashbackPaise };
 }
@@ -241,7 +249,17 @@ async function decideAndStore(
       amount,
     });
 
-    const d = decideBbpsReward({ amount, isUtility, priorSameBillCount, priorMicroRewardedCount, canonicalKey });
+    // Golden Hour / streak boost is folded into the stored decision, so the normal EARN_BBPS / EARN_BBPS_CB
+    // ledger rows carry it and reverseBbpsSlabRewards claws it back with the rest. Failure never blocks the reward.
+    const mult = await resolveRewardMultiplier({
+      userId,
+      billerId: row?.billerId ?? txn.billerId ?? null,
+      category: txn.category ?? row?.category ?? null,
+      amountPaid: amount,
+      rawPayload: row?.rawPayload,
+      at: row?.paidOn ?? txn.paidOn ?? undefined,
+    }).catch(() => ({ total: 1 }));
+    const d = decideBbpsReward({ amount, isUtility, priorSameBillCount, priorMicroRewardedCount, canonicalKey, multiplier: mult.total });
     if (txn.id) {
       await db.bbpsTransaction.update({
         where: { id: txn.id },

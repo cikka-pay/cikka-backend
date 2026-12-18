@@ -38,7 +38,7 @@ export async function verifyPanService(dto: VerifyPanDTO) {
   const formattedPan = pan.toUpperCase().trim();
 
   // 1. Explicit dev bypass PAN (AAAAA1111A) — zero InstantPay API calls
-  if (formattedPan === "AAAAA1111A") {
+  if (!config.isProduction && formattedPan === "AAAAA1111A") {
     console.log("==================================================");
     console.log(`🔍 [InstantPay PAN Bypass Active]`);
     console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App Dev Bypass"}`);
@@ -222,78 +222,6 @@ export async function verifyCinService(dto: VerifyCinDTO) {
     companyType: result.companyType || "Private Limited",
     state: result.state || null,
     registrationDate: result.registrationDate || null,
-  };
-}
-
-export interface VerifyAadhaarDTO {
-  aadhaarNumber: string;
-  name?: string;
-  sellerId?: string;
-  userId?: string;
-  externalRef?: string;
-  latitude?: string;
-  longitude?: string;
-}
-
-export async function verifyAadhaarService(dto: VerifyAadhaarDTO) {
-  const { aadhaarNumber, name, sellerId, userId, externalRef, latitude, longitude } = dto;
-
-  if (!aadhaarNumber) {
-    throw new Error(INSTANTPAY_ERRORS.AADHAAR_REQUIRED);
-  }
-
-  const formattedAadhaar = aadhaarNumber.trim();
-  const aadhaarRegex = /^[2-9]{1}[0-9]{11}$/;
-
-  if (!aadhaarRegex.test(formattedAadhaar)) {
-    throw new Error(INSTANTPAY_ERRORS.INVALID_AADHAAR_FORMAT);
-  }
-
-  // Call InstantPay external Aadhaar verification service
-  const result = await instantpayClient.verifyAadhaar({
-    aadhaarNumber: formattedAadhaar,
-    name,
-    externalRef,
-    latitude,
-    longitude,
-  });
-
-  // Store verification record in Prisma DB for audit trail
-  let dbRecord = null;
-  try {
-    if (prisma.aadhaarVerificationRecord) {
-      dbRecord = await prisma.aadhaarVerificationRecord.create({
-        data: {
-          sellerId: sellerId || null,
-          userId: userId || null,
-          aadhaarNumber: formattedAadhaar.replace(/(\d{4})\d{4}(\d{4})/, "$1XXXX$2"),
-          aadhaarHolderName: result.aadhaarHolderName || name || null,
-          state: result.state || null,
-          ageBand: result.ageBand || null,
-          gender: result.gender || null,
-          maskedMobile: result.maskedMobile || null,
-          status: result.status || (result.valid ? "VALID" : "INVALID"),
-          valid: result.valid,
-          rawResponse: result.rawResponse || null,
-        },
-      });
-    }
-  } catch (err: any) {
-    console.warn(`[InstantPay Service Warning] DB Aadhaar logging skipped: ${err.message}`);
-  }
-
-  return {
-    verificationId: dbRecord?.id || `v_aadhaar_${Date.now()}`,
-    valid: result.valid,
-    aadhaarNumber: result.aadhaarNumber,
-    aadhaarHolderName: result.aadhaarHolderName || name || null,
-    state: result.state || null,
-    ageBand: result.ageBand || null,
-    gender: result.gender || null,
-    maskedMobile: result.maskedMobile || null,
-    status: result.status || (result.valid ? "VALID" : "INVALID"),
-    error: result.error,
-    rawResponse: result.rawResponse,
   };
 }
 

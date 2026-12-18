@@ -8,6 +8,7 @@ import { createJobQueue } from "../../lib/jobs";
 import { PgBossAdapter } from "../../lib/jobs/adapters/pgboss";
 import { jobs } from "../../jobs/definitions";
 import { rewardCreditHandler } from "../../jobs/handlers/reward-credit.handler";
+import { dbAvailable } from "../dbAvailable";
 
 const hasDb = Boolean(process.env.DATABASE_URL);
 const USER_ID = "jobs-test-user-0001";
@@ -18,7 +19,7 @@ async function cleanup() {
   await prisma.user.deleteMany({ where: { id: USER_ID } });
 }
 
-describe.skipIf(!hasDb)("reward.credit on pg-boss (integration)", () => {
+describe.skipIf(!dbAvailable)("reward.credit on pg-boss (integration)", () => {
   const queue = createJobQueue({
     jobs,
     adapter: new PgBossAdapter({

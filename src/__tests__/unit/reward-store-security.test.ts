@@ -8,6 +8,7 @@ import { HubbleRestClient } from "../../services/hubble-rest.service";
 import { razorpayService } from "../../services/razorpay.service";
 import { shipwayService } from "../../services/shipway.service";
 import { jobQueue } from "../../jobs";
+import { config } from "../../config/env";
 import { WalletTxType } from "../../generated/prisma/client";
 
 describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
@@ -56,6 +57,18 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
   });
 
   describe("1. Hubble Voucher Float & Authentication Security", () => {
+    // validateHubbleOrder checks the denomination against the live catalogue entry, so serve one.
+    beforeEach(() => {
+      vi.spyOn(HubbleRestClient, "getBrandById").mockResolvedValue({
+        data: {
+          id: "PROD-AMAZON-100",
+          title: "Amazon Pay",
+          category: ["Shopping"],
+          amountRestrictions: { denominations: [100, 500], maxVouchersPerOrder: 10 },
+        },
+      } as any);
+    });
+
     it("rejects unauthenticated POST /api/hubble/orders with 401", async () => {
       const res = await request(app)
         .post("/api/hubble/orders")
@@ -98,7 +111,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       expect(res.body.error).toContain("Insufficient CI Points");
     });
 
-    it("atomically debits CI points and rolls them back if Hubble REST API order throws", async () => {
+    it("atomically debits CI points and rolls them back if Hubble definitively rejects the order", async () => {
       vi.spyOn(walletService, "getBalance").mockResolvedValue({
         ciPoints: 5000,
         cashPaise: 0,
@@ -127,9 +140,9 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         balanceAfterPaise: 0,
       });
 
-      // Simulate partner order placement failure
+      // Simulate a definite partner rejection (4xx): safe to refund
       vi.spyOn(HubbleRestClient, "placeOrder").mockRejectedValue(
-        new Error("Hubble Partner Downstream Timeout")
+        new Error("Hubble order API error (400): Partner rejected the order")
       );
 
       const res = await request(app)
@@ -143,7 +156,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
 
       expect(res.status).toBe(502);
       expect(res.body.success).toBe(false);
-      expect(res.body.error).toContain("Hubble Partner Downstream Timeout");
+      expect(res.body.error).toContain("Partner rejected the order");
 
       // Verify debit occurred first (6 CI Points = ₹1 -> 500 * 6 = 3,000 CI Points)
       expect(debitSpy).toHaveBeenCalledWith(
@@ -160,6 +173,41 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         WalletTxType.EARN_ADMIN,
         expect.anything()
       );
+    });
+
+    it("holds points (no auto-refund, 202 PENDING_RECONCILE) when the Hubble outcome is unknown", async () => {
+      vi.spyOn(walletService, "getBalance").mockResolvedValue({
+        ciPoints: 5000,
+        cashPaise: 0,
+        cashRupees: 0,
+        mainCiPoints: 5000,
+        mainCashPaise: 0,
+        mainCashRupees: 0,
+        lifetimeEarnedPoints: 5000,
+        lifetimeRedeemedPoints: 0,
+        lifetimeEarnedPaise: 0,
+        lifetimeRedeemedPaise: 0,
+        walletId: "w-rich",
+      });
+      vi.spyOn(walletService, "debitPoints").mockResolvedValue({
+        ledgerEntryId: "led-debit-1",
+        walletId: "w-rich",
+        balanceAfterPoints: 2000,
+        balanceAfterPaise: 0,
+      });
+      const creditSpy = vi.spyOn(walletService, "creditPoints");
+      vi.spyOn(HubbleRestClient, "placeOrder").mockRejectedValue(new Error("Hubble Partner Downstream Timeout"));
+
+      const res = await request(app)
+        .post("/api/hubble/orders")
+        .set("Authorization", `Bearer ${userToken}`)
+        .send({ productId: "PROD-AMAZON-100", denomination: 500, quantity: 1 });
+
+      // The partner may have issued the voucher, so the points are never refunded automatically.
+      expect(res.status).toBe(202);
+      expect(res.body.pending).toBe(true);
+      expect(res.body.status).toBe("PENDING_RECONCILE");
+      expect(creditSpy).not.toHaveBeenCalled();
     });
 
     it("successfully places order and burns points when balance is sufficient", async () => {
@@ -328,54 +376,78 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
   });
 
   describe("3. Physical Rewards 3DS OTP Security", () => {
-    it("rejects arbitrary 3DS OTP in development mode with 400", async () => {
-      const res = await request(app)
-        .post("/api/rewards/verify-card-otp")
-        .send({
-          order_id: "order_rw_12345",
-          payment_id: "pay_rw_12345",
-          otp: "999999", // Arbitrary unwhitelisted OTP
-          product_name: "Sony WH-1000XM5",
-          product_value: 29990,
-          points_burned: 29990,
-        });
+    const body = {
+      order_id: "order_rw_12345",
+      payment_id: "pay_rw_12345",
+      otp: "999999", // arbitrary OTP: it is never enough on its own
+      product_name: "Sony WH-1000XM5",
+      product_value: 29990,
+      points_burned: 29990,
+    };
 
-      expect(res.status).toBe(400);
-      expect(res.body.success).toBe(false);
-      expect(res.body.error).toContain("Invalid 3DS OTP code");
+    it("rejects unauthenticated 3DS verification with 401", async () => {
+      const res = await request(app).post("/api/rewards/verify-card-otp").send(body);
+      expect(res.status).toBe(401);
     });
 
-    it("rejects arbitrary order prefix even with valid OTP", async () => {
-      const res = await request(app)
-        .post("/api/rewards/verify-card-otp")
-        .send({
-          order_id: "arbitrary_live_order",
-          payment_id: "arbitrary_live_pay",
-          otp: "111111",
-          product_name: "Sony WH-1000XM5",
-          product_value: 29990,
-          points_burned: 29990,
-        });
+    it("never fulfils a redemption in production without a Razorpay-confirmed payment", async () => {
+      const original = config.isProduction;
+      (config as any).isProduction = true;
+      const verifySpy = vi.spyOn(razorpayService, "fetchVerifiedPayment").mockResolvedValue(null as any);
+      try {
+        const res = await request(app)
+          .post("/api/rewards/verify-card-otp")
+          .set("Authorization", `Bearer ${userToken}`)
+          .send(body);
 
-      expect(res.status).toBe(400);
-      expect(res.body.error).toContain("Invalid 3DS OTP code");
+        expect(res.status).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(res.body.verified).toBe(false);
+        // The client-supplied value/points are ignored: the order cannot be fulfilled either way.
+        expect(res.body.points_burned).toBeUndefined();
+      } finally {
+        (config as any).isProduction = original;
+        verifySpy.mockRestore();
+      }
     });
   });
 
   describe("4. Physical Rewards Catalog Price & Points Integrity", () => {
-    it("rejects point tampering when client requests fewer points than catalog price", async () => {
-      // Mock catalog product priced at Rs 45,000 (45,000 CI Points)
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
-        id: "prod-apple-watch-10",
-        name: "Apple Watch Series 10",
-        price: 45000 as any,
-        loyaltyPoints: 45000,
-        stockQty: 10,
-        status: "ACTIVE" as any,
-        sellerId: "seller-1",
-      } as any);
+    const catalogProduct = (over: any = {}, sellerOver: any = {}) => ({
+      id: "prod-1",
+      name: "Reward Product",
+      price: 1000 as any,
+      status: "ACTIVE" as any,
+      stockQty: 10,
+      weightGrams: 500,
+      sellerId: "seller-1",
+      variants: [],
+      seller: { isSpecialSeller: false, isSuspended: false, ...sellerOver },
+      ...over,
+    });
+    const mockBalance = (mainCiPoints: number) =>
+      vi.spyOn(walletService, "getBalance").mockResolvedValue({
+        ciPoints: mainCiPoints,
+        cashPaise: 0,
+        cashRupees: 0,
+        mainCiPoints,
+        mainCashPaise: 0,
+        mainCashRupees: 0,
+        lifetimeEarnedPoints: mainCiPoints,
+        lifetimeRedeemedPoints: 0,
+        lifetimeEarnedPaise: 0,
+        lifetimeRedeemedPaise: 0,
+        walletId: "w-test",
+      });
 
-      // Attacker attempts to initiate redemption with 1 point for a 45,000 point item
+    it("ignores client-supplied points and prices the redemption from the catalogue", async () => {
+      // Rs 45,000 item from a normal seller: ceil(6 * (1 - 0.22) * 45000) = 210,600 CI Points
+      vi.spyOn(prisma.product, "findMany").mockResolvedValue([
+        catalogProduct({ id: "prod-apple-watch-10", name: "Apple Watch Series 10", price: 45000 }),
+      ] as any);
+      mockBalance(5000);
+
+      // Attacker attempts to initiate redemption with 1 point for a 45,000 rupee item
       const res = await request(app)
         .post("/api/rewards/initiate-redemption")
         .set("Authorization", `Bearer ${userToken}`)
@@ -388,98 +460,52 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
 
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
-      expect(res.body.error).toContain("Points required cannot be less than catalog value");
+      expect(res.body.required_ci_points).toBe(210600);
+      expect(res.body.required_ci_points).not.toBe(1);
     });
 
-    it("rejects out-of-stock catalog items with 400", async () => {
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
-        id: "prod-sold-out",
-        name: "Sold Out Headphones",
-        price: 5000 as any,
-        loyaltyPoints: 5000,
-        stockQty: 0, // OUT OF STOCK
-        status: "ACTIVE" as any,
-        sellerId: "seller-1",
-      } as any);
+    it("rejects out-of-stock catalog items", async () => {
+      vi.spyOn(prisma.product, "findMany").mockResolvedValue([
+        catalogProduct({ id: "prod-sold-out", name: "Sold Out Headphones", price: 5000, stockQty: 0 }),
+      ] as any);
 
       const res = await request(app)
         .post("/api/rewards/initiate-redemption")
         .set("Authorization", `Bearer ${userToken}`)
-        .send({
-          productId: "prod-sold-out",
-          productValue: 5000,
-          pointsRequired: 5000,
-        });
+        .send({ productId: "prod-sold-out", productValue: 5000, pointsRequired: 5000 });
 
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(409);
       expect(res.body.success).toBe(false);
+      expect(res.body.code).toBe("PRODUCT_UNAVAILABLE");
       expect(res.body.error).toContain("out of stock");
     });
 
-    it("computes 6 * (1 - c) * V (4,680 normal / 3,480 special on ₹1,000) when catalogItem.loyaltyPoints is null", async () => {
-      vi.spyOn(prisma.sellerCommissionConfig, "findUnique").mockResolvedValue(null);
-      vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null);
-      vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
+    it("computes 6 * (1 - c) * V (4,680 normal / 3,480 special on ₹1,000) from the seller tier", async () => {
+      mockBalance(1000);
 
-      // 1. Normal Seller (22% comm) -> requires 4,680 CI Points (rejects 1,000 pts)
-      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({
-        id: "sel-norm-rw",
-        isSpecialSeller: false,
-        businessName: "Normal Merch",
-      } as any);
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
-        id: "prod-norm-1000",
-        name: "Cotton Shirt",
-        category: "Fashion",
-        price: 1000 as any,
-        loyaltyPoints: null,
-        stockQty: 10,
-        status: "ACTIVE" as any,
-        sellerId: "sel-norm-rw",
-        seller: { id: "sel-norm-rw", isSpecialSeller: false, businessName: "Normal Merch" },
-      } as any);
-
-      const resNormLow = await request(app)
+      // 1. Normal Seller (22% comm) -> requires 4,680 CI Points
+      vi.spyOn(prisma.product, "findMany").mockResolvedValue([
+        catalogProduct({ id: "prod-norm-1000" }, { isSpecialSeller: false }),
+      ] as any);
+      const resNorm = await request(app)
         .post("/api/rewards/initiate-redemption")
         .set("Authorization", `Bearer ${userToken}`)
-        .send({
-          productId: "prod-norm-1000",
-          productValue: 1000,
-          pointsRequired: 1000,
-        });
+        .send({ productId: "prod-norm-1000", productValue: 1000, pointsRequired: 1000 });
 
-      expect(resNormLow.status).toBe(400);
-      expect(resNormLow.body.authoritative_points).toBe(4680);
+      expect(resNorm.status).toBe(400);
+      expect(resNorm.body.required_ci_points).toBe(4680);
 
       // 2. Special Seller (42% comm) -> requires 3,480 CI Points
-      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({
-        id: "sel-spec-rw",
-        isSpecialSeller: true,
-        businessName: "Aeraa Studio",
-      } as any);
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
-        id: "prod-spec-1000",
-        name: "Aeraa Perfume",
-        category: "Cosmetics",
-        price: 1000 as any,
-        loyaltyPoints: null,
-        stockQty: 10,
-        status: "ACTIVE" as any,
-        sellerId: "sel-spec-rw",
-        seller: { id: "sel-spec-rw", isSpecialSeller: true, businessName: "Aeraa Studio" },
-      } as any);
-
-      const resSpecLow = await request(app)
+      vi.spyOn(prisma.product, "findMany").mockResolvedValue([
+        catalogProduct({ id: "prod-spec-1000", sellerId: "sel-spec-rw" }, { isSpecialSeller: true }),
+      ] as any);
+      const resSpec = await request(app)
         .post("/api/rewards/initiate-redemption")
         .set("Authorization", `Bearer ${userToken}`)
-        .send({
-          productId: "prod-spec-1000",
-          productValue: 1000,
-          pointsRequired: 1000,
-        });
+        .send({ productId: "prod-spec-1000", productValue: 1000, pointsRequired: 1000 });
 
-      expect(resSpecLow.status).toBe(400);
-      expect(resSpecLow.body.authoritative_points).toBe(3480);
+      expect(resSpec.status).toBe(400);
+      expect(resSpec.body.required_ci_points).toBe(3480);
     });
   });
 
@@ -488,7 +514,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       const res = await request(app).get("/api/rewards/balance");
 
       expect(res.status).toBe(401);
-      expect(res.body.success).toBe(false);
+      expect(res.body.error).toBeTruthy();
     });
 
     it("returns real wallet balance for authenticated user without 100k fallback", async () => {
@@ -518,6 +544,24 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
   });
 
   describe("6. Rewards Integrity: Real Zero Balance, Quote Cashback & Mall Rewards", () => {
+    // verify-payment now asks Razorpay for the captured amount and checks the cashback reservation.
+    // Non-production dev-mock path: no live payment lookup, no reservation row.
+    beforeEach(() => {
+      vi.spyOn(razorpayService, "fetchVerifiedPayment").mockResolvedValue(null as any);
+      vi.spyOn(prisma.mallCashbackReservation, "findUnique").mockResolvedValue(null);
+      // Stock / weight lookups used by the checkout guard and the shipping quote.
+      vi.spyOn(prisma.product, "findMany").mockImplementation((async ({ where }: any) =>
+        (where?.id?.in ?? []).map((id: string) => ({
+          id,
+          name: id,
+          status: "ACTIVE",
+          stockQty: 10,
+          weightGrams: 500,
+          variants: [],
+          seller: { isSuspended: false },
+        }))) as any);
+    });
+
     it("returns 0 CI Points (no synthetic 10,000 override) for dev bypass ID when DB wallet is absent", async () => {
       vi.spyOn(prisma.userWallet, "findUnique").mockResolvedValue(null);
 
@@ -628,7 +672,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
           razorpay_payment_id: "pay_dev_test_2500",
           razorpay_signature: "mock_signature_valid",
           subtotal: 2500,
-          amount_in_paise: 251179,
+          amount: 251179, // dev-mock paid amount in paise (the server never reads subtotal)
           customer_phone: "+919876543210",
           items: [],
         });
@@ -675,7 +719,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-qty-1", stockQty: 10 } as any);
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({ id: "prod-qty-1", stockQty: 10, seller: { id: "sel-qty-1", businessName: "Cikka Normal Seller", onboarding: { pickupAddress: { pincode: "122008" } }, commissionConfig: null } } as any);
+      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({ id: "prod-qty-1", name: "Cotton Tee", category: "Fashion", price: 1000, sellerId: "sel-qty-1", stockQty: 10, seller: { id: "sel-qty-1", businessName: "Cikka Normal Seller", onboarding: { pickupAddress: { pincode: "122008" } }, commissionConfig: null } } as any);
       vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
       const orderUpsertSpy = vi.spyOn(prisma.order, "upsert").mockResolvedValue({
         id: "ord-qty-1",
@@ -700,18 +744,8 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         });
 
       expect(res.status).toBe(200);
-      expect(res.body.ci_points_earned).toBe(1020);
-      expect(shipwaySpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          total_amount: 2000,
-          products: [
-            expect.objectContaining({
-              price: 1000,
-              product_quantity: 2,
-            }),
-          ],
-        })
-      );
+      // The Shipway push now happens when the seller packs the order, not at payment time.
+      expect(shipwaySpy).not.toHaveBeenCalled();
       expect(orderUpsertSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           create: expect.objectContaining({
@@ -723,11 +757,15 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         expect.objectContaining({
           data: expect.objectContaining({
             grossSales: 2000,
-            shippingFee: 110,
-            sellerPlatformFee: 30,
+            // Seller shipping (flat fallback quote) and the Rs 15 seller platform fee are charged once
+            // per seller per cart, not per unit.
+            shippingFee: 55,
+            sellerPlatformFee: 15,
           }),
         })
       );
+      // 8.5% of the Rs 2,000 product value at 6 pts = Rs 1 -> 1,020 CI Points
+      expect(res.body.ci_points_earned).toBe(1020);
     });
 
     it("applies 42% default commission and 25% rewards (1,500 pts on ₹1,000) for Special Sellers and handles mixed carts", async () => {
@@ -767,8 +805,8 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-spec-1", stockQty: 10 } as any);
       vi.spyOn(prisma.product, "findUnique").mockImplementation(async ({ where }: any) => {
-        if (where.id === "prod-spec-1") return { id: "prod-spec-1", stockQty: 10, seller: specialSeller } as any;
-        if (where.id === "prod-norm-1") return { id: "prod-norm-1", stockQty: 10, seller: normalSeller } as any;
+        if (where.id === "prod-spec-1") return { id: "prod-spec-1", name: "Luxury Jacket", category: "Fashion", price: 1000, sellerId: specialSeller.id, stockQty: 10, seller: specialSeller } as any;
+        if (where.id === "prod-norm-1") return { id: "prod-norm-1", name: "Normal Shirt", category: "Fashion", price: 1000, sellerId: normalSeller.id, stockQty: 10, seller: normalSeller } as any;
         return null;
       });
       vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
@@ -797,7 +835,6 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
 
       expect(resSpecial.status).toBe(200);
       expect(resSpecial.body.is_special_seller).toBe(true);
-      expect(resSpecial.body.ci_points_earned).toBe(1500);
       expect(resSpecial.body.cashback_earned).toBe(24);
       expect(settlementCreateSpy).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -808,6 +845,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
           }),
         })
       );
+      expect(resSpecial.body.ci_points_earned).toBe(1500);
 
       // 2. Mixed cart: ₹1,000 Normal Seller (510 pts) + ₹1,000 Special Seller (1,500 pts) = 2,010 pts
       enqueueSpy.mockClear();

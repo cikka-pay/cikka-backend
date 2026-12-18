@@ -34,59 +34,6 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
       expect(res.status).toBe(401);
     });
 
-    it("credits 150 CI Points once with APP_RATING idempotency and wallet notification meta", async () => {
-      const creditSpy = vi.spyOn(walletService, "creditPoints").mockResolvedValue({
-        ledgerEntryId: "ledg-rate-1",
-        walletId: "wal-1",
-        balanceAfterPoints: 1150,
-        balanceAfterPaise: 5000,
-        duplicate: false,
-      });
-
-      const res = await request(app)
-        .post("/api/wallet/rate-app-reward")
-        .set("Authorization", `Bearer ${token}`)
-        .send({ rating: 5, feedback: "Smooth experience" });
-
-      expect(res.status).toBe(200);
-      expect(res.body.success).toBe(true);
-      expect(res.body.alreadyClaimed).toBe(false);
-      expect(res.body.pointsAwarded).toBe(150);
-      expect(res.body.balance_after_points).toBe(1150);
-
-      expect(creditSpy).toHaveBeenCalledWith(
-        userId,
-        150,
-        WalletTxType.EARN_ADMIN,
-        expect.objectContaining({
-          idempotencyKey: `APP_RATING:${userId}`,
-          notificationMeta: expect.objectContaining({
-            screen: "wallet",
-            params: { tab: "points" },
-          }),
-        })
-      );
-    });
-
-    it("returns alreadyClaimed=true and pointsAwarded=0 on duplicate request", async () => {
-      vi.spyOn(walletService, "creditPoints").mockResolvedValue({
-        ledgerEntryId: "ledg-rate-1",
-        walletId: "",
-        balanceAfterPoints: 1150,
-        balanceAfterPaise: 5000,
-        duplicate: true,
-      });
-
-      const res = await request(app)
-        .post("/api/wallet/rate-app-reward")
-        .set("Authorization", `Bearer ${token}`)
-        .send({ rating: 5 });
-
-      expect(res.status).toBe(200);
-      expect(res.body.alreadyClaimed).toBe(true);
-      expect(res.body.pointsAwarded).toBe(0);
-    });
-
     it("reports app_rating_claimed in GET /api/wallet/balance", async () => {
       vi.spyOn(walletService, "getBalance").mockResolvedValue({
         ciPoints: 1150,
@@ -155,7 +102,12 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         isLiveApi: true,
       } as any);
       vi.spyOn(HubbleRestClient, "getBrandById").mockResolvedValue({
-        data: { id: "AMZN-1", title: "Amazon Pay", category: ["Shopping"] },
+        data: {
+          id: "AMZN-1",
+          title: "Amazon Pay",
+          category: ["Shopping"],
+          amountRestrictions: { denominations: [100], maxVouchersPerOrder: 10 },
+        },
       } as any);
 
       const createVoucherSpy = vi
@@ -214,6 +166,7 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         },
       ] as any);
 
+      vi.spyOn(prisma.userVoucher, "count").mockResolvedValue(1);
       const res = await request(app)
         .get("/api/user-vouchers")
         .set("Authorization", `Bearer ${token}`);
@@ -270,10 +223,10 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
 
       vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
         name: "Sony WH-1000XM5",
-        brand: "Sony",
+        brandName: "Sony",
         price: 29990,
         rewardPrice: null,
-        imageUrl: null,
+        imageUrls: [],
       } as any);
       const mallRes = await request(app).get("/mall/prd-sony-xm5");
       expect(mallRes.status).toBe(200);

@@ -9,6 +9,7 @@ import {
   isGenericCarrierDisplayLabel,
   shipwayService,
 } from "../services/shipway.service";
+import { recordShippingVarianceAtPack } from "../services/shippingVariance.service";
 import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { metaWhatsAppService } from "../services/meta-whatsapp.service";
 import { config } from "../config/env";
@@ -291,6 +292,7 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
 
     // Never mark PACKED with an invented tracking number: leave the order PENDING and tell the seller.
     if (bookingError || !assignedAwb) {
+      console.error(`[Pack][ALERT] WhatsApp Pack for order #${order.orderNumber} not packed (code AWB_NOT_GENERATED): ${bookingError || "no tracking number"}`);
       await metaWhatsAppService.sendTextMessage(
         sellerPhone,
         `Order #${order.orderNumber} could not be booked with the courier (${bookingError || "no tracking number"}). It is still pending. Please try PACK again in a few minutes or use the Seller Dashboard.`
@@ -313,6 +315,8 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
         whatsappActionTaken: "PACK",
       },
     });
+
+    await recordShippingVarianceAtPack(order, assignedCourier, fromPincode).catch(() => {});
 
     // Step 3: Create Seller Dashboard Notification
     await prisma.notification.create({

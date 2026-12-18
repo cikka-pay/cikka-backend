@@ -12,6 +12,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { bookReversePickup as bookReturnPickup, ReversePickupError } from "../services/reversePickup.service";
 import { canTransition, startDeliveryHold } from "../services/orderStatusMachine";
+import { resolvePackAwb } from "../services/packBooking.service";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
 import { getReturnWindowDays } from "../services/orderRewardLock.service";
 import { restockOrderItems, settleRtoReversal, settleOrderCancellation, markRtoReversalPending, finalizeReturnRefund } from "../services/orderSettlement.service";
@@ -105,7 +106,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
   }
 
   // Push to Shipway and request real carrier AWB allocation & manifest
-  const pushRes = await shipwayService.pushOrderData({
+  const outcome = await resolvePackAwb(order.trackingNumber, () => shipwayService.pushOrderData({
     order_id: order.orderNumber,
     carrier_name: selectedCarrier?.courier_name,
     carrier_id: selectedCarrier?.carrier_id,
@@ -126,19 +127,27 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
       product_code: it.product?.sku || it.productId,
       product_quantity: it.quantity,
     })),
-  });
+  }));
 
-  if (pushRes.status === "failed" || !pushRes.awb_number) {
+  if (!outcome.ok) {
+    if (outcome.code === "AWB_NOT_GENERATED") {
+      console.error(`[Dispatch][ALERT] Shipway returned success without an AWB for order #${order.orderNumber}; order left ${order.status}.`);
+      res.status(502).json({ success: false, code: "AWB_NOT_GENERATED", retryable: true, error: outcome.message });
+      return;
+    }
     res.status(400).json({
       success: false,
-      error: `Shipway Dispatch Failed: ${pushRes.message || "Could not allocate official carrier AWB from Shipway. Please verify courier credentials and balance."}`,
+      error: `Shipway Dispatch Failed: ${outcome.message || "Could not allocate official carrier AWB from Shipway. Please verify courier credentials and balance."}`,
     });
     return;
   }
 
-  const realAwb = pushRes.awb_number;
-  const courierTitle = pushRes.carrier_name || selectedCarrier?.courier_name || "Shipway Partner";
-  const labelUrl = pushRes.label_url || `https://app.shipway.com/label/${encodeURIComponent(realAwb)}`;
+  // Idempotent: an order that already has an AWB reuses it (no second booking).
+  const pushRes = outcome.push;
+  const realAwb = outcome.awb;
+  const courierTitle = pushRes?.carrier_name || selectedCarrier?.courier_name || order.courier || "Shipway Partner";
+  // Never fabricate a label URL: only what Shipway returned (or what we stored earlier).
+  const labelUrl = pushRes?.label_url || order.shippingLabelUrl || null;
 
   // Update Order in database with official carrier details & SHIPPED (In Transit) status
   const updatedOrder = await prisma.order.update({
@@ -147,9 +156,9 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
       status: OrderStatus.SHIPPED,
       trackingNumber: realAwb,
       courier: courierTitle,
-      ...(pushRes.shipway_order_id ? { shipwayOrderId: pushRes.shipway_order_id } : {}),
-      ...(pushRes.shipway_shipment_id ? { shipwayShipmentId: pushRes.shipway_shipment_id } : {}),
-      shippingLabelUrl: labelUrl,
+      ...(pushRes?.shipway_order_id ? { shipwayOrderId: pushRes.shipway_order_id } : {}),
+      ...(pushRes?.shipway_shipment_id ? { shipwayShipmentId: pushRes.shipway_shipment_id } : {}),
+      ...(labelUrl ? { shippingLabelUrl: labelUrl } : {}),
     },
     include: { items: { include: { product: true } } },
   });
@@ -197,7 +206,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     order: updatedOrder,
     trackingNumber: realAwb,
     courier: courierTitle,
-    labelUrl: `https://app.shipway.com/label/${encodeURIComponent(realAwb)}`,
+    labelUrl,
   });
 });
 

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import https from 'https';
 import dns from 'dns';
+import { requirePhone } from '../utils/buyerPhone';
 
 dotenv.config();
 
@@ -2139,8 +2140,7 @@ export class HubbleRestClient {
     const { data: brand } = await this.getBrandById(dto.productId);
     const cardType = brand?.cardType || 'CARD_AND_PIN_NO_SECURED';
 
-    const rawPhone = String(dto.customerDetails?.phoneNumber || '9876543210').replace(/\D/g, '').slice(-10);
-    const sanitizedPhone = /^[6-9]\d{9}$/.test(rawPhone) ? rawPhone : '9876543210';
+    const sanitizedPhone = requirePhone(dto.customerDetails?.phoneNumber);
 
     const payload = {
       productId: dto.productId,
@@ -2312,7 +2312,7 @@ export class HubbleRestClient {
     const rewards = [
       {
         id: 'hr_01',
-        userId: 'cikka_9876543210',
+        userId: 'cikka_demo_user',
         userName: 'Aarav Patel',
         rewardName: 'Myntra ₹500 E-Voucher',
         pointsRedeemed: 500,

@@ -7,6 +7,8 @@ import { RewardsCalcService } from '../services/rewardsCalc.service';
 import { prisma } from '../config/prisma';
 import { WalletTxType } from '../generated/prisma/client';
 import { createUserNotificationSafely } from '../utils/userNotifications';
+import { requirePhone, cleanIndianMobile } from '../utils/buyerPhone';
+import { config } from '../config/env';
 
 export const HUBBLE_MAX_QUANTITY = 10;
 
@@ -121,7 +123,8 @@ export class HubbleController {
       const { phone, userId, name, email } = req.body || {};
 
       // User session fallback (authenticated user preferred)
-      const userPhone = dbUser?.phone?.replace(/\D/g, '').slice(-10) || phone || (req as any).user?.phone || '9876543210';
+      // Real phone only (account, then request); production never invents one.
+      const userPhone = requirePhone(dbUser?.phone, phone, (req as any).user?.phone);
       const userIdentifier = dbUser?.id || userId || (req as any).user?.id || `cikka_${userPhone}`;
       const userName = dbUser?.name || name || (req as any).user?.name || 'Cikka User';
       const userEmail = dbUser?.email || email || (req as any).user?.email || `${userPhone}@cikka.app`;
@@ -147,6 +150,10 @@ export class HubbleController {
       });
     } catch (error: any) {
       console.error('[HubbleController] Failed to generate SSO token:', error);
+      if (error?.code === 'PHONE_REQUIRED') {
+        res.status(400).json({ success: false, code: 'PHONE_REQUIRED', error: error.message });
+        return;
+      }
       res.status(500).json({
         success: false,
         error: error.message || 'Failed to generate Hubble SSO token',
@@ -523,6 +530,16 @@ export class HubbleController {
         return;
       }
 
+      // Real buyer phone must exist BEFORE points are debited (no invented number, flag N8).
+      {
+        const buyer = await prisma.user.findUnique({ where: { id: authUserId }, select: { phone: true } });
+        const effectivePhone = customerDetails ? customerDetails.phoneNumber : (buyer?.phone || (req as any).user?.phone);
+        if (config.isProduction && !cleanIndianMobile(effectivePhone)) {
+          res.status(400).json({ success: false, code: 'PHONE_REQUIRED', error: 'A verified mobile number is required. Please add your phone number to your profile.' });
+          return;
+        }
+      }
+
       // 2. Generate unique order reference and atomically debit points BEFORE calling partner
       const orderReference = `hubble_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       let debitResult;
@@ -565,7 +582,7 @@ export class HubbleController {
           ],
           customerDetails: customerDetails || {
             name: user?.name || (req as any).user?.name || 'Cikka Member',
-            phoneNumber: (user?.phone || (req as any).user?.phone || '9876543210').replace(/\D/g, '').slice(-10),
+            phoneNumber: requirePhone(user?.phone, (req as any).user?.phone),
             email: user?.email || (req as any).user?.email || 'member@cikka.app',
           },
         });

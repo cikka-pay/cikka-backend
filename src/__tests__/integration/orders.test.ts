@@ -3,8 +3,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { cleanTestData, createTestSeller } from "../helpers";
+import { dbAvailable } from "../dbAvailable";
 
-describe("Orders API", () => {
+describe.skipIf(!dbAvailable)("Orders API", () => {
   let token = "";
   let sellerId = "";
   let order1Id = "";

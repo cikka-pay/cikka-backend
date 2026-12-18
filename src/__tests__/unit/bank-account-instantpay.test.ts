@@ -3,14 +3,20 @@ import request from "supertest";
 import app from "../../app";
 import { instantpayClient } from "../../external";
 import { signSellerToken } from "../../utils/jwt";
+import { prisma } from "../../config/prisma";
 import { resetPennyDropLimiter } from "../../services/pennydrop-limiter.service";
 
 describe("InstantPay Penny Drop Bank Account Verification API Integration", () => {
   let verifyBankSpy: any;
+  let countSpy: any;
+  let createSpy: any;
   const authHeader = `Bearer ${signSellerToken("test-seller-123")}`;
 
   beforeEach(() => {
     resetPennyDropLimiter();
+    // Keep the test hermetic: the limiter/persistence must not read or write a real database.
+    countSpy = vi.spyOn(prisma.bankAccountVerificationRecord, "count").mockResolvedValue(0 as any);
+    createSpy = vi.spyOn(prisma.bankAccountVerificationRecord, "create").mockResolvedValue({ id: "test-record" } as any);
     verifyBankSpy = vi.spyOn(instantpayClient, "verifyBankAccount").mockImplementation(async (options: any) => {
       const acc = options.accountNumber.trim();
       const ifsc = options.bankIfsc.trim().toUpperCase();
@@ -42,6 +48,8 @@ describe("InstantPay Penny Drop Bank Account Verification API Integration", () =
 
   afterEach(() => {
     verifyBankSpy.mockRestore();
+    countSpy.mockRestore();
+    createSpy.mockRestore();
   });
 
   it("should reject requests with missing account number or IFSC", async () => {

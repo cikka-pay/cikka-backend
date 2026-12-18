@@ -1,12 +1,15 @@
 import { Request, Response } from "express";
 import dns from "dns/promises";
 import { prisma } from "../config/prisma";
+import { DEV_PLACEHOLDER_PHONE } from "../utils/buyerPhone";
+import { config } from "../config/env";
 import { asyncHandler } from "../utils/asyncHandler";
 import { uploadFile } from "../services/upload.service";
 import * as onboardingService from "../services/onboarding.service";
 import { BUSINESS_TYPE_MAP, FULFILLMENT_TYPE_MAP, SETTLEMENT_CYCLE_MAP } from "../utils/enumMaps";
 import { sendSellerWaitlistEmail } from "../utils/resend";
 import { generateApplicationId } from "../services/auth.service";
+import { parseIsoDate } from "../validations/onboarding.validation";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import {
@@ -267,7 +270,7 @@ export const updateStep3 = asyncHandler(async (req: Request, res: Response) => {
       signatoryName: data.signatoryName,
       signatoryTitle: data.signatoryTitle,
       signatoryPersonalPan: data.signatoryPersonalPan,
-      signatoryAadhaar: data.signatoryAadhaar,
+      ...(data.signatoryDob ? { signatoryDob: parseIsoDate(data.signatoryDob)! } : {}),
       signatoryMobile: data.signatoryMobile,
       signatoryEmail: resolvedEmail,
       completedSteps: 3,
@@ -277,7 +280,7 @@ export const updateStep3 = asyncHandler(async (req: Request, res: Response) => {
       signatoryName: data.signatoryName,
       signatoryTitle: data.signatoryTitle,
       signatoryPersonalPan: data.signatoryPersonalPan,
-      signatoryAadhaar: data.signatoryAadhaar,
+      ...(data.signatoryDob ? { signatoryDob: parseIsoDate(data.signatoryDob)! } : {}),
       signatoryMobile: data.signatoryMobile,
       signatoryEmail: resolvedEmail,
       completedSteps: 3,
@@ -295,22 +298,6 @@ export const updateStep3 = asyncHandler(async (req: Request, res: Response) => {
   res.json(onboarding);
 });
 
-export const sendAadhaarOtp = asyncHandler(async (req: Request, res: Response) => {
-  const { aadhaar, mobile } = req.body;
-  const result = await onboardingService.sendAadhaarOtp(aadhaar, mobile);
-  res.json(result);
-});
-
-export const verifyAadhaarOtp = asyncHandler(async (req: Request, res: Response) => {
-  const sellerId = req.seller!.id;
-  const { referenceId, otp } = req.body;
-  const result = await onboardingService.verifyAadhaarOtp(sellerId, referenceId, otp);
-  if (!result.valid) {
-    res.status(400).json({ error: "Invalid OTP" });
-    return;
-  }
-  res.json(result);
-});
 
 export const updateStep4 = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -362,7 +349,7 @@ export const updateStep4 = asyncHandler(async (req: Request, res: Response) => {
         businessName: seller?.businessName || onboarding.businessName || "Merchant Partner",
         businessType: onboarding.businessType as any,
         email: targetEmail,
-        phone: seller?.phone || "9876543210",
+        phone: seller?.phone || (config.isProduction ? "" : DEV_PLACEHOLDER_PHONE),
         signatoryName: onboarding.signatoryName || undefined,
         bankAccountNumber: data.bankAccountNumber,
         bankIfsc: data.bankIfsc,

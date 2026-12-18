@@ -455,38 +455,6 @@ paths:
       responses:
         "200":
           description: Success
-  /onboarding/kyb/send-aadhaar-otp:
-    post:
-      tags: [Onboarding]
-      summary: Send Aadhaar OTP
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                aadhaarNumber:
-                  type: string
-      responses:
-        "200":
-          description: Success
-  /onboarding/kyb/verify-aadhaar-otp:
-    post:
-      tags: [Onboarding]
-      summary: Verify Aadhaar OTP
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                otp:
-                  type: string
-      responses:
-        "200":
-          description: Success
   /onboarding/step/4:
     patch:
       tags: [Onboarding]

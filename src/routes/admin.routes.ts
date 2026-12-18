@@ -15,6 +15,16 @@ router.use(requireAdminAuth);
 
 router.get("/auth/me", adminAuth.getAdminProfile);
 
+// BBPS Fetches:Payments (5:1) monitor — rolling 30 days.
+router.get("/bbps/ratio", async (_req, res, next) => {
+  try {
+    const { computeBbpsRatio } = await import("../services/cardBillCache.service");
+    res.json({ success: true, ...(await computeBbpsRatio()) });
+  } catch (e) {
+    next(e);
+  }
+});
+
 // Seller Verification & Onboarding Feed Routes
 router.get("/onboarding/applications", adminOnboarding.getApplications);
 router.get("/onboarding/applications/:sellerId", adminOnboarding.getApplicationById);
@@ -81,5 +91,13 @@ router.get("/rewards/audit", rewardsCfg.listAudit);
 router.get("/rewards/sellers", rewardsCfg.listSellers);
 router.put("/rewards/sellers/:id/special", rewardsCfg.setSpecialSeller);
 router.get("/rewards/analytics", rewardsCfg.analytics);
+
+// C-Cart per-redemption cost ledger report
+import { ccartCostReport } from "../controllers/admin-ccart-cost.controller";
+router.get("/ccart/cost-report", ccartCostReport);
+
+// Shipway logistics stats (real DB aggregates)
+import { logisticsStats } from "../controllers/admin-logistics.controller";
+router.get("/logistics/stats", logisticsStats);
 
 export default router;

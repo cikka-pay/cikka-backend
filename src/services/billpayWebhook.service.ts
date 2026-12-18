@@ -28,6 +28,7 @@ import { Prisma, BbpsTxnStatus } from "../generated/prisma/client";
 import type { BbpsTransaction } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { creditBbpsSlabRewards, reverseBbpsSlabRewards } from "./billpayRewards.service";
+import { applyCardPaymentToCache } from "./cardBillCache.service";
 import { resolveBbpsRewardHold } from "./rewardHold.service";
 
 // ── Config (read lazily from env; wired into src/config/env.ts separately) ────────────
@@ -497,7 +498,7 @@ async function applyRewards(
   txn: Pick<
     BbpsTransaction,
     "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
-  > & { sessionId?: string | null }
+  > & { sessionId?: string | null; billerId?: string | null; paidOn?: Date | null; rawPayload?: unknown }
 ): Promise<void> {
   if (!txn.userId && event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
     // User not resolvable yet: remember the reward so the sweep applies it once userId is backfilled.
@@ -517,6 +518,20 @@ async function applyRewards(
   }
 
   if (event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
+    // Minus logic: reduce the cached card bill, reset the fetch ladder, bump the streak (idempotent per txn, never blocks rewards).
+    try {
+      await applyCardPaymentToCache({
+        userId: txn.userId,
+        txnId: txn.id,
+        billerId: txn.billerId,
+        category: txn.category,
+        amountPaid: Number(txn.amountPaid ?? txn.billAmount ?? 0),
+        rawPayload: txn.rawPayload,
+        paidAt: txn.paidOn ?? null,
+      });
+    } catch (e: any) {
+      console.error(`[BillPay webhook] card cache update failed for txn ${txn.id}: ${e?.message || e}`);
+    }
     // Credit + hold release in ONE transaction (no double-count, no dip); hold released only after all parts credited.
     await creditBbpsSlabRewards(txn, {
       releaseHold: (tx) => resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status, txn.setuOrderId, tx, txn.refId),

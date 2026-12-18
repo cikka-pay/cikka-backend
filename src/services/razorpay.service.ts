@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import Razorpay from "razorpay";
 import { config } from "../config/env";
+import { requirePhone } from "../utils/buyerPhone";
 
 function getRazorpayClient() {
   const key_id = (process.env.RAZORPAY_KEY_ID || config.razorpayKeyId || "").trim();
@@ -163,6 +164,21 @@ export const razorpayService = {
     return { amountPaise: Number(payment.amount), status: String(payment.status), method: String(payment.method || "") };
   },
 
+  /** Read-only: method + card metadata of a payment (no capture, never throws). Used for Primary Card scoring. */
+  async fetchPaymentCardInfo(razorpay_payment_id: string): Promise<{
+    method: string; token_id: string | null; card: { last4?: string; network?: string; issuer?: string } | null;
+  } | null> {
+    if (!razorpay_payment_id || razorpay_payment_id.startsWith("pay_dev_") || razorpay_payment_id.startsWith("pay_s2s_")) return null;
+    try {
+      const { client } = getRazorpayClient();
+      const p: any = await client.payments.fetch(razorpay_payment_id);
+      return { method: String(p?.method || ""), token_id: p?.token_id || null, card: p?.card || null };
+    } catch (e: any) {
+      console.warn(`[Razorpay] fetchPaymentCardInfo notice: ${e?.error?.description || e?.message}`);
+      return null;
+    }
+  },
+
   /** Server-set notes of a Razorpay order (used to bind a payment to its redemption terms). */
   async fetchOrderNotes(razorpay_order_id: string): Promise<Record<string, string>> {
     const { client } = getRazorpayClient();
@@ -216,7 +232,7 @@ export const razorpayService = {
       currency: data.currency || "INR",
       order_id: data.order_id,
       email: data.email || "customer@cikka.club",
-      contact: data.contact || "9876549812",
+      contact: requirePhone(data.contact),
       method: data.method,
     };
 

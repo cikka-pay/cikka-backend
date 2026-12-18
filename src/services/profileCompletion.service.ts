@@ -9,7 +9,6 @@
  * (BBPS) or Cikka Mall earn. The multiplier shown in the app is read from here, so what the
  * user is told always matches what is paid.
  */
-import crypto from "crypto";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { WalletTxType } from "../generated/prisma/client";
@@ -21,23 +20,6 @@ import { triggerReferralOnProfileComplete } from "./referral.service";
 export const JOINER_BONUS_PAISE = 5000; // ₹50
 export const JOINER_BONUS_POINTS = 300; // 300 CI Points (worth ₹50 at 6 CI = ₹1)
 
-/**
- * Secret for hashing Aadhaar (duplicate detection). Env name and derivation are unchanged from
- * the legacy PAN hashing so existing aadhaarHash values stay valid.
- */
-function getHashPepper(): string {
-  const explicit = (process.env.PAN_HASH_PEPPER || "").trim();
-  if (explicit) return explicit;
-  const fieldKey = (process.env.FIELD_ENCRYPTION_KEY || "").trim();
-  if (fieldKey) {
-    return crypto.createHmac("sha256", fieldKey).update("cikka:pan-hash-pepper:v1").digest("hex");
-  }
-  if (process.env.NODE_ENV === "production") {
-    throw new Error("PAN_HASH_PEPPER (or FIELD_ENCRYPTION_KEY) must be set in production.");
-  }
-  return "cikka-dev-pan-pepper";
-}
-
 /** Extra CI Points multiplier for the next Cikka Pay / Cikka Mall earn. */
 export const REWARD_BOOST_MULTIPLIER = (() => {
   const n = Number(process.env.REWARD_BOOST_MULTIPLIER || "1.3");
@@ -48,40 +30,6 @@ export const formatMultiplier = (m = REWARD_BOOST_MULTIPLIER) => `${Number(m.toF
 
 /** What the app advertises for the boost (spec: "Up to 2X" display; REWARD_BOOST_MULTIPLIER is what is paid). */
 export const REWARD_BOOST_DISPLAY_LABEL = process.env.REWARD_BOOST_DISPLAY_LABEL || "Up to 2X";
-
-/* ─────────────── Aadhaar ─────────────── */
-
-export const normalizeAadhaar = (raw: string) => String(raw || "").replace(/\D/g, "");
-
-/** 12 digits, first digit 2–9 (UIDAI never issues 0/1), and Verhoeff checksum. */
-export function isValidAadhaar(raw: string): boolean {
-  const a = normalizeAadhaar(raw);
-  if (!/^[2-9]\d{11}$/.test(a)) return false;
-  const d = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
-    [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
-    [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
-    [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
-  ];
-  const p = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
-    [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
-    [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
-  ];
-  let c = 0;
-  a.split("").reverse().forEach((ch, i) => {
-    c = d[c][p[i % 8][Number(ch)]];
-  });
-  return c === 0;
-}
-
-export const hashAadhaar = (aadhaar: string) =>
-  crypto.createHmac("sha256", getHashPepper()).update(`aadhaar:${normalizeAadhaar(aadhaar)}`).digest("hex");
-
-export const maskAadhaar = (aadhaar?: string | null) => {
-  const a = normalizeAadhaar(aadhaar || "");
-  return a.length === 12 ? `XXXX XXXX ${a.slice(8)}` : null;
-};
 
 export const maskPhone = (phone?: string | null) => {
   const d = String(phone || "").replace(/\D/g, "").slice(-10);
@@ -96,8 +44,7 @@ export async function getProfileCompletion(userId: string) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: {
-      phone: true, email: true, firstName: true, lastName: true,
-      aadhaarNumber: true, alternatePhone: true, alternatePhoneVerifiedAt: true,
+      phone: true, email: true, firstName: true, lastName: true, alternatePhone: true, alternatePhoneVerifiedAt: true,
       profileCompletedAt: true, joinerBonusCreditedAt: true,
       rewardBoostGrantedAt: true, rewardBoostUsedAt: true,
       _count: { select: { addresses: true } },
@@ -114,7 +61,6 @@ export async function getProfileCompletion(userId: string) {
       value: hasName ? `${user.firstName} ${user.lastName}` : null,
     },
     email: { state: (user.email ? "done" : "missing") as ItemState, value: user.email },
-    aadhaar: { state: (user.aadhaarNumber ? "done" : "missing") as ItemState, value: maskAadhaar(user.aadhaarNumber) },
     address: { state: (user._count.addresses > 0 ? "done" : "missing") as ItemState, count: user._count.addresses },
     alternatePhone: {
       state: (user.alternatePhoneVerifiedAt ? "done" : "missing") as ItemState,
@@ -125,7 +71,6 @@ export async function getProfileCompletion(userId: string) {
   };
 
   // Email + Address + Alt Phone.
-  // Aadhaar is in the spec but is not collected in the app, so it is not required here.
   const required = ["email", "address", "alternatePhone"] as const;
   const userPartDone = required.every((k) => items[k].state === "done");
   const all = ["name", ...required] as const;
@@ -161,7 +106,7 @@ export class ProfileError extends Error {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
-export async function updateProfileDetails(userId: string, input: { email?: string; aadhaar?: string }) {
+export async function updateProfileDetails(userId: string, input: { email?: string }) {
   const data: Record<string, any> = {};
 
   if (input.email !== undefined) {
@@ -172,18 +117,6 @@ export async function updateProfileDetails(userId: string, input: { email?: stri
     const taken = await prisma.user.findFirst({ where: { email, NOT: { id: userId } }, select: { id: true } });
     if (taken) throw new ProfileError(409, "EMAIL_TAKEN", "This email is already linked to another account.", "email");
     data.email = email;
-  }
-
-  if (input.aadhaar !== undefined) {
-    const aadhaar = normalizeAadhaar(input.aadhaar);
-    if (!isValidAadhaar(aadhaar)) {
-      throw new ProfileError(400, "INVALID_AADHAAR", "Please enter a valid 12-digit Aadhaar number.", "aadhaar");
-    }
-    const aadhaarHash = hashAadhaar(aadhaar);
-    const taken = await prisma.user.findFirst({ where: { aadhaarHash, NOT: { id: userId } }, select: { id: true } });
-    if (taken) throw new ProfileError(409, "AADHAAR_TAKEN", "This Aadhaar is already linked to another account.", "aadhaar");
-    data.aadhaarNumber = aadhaar; // encrypted at rest by the Prisma extension
-    data.aadhaarHash = aadhaarHash;
   }
 
   if (Object.keys(data).length) {

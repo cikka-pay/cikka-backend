@@ -4,8 +4,9 @@ import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { cleanTestData, createTestSeller } from "../helpers";
 import { razorpayRouteService } from "../../services/razorpayRoute.service";
+import { dbAvailable } from "../dbAvailable";
 
-describe("Razorpay Route Integration Tests", () => {
+describe.skipIf(!dbAvailable)("Razorpay Route Integration Tests", () => {
   let token = "";
   let sellerId = "";
 

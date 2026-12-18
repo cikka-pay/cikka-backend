@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import request from "supertest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { signSellerToken, signUserToken } from "../../utils/jwt";
 import { config } from "../../config/env";
+import { razorpayService } from "../../services/razorpay.service";
 
 describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
   const sellerAToken = signSellerToken("seller-uuid-aaa");
@@ -24,13 +25,21 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
   });
 
   describe("1. Razorpay Route Webhook Signature Enforcement", () => {
+    // The webhook answers 503 ("not configured") when no secret is set, so configure one.
+    beforeEach(() => {
+      vi.stubEnv("RAZORPAY_WEBHOOK_SECRET", "whsec_test_secret");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
     it("rejects webhook requests missing the x-razorpay-signature header with 401", async () => {
       const res = await request(app)
         .post("/api/razorpay-route/webhook")
         .send({ event: "transfer.processed", payload: {} });
 
       expect(res.status).toBe(401);
-      expect(res.body.error).toContain("Missing x-razorpay-signature header");
+      expect(res.body.error).toContain("Invalid webhook signature");
     });
 
     it("rejects webhook requests with an invalid x-razorpay-signature with 401", async () => {
@@ -45,42 +54,32 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
   });
 
   describe("2. Customer Delivery Address PII Protection", () => {
-    it("returns empty addresses array for unauthenticated callers with no user context", async () => {
+    it("rejects unauthenticated callers and never queries addresses", async () => {
       const findManySpy = vi.spyOn(prisma.userAddress, "findMany").mockResolvedValue([]);
 
       const res = await request(app).get("/api/user/addresses");
 
-      expect(res.status).toBe(200);
-      expect(res.body.addresses).toEqual([]);
-      if (findManySpy.mock.calls.length > 0) {
-        const calledArg = findManySpy.mock.calls[0][0];
-        expect(calledArg?.where).not.toEqual({});
-      }
+      expect(res.status).toBe(401);
+      expect(res.body.addresses).toBeUndefined();
+      expect(findManySpy).not.toHaveBeenCalled();
     });
 
     it("prevents IDOR address deletion when caller is not the owner", async () => {
-      vi.spyOn(prisma.userAddress, "findUnique").mockResolvedValue({
-        id: "addr-999",
-        userId: "user-uuid-victim",
-        phone: "+919999999999",
-        fullName: "Victim User",
-        addressLine1: "123 Private St",
-        addressLine2: null,
-        city: "Mumbai",
-        state: "Maharashtra",
-        pincode: "400001",
-        isDefault: false,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      } as any);
+      vi.spyOn(prisma.user, "findUnique").mockResolvedValue({ phone: "+919800000001" } as any);
+      // Deletion is scoped to the caller (userId / own phone); a victim's address matches nothing.
+      const deleteSpy = vi.spyOn(prisma.userAddress, "deleteMany").mockResolvedValue({ count: 0 } as any);
 
       // User A attempts to delete victim's address
       const res = await request(app)
         .delete("/api/user/addresses/addr-999")
         .set("Authorization", `Bearer ${userAToken}`);
 
-      expect(res.status).toBe(403);
-      expect(res.body.error).toContain("Unauthorized address deletion");
+      // Same answer as "not found": other users' addresses are never revealed.
+      expect(res.status).toBe(404);
+      expect(res.body.error).toContain("Address not found");
+      const where = JSON.stringify(deleteSpy.mock.calls[0][0]?.where);
+      expect(where).toContain("user-uuid-111");
+      expect(where).not.toContain("user-uuid-victim");
     });
   });
 
@@ -244,18 +243,28 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
     });
   });
 
-  describe("7. Dev-Mode 3DS Card OTP Security Guards", () => {
-    it("rejects invalid 3DS OTPs that are not in the test whitelist", async () => {
-      const res = await request(app)
-        .post("/api/payment/verify-card-otp")
-        .send({
-          order_id: "order_test_123",
-          payment_id: "pay_test_123",
-          otp: "999999", // Invalid OTP, not 111111, 123456, or 482910
-        });
+  describe("7. 3DS Card OTP Security Guards", () => {
+    it("never fulfils an order in production unless Razorpay confirms the payment", async () => {
+      const original = config.isProduction;
+      (config as any).isProduction = true;
+      const verifySpy = vi
+        .spyOn(razorpayService, "fetchVerifiedPayment")
+        .mockRejectedValue(new Error("Payment not confirmed"));
+      try {
+        const res = await request(app)
+          .post("/api/payment/verify-card-otp")
+          .send({
+            order_id: "order_test_123",
+            payment_id: "pay_test_123",
+            otp: "999999", // an arbitrary OTP must not be enough on its own
+          });
 
-      expect(res.status).toBe(400);
-      expect(res.body.error).toContain("Invalid Bank OTP");
+        expect(res.status).toBe(400);
+        expect(res.body.verified).toBe(false);
+        expect(verifySpy).toHaveBeenCalledWith("order_test_123", "pay_test_123");
+      } finally {
+        (config as any).isProduction = original;
+      }
     });
   });
 });

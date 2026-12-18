@@ -309,7 +309,7 @@ export type OnboardingStep = "CARD_REQUIRED" | "DONE";
  *  DONE          – card added → app home
  */
 export async function getOnboardingStep(userId: string): Promise<OnboardingStep> {
-  const cards = await prisma.userSavedCard.count({ where: { userId } });
+  const cards = await prisma.userSavedCard.count({ where: { userId, savedFor: "PAY" } });
   return cards > 0 ? "DONE" : "CARD_REQUIRED";
 }
 

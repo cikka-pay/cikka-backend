@@ -73,6 +73,13 @@ export const config = {
   // Razorpay Gateway & Route Config
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,
   razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET,
+  // C-Cart seller payout: DIRECT_TRANSFER = POST /v1/transfers funded from Cikka's Razorpay balance;
+  // anything else (default MANUAL) records PENDING_TRANSFER + alert and never moves money automatically.
+  ccartPayoutMode: (process.env.CCART_PAYOUT_MODE || "MANUAL").trim().toUpperCase() === "DIRECT_TRANSFER" ? "DIRECT_TRANSFER" : "MANUAL",
+  ccartPayoutMaxAttempts: parseInt(process.env.CCART_PAYOUT_MAX_ATTEMPTS || "6", 10),
+  ccartPayoutBackoffMinutes: parseInt(process.env.CCART_PAYOUT_BACKOFF_MINUTES || "15", 10),
+  // Assumed Razorpay Route per-transfer fee (percent of amount) used only for the cost ledger estimate.
+  ccartRouteFeePercent: parseFloat(process.env.CCART_ROUTE_FEE_PERCENT || "0.25"),
   // No fallback: webhooks are rejected when unset. The old hard-coded default is in git
   // history and must be treated as compromised — rotate it in the Razorpay dashboard.
   razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || "",

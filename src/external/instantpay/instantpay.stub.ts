@@ -1,4 +1,4 @@
-import { InstantPayAadhaarRequestOptions, InstantPayAadhaarResult, InstantPayBankAccountRequestOptions, InstantPayBankAccountResult, InstantPayCinRequestOptions, InstantPayCinResult, InstantPayClient, InstantPayGstinRequestOptions, InstantPayGstinResult, InstantPayPanRequestOptions, InstantPayPanResult, InstantPayVpaRequestOptions, InstantPayVpaResult } from "./instantpay.interface";
+import { InstantPayBankAccountRequestOptions, InstantPayBankAccountResult, InstantPayCinRequestOptions, InstantPayCinResult, InstantPayClient, InstantPayGstinRequestOptions, InstantPayGstinResult, InstantPayPanRequestOptions, InstantPayPanResult, InstantPayVpaRequestOptions, InstantPayVpaResult } from "./instantpay.interface";
 
 export const instantpayStub: InstantPayClient = {
   async verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult> {
@@ -149,57 +149,6 @@ export const instantpayStub: InstantPayClient = {
           rocState: "Maharashtra",
           registrationDate: "2019-06-15",
         },
-      },
-    };
-  },
-
-  async verifyAadhaar(aadhaarOrOptions: string | InstantPayAadhaarRequestOptions): Promise<InstantPayAadhaarResult> {
-    const options: InstantPayAadhaarRequestOptions =
-      typeof aadhaarOrOptions === "string" ? { aadhaarNumber: aadhaarOrOptions } : aadhaarOrOptions;
-
-    const aadhaarNumber = options.aadhaarNumber.trim();
-    console.log(`[INSTANTPAY STUB] Aadhaar Verification requested for: ${aadhaarNumber}`);
-
-    if (aadhaarNumber.endsWith("0")) {
-      return {
-        valid: false,
-        aadhaarNumber,
-        status: "INVALID",
-        rawResponse: {
-          statuscode: "ERR",
-          status: "Aadhaar Number Invalid or Inactive",
-        },
-      };
-    }
-
-    const resolvedName = options.name || undefined;
-
-    return {
-      valid: true,
-      aadhaarNumber,
-      aadhaarHolderName: resolvedName,
-      state: "Uttar Pradesh",
-      ageBand: "20-30",
-      gender: "M",
-      maskedMobile: "*******547",
-      status: "VALID",
-      rawResponse: {
-        statuscode: "TXN",
-        actcode: null,
-        status: "Aadhaar Verification Successful",
-        data: {
-          poolReferenceId: `pool_${Date.now()}`,
-          optional1Label: "Address",
-          optional1: "Uttar Pradesh",
-          optional2Label: "Age Band",
-          optional2: "20-30",
-          optional3Label: "Gender",
-          optional3: "M",
-          optional4Label: "Mobile Number",
-          optional4: "*******547",
-        },
-        timestamp: "2026-08-31 21:20:00",
-        environment: "SANDBOX",
       },
     };
   },

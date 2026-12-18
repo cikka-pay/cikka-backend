@@ -1,4 +1,7 @@
-import { razorpayService } from "../../src/services/razorpay.service";
+import { razorpayService } from "../../services/razorpay.service";
+
+// Creating an order calls the real Razorpay API with real credentials; opt in with RUN_LIVE_API_TESTS=1.
+const live = process.env.RUN_LIVE_API_TESTS === "1";
 
 describe("Razorpay Service Unit Tests", () => {
   describe("createOrder", () => {
@@ -8,7 +11,7 @@ describe("Razorpay Service Unit Tests", () => {
       );
     });
 
-    it("should create an order with order_id, amount, currency, and key_id", async () => {
+    it.skipIf(!live)("should create an order with order_id, amount, currency, and key_id", async () => {
       const order = await razorpayService.createOrder({
         amount: 3348900, // ₹33,489.00 in paise
         currency: "INR",

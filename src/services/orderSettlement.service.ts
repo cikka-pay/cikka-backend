@@ -106,6 +106,7 @@ export async function settleOrderReversal(
   let cashRefunded = 0;
   let cashRefundId: string | undefined = ledger.cancelRefundId;
   let feePaid: number;
+  let cartFeeDue = 0;
   if (ledger.customerFeePaid !== undefined) {
     feePaid = Number(ledger.customerFeePaid);
   } else if (!cancel) {
@@ -113,9 +114,10 @@ export async function settleOrderReversal(
     feePaid = computeCashRefundRupees(order.totalAmount, cashbackRestored);
   } else {
     const itemsValue = Number(settlement?.grossSales ?? 0);
-    const cartFullyCancelled = await isWholeCartCancelled(order.orderNumber);
-    const cartFee = cartFullyCancelled ? CART_PLATFORM_FEE_TOTAL : 0;
-    feePaid = Math.max(0, Math.round((itemsValue - cashbackRestored + cartFee) * 100) / 100);
+    // The once-per-cart platform fee is refunded under its own per-payment claim (CARTFEE:<rzpOrderId>)
+    // below, so two simultaneous last-cancels can never both refund it (flag 3).
+    cartFeeDue = (await isWholeCartCancelled(order.orderNumber)) ? CART_PLATFORM_FEE_TOTAL : 0;
+    feePaid = Math.max(0, Math.round((itemsValue - cashbackRestored) * 100) / 100);
   }
   if (!settlement && !isRewardsStoreOrder(order) && !cashRefundId) {
     const due = Math.max(feePaid, computeCashRefundRupees(order.totalAmount, cashbackRestored));
@@ -149,6 +151,19 @@ export async function settleOrderReversal(
     ledger.reversalKey = reversalKey;
   } else if (cashRefundId) {
     cashRefunded = feePaid;
+  }
+
+  // 4b. Cart platform fee: refunded exactly once per Razorpay payment, whichever cancel finishes the cart.
+  if (cartFeeDue > 0 && settlement?.razorpayPaymentId) {
+    const feeRefund = await issueRefundOnce({
+      paymentId: settlement.razorpayPaymentId,
+      amountPaise: Math.round(cartFeeDue * 100),
+      reversalKey: `CARTFEE:${paymentOrderIdOf(order.orderNumber)}`,
+      notes: { orderNumber: order.orderNumber, type: "cart_platform_fee" },
+      reason: "Cart platform fee refunded: whole cart cancelled",
+    });
+    if (!feeRefund.success) throw new Error(`Cart fee refund failed: ${feeRefund.error}`);
+    if (!feeRefund.reused) cashRefunded += cartFeeDue;
   }
 
   // 5. Reverse the seller's held payout (this order's settlement only)

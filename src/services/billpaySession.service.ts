@@ -194,7 +194,7 @@ export async function fetchCardBillService(
         customerParams: billParams,
         mobile: mobileNumber,
       },
-      forceFetch: true,
+      forceFetch: false,
     };
 
     const bfRes = await fetch("https://billpay.setu.co/api/bills/fetch/request", {

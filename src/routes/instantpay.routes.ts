@@ -1,6 +1,5 @@
 import { Router } from "express";
 import {
-  verifyAadhaar,
   verifyBankAccount,
   verifyCin,
   verifyGstin,
@@ -9,7 +8,6 @@ import {
 } from "../controllers/instantpay.controller";
 import { optionalAnyAuth, requireAnyAuth } from "../middleware/auth.middleware";
 import { validate } from "../middleware/validate.middleware";
-import { aadhaarValidation } from "../validations/aadhaar.validation";
 import { bankAccountValidation } from "../validations/bank-account.validation";
 import { verifyCinSchema } from "../validations/cin.validation";
 import { verifyGstinSchema } from "../validations/gstin.validation";
@@ -42,12 +40,6 @@ router.post("/verify-gstin", validate({ body: verifyGstinSchema }), verifyGstin)
  * Perform instant MCA CIN verification via InstantPay fetchCIN API.
  */
 router.post("/verify-cin", validate({ body: verifyCinSchema }), verifyCin);
-
-/**
- * POST /verify-aadhaar
- * Perform instant Aadhaar Demographic verification via InstantPay API.
- */
-router.post("/verify-aadhaar", validate({ body: aadhaarValidation }), verifyAadhaar);
 
 /**
  * POST /verify-vpa

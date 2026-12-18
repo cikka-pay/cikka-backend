@@ -42,13 +42,13 @@ describe("InstantPay CIN Verification API Integration", () => {
   it("should reject requests with missing CIN number", async () => {
     const res = await request(app).post("/api/kyc/verify-cin").set("Authorization", authHeader).send({});
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe("Validation failed");
+    expect(res.body.error).toBe("CIN number is required");
   });
 
   it("should reject invalid CIN length/format", async () => {
     const res = await request(app).post("/api/kyc/verify-cin").set("Authorization", authHeader).send({ cin: "12345" });
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe("Validation failed");
+    expect(res.body.error).toContain("Invalid MCA CIN format");
   });
 
   it("should successfully verify valid CIN via InstantPay client", async () => {

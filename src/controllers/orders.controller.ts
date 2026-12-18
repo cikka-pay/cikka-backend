@@ -9,6 +9,7 @@ import {
   isGenericCarrierDisplayLabel,
   shipwayService,
 } from "../services/shipway.service";
+import { recordShippingVarianceAtPack } from "../services/shippingVariance.service";
 import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { razorpayService } from "../services/razorpay.service";
@@ -22,6 +23,7 @@ import { canTransition, startDeliveryHold } from "../services/orderStatusMachine
 import { buildItemFlags, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
 import { availableReturnQty } from "../services/returnMath";
 import { applySellerStrike } from "../services/sellerOrderOps.service";
+import { resolvePackAwb } from "../services/packBooking.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
 
@@ -318,6 +320,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
   let assignedShipwayOrderId = order.shipwayOrderId;
   let assignedShipwayShipmentId = order.shipwayShipmentId;
   let assignedLabelUrl = order.shippingLabelUrl;
+  let bookedNowFromPincode: string | null = null;
 
   // When seller packs or dispatches the order, request REAL carrier allocation & label from Shipway
   if ((status === "PACKED" || status === "SHIPPED") && !assignedAwb) {
@@ -333,7 +336,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
 
     const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
-    const pushRes = await shipwayService.pushOrderData({
+    const outcome = await resolvePackAwb(assignedAwb, () => shipwayService.pushOrderData({
       order_id: order.orderNumber,
       customer_name: order.customerName,
       customer_email: toEmail,
@@ -353,20 +356,27 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
         product_code: it.product?.sku || "SKU",
         product_quantity: it.quantity,
       })),
-    });
+    }));
 
-    if (pushRes.status === "failed") {
+    if (!outcome.ok) {
+      if (outcome.code === "AWB_NOT_GENERATED") {
+        console.error(`[Pack][ALERT] Shipway returned success without an AWB for order #${order.orderNumber}; order left ${order.status}.`);
+        res.status(502).json({ error: outcome.message, code: "AWB_NOT_GENERATED", retryable: true });
+        return;
+      }
       res.status(400).json({
-        error: `Shipway Allocation Failed: ${pushRes.message || "Shipway could not create shipment. Please check courier integrations and wallet balance."}`,
+        error: `Shipway Allocation Failed: ${outcome.message || "Shipway could not create shipment. Please check courier integrations and wallet balance."}`,
       });
       return;
     }
 
-    assignedAwb = pushRes.awb_number || assignedAwb;
+    const pushRes = outcome.push as NonNullable<typeof outcome.push>;
+    assignedAwb = outcome.awb;
     assignedCourier = pushRes.carrier_name || assignedCourier || "Shipway Courier";
     assignedShipwayOrderId = pushRes.shipway_order_id || assignedShipwayOrderId;
     assignedShipwayShipmentId = pushRes.shipway_shipment_id || assignedShipwayShipmentId;
     assignedLabelUrl = pushRes.label_url || assignedLabelUrl;
+    bookedNowFromPincode = fromPincode || null;
   }
 
   const markDelivered = status === OrderStatus.DELIVERED && order.status !== OrderStatus.DELIVERED;
@@ -384,6 +394,11 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       shippingLabelUrl: assignedLabelUrl,
     },
   });
+
+  // Flag 42: re-check the shipping charge against the courier actually booked (never blocks Pack).
+  if (bookedNowFromPincode) {
+    await recordShippingVarianceAtPack(order, assignedCourier, bookedNowFromPincode);
+  }
 
   // Manual "Delivered" starts the T+7 payout hold, same as the courier's delivery event.
   if (deliveredAt) {
