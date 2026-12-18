@@ -179,6 +179,19 @@ export const razorpayService = {
     }
   },
 
+  /** Read-only: amount (paise), status and order id of a payment. null for dev/sandbox ids or when the lookup fails. */
+  async fetchPaymentBasics(paymentId: string): Promise<{ amountPaise: number; status: string; orderId: string | null } | null> {
+    if (!paymentId || paymentId.startsWith("pay_dev_") || paymentId.startsWith("pay_s2s_")) return null;
+    try {
+      const { client } = getRazorpayClient();
+      const p: any = await client.payments.fetch(paymentId);
+      return { amountPaise: Number(p?.amount), status: String(p?.status || ""), orderId: p?.order_id ? String(p.order_id) : null };
+    } catch (e: any) {
+      console.warn(`[Razorpay] fetchPaymentBasics notice: ${e?.error?.description || e?.message}`);
+      return null;
+    }
+  },
+
   /** Server-set notes of a Razorpay order (used to bind a payment to its redemption terms). */
   async fetchOrderNotes(razorpay_order_id: string): Promise<Record<string, string>> {
     const { client } = getRazorpayClient();

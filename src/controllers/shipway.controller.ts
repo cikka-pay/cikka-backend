@@ -7,6 +7,7 @@ import {
 } from "../services/shipway.service";
 import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyOrderMilestone } from "../services/notificationTriggers.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -165,21 +166,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
 
   if (order.userId) {
     const firstItemName = updatedOrder.items?.[0]?.product?.name || "Cikka Order";
-    await createUserNotificationSafely({
-      userId: order.userId,
-      category: "orders",
-      title: `Order In Transit · ${firstItemName}`,
-      body: `Dispatched via ${courierTitle}. Tracking AWB: ${realAwb}.`,
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "Track Order",
-      metadata: {
-        orderId: order.id,
-        orderNumber: order.orderNumber,
-        awb: realAwb,
-        courier: courierTitle,
-      },
-    });
+    await notifyOrderMilestone({ userId: order.userId, orderId: order.id, orderNo: order.orderNumber, kind: "SHIPPED", product: firstItemName });
   }
 
   // Create In-App Notification for Seller
@@ -873,7 +860,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
           // a failure is logged and the seller's REFUNDED action / the next webhook retries it.
           const reverseCode = String(current_status || "").toUpperCase();
           const received = ["DEL", "RDEL", "RCLO"].includes(reverseCode);
-          if (received && !ret.isExchange && (ret.status === "APPROVED" || (ret.status === "REFUNDED" && !ret.settledAt))) {
+          if (received && !ret.isExchange && ret.resolution !== "REPLACEMENT" && (ret.status === "APPROVED" || (ret.status === "REFUNDED" && !ret.settledAt))) {
             try {
               const out = await finalizeReturnRefund(ret.id, `Return #${ret.id} received`);
               const buyer = await prisma.order.findUnique({ where: { id: ret.order.id }, select: { userId: true, orderNumber: true } });
@@ -932,6 +919,10 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
         }
         const statusChanged = Boolean(mappedStatus && mappedStatus !== dbOrder.status);
         const awbChanged = Boolean(awbno && awbno !== dbOrder.trackingNumber);
+        // Out for delivery (status stays SHIPPED, so handle before the duplicate short-circuit; deduped per order).
+        if (/^OOD$/i.test(String(current_status)) && dbOrder.userId) {
+          await notifyOrderMilestone({ userId: dbOrder.userId, orderId: dbOrder.id, orderNo: dbOrder.orderNumber, kind: "OFD" });
+        }
         // Duplicate delivery of an event we already applied: nothing to do, no duplicate notifications.
         if (!statusChanged && !awbChanged) {
           processedOrders.push(dbOrder.orderNumber);
@@ -982,6 +973,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
 
         // Delivered: start the T+7 hold for THIS order's settlement only.
         if (isDelivered && deliveredAt) {
+          if (dbOrder.userId) await notifyOrderMilestone({ userId: dbOrder.userId, orderId: dbOrder.id, orderNo: dbOrder.orderNumber, kind: "DELIVERED" });
           const withPolicy = await prisma.order.findUnique({ where: { id: dbOrder.id }, select: { items: { select: { product: { select: { returnPolicy: true } } } } } }).catch(() => null);
           const returnWindowDays = getReturnWindowDays(withPolicy);
           const holdUntil = await startDeliveryHold(dbOrder, deliveredAt);

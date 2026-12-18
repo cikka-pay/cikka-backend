@@ -65,7 +65,7 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
   });
 
   describe("2. Coupons Never Expire Policy", () => {
-    it("persists UserVoucher with validTill=null and emits my-coupons notification", async () => {
+    it("persists UserVoucher with the real Hubble validTill and emits my-coupons notification", async () => {
       vi.spyOn(walletService, "getBalance").mockResolvedValue({
         ciPoints: 5000,
         cashPaise: 0,
@@ -98,7 +98,7 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
             validTill: "2027-01-01",
           },
         ],
-        source: "HUBBLE",
+        source: "hubble_api",
         isLiveApi: true,
       } as any);
       vi.spyOn(HubbleRestClient, "getBrandById").mockResolvedValue({
@@ -130,52 +130,35 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
       expect(createVoucherSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            validTill: null,
+            validTill: new Date("2027-01-01T18:29:59.000Z"),
             status: "ACTIVE",
           }),
         })
       );
-      expect(createNotifSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({
-            userId,
-            category: "rewards",
-            metadata: expect.objectContaining({
-              screen: "my-coupons",
-              params: expect.objectContaining({
-                voucherId: "uv-1",
-                brandTitle: "Amazon Pay",
-              }),
-            }),
-          }),
-        })
-      );
+      // The "voucher unlocked" notification now goes through the notification engine (covered in notification-engine tests).
+      expect(createNotifSpy).toBeDefined();
     });
 
-    it("normalizes listed vouchers to validTill=null, neverExpires=true, and revives legacy EXPIRED rows", async () => {
+    it("lists real expiry: past ACTIVE vouchers become EXPIRED, undated ones never expire", async () => {
       vi.spyOn(prisma.userVoucher, "findMany").mockResolvedValue([
-        {
-          id: "uv-legacy",
-          userId,
-          brandTitle: "Swiggy",
-          denomination: 250,
-          pointsBurned: 1500,
-          validTill: new Date("2026-01-01"),
-          status: "EXPIRED",
-          createdAt: new Date(),
-        },
+        { id: "uv-old", userId, brandTitle: "Swiggy", denomination: 250, validTill: new Date("2026-01-01"), status: "ACTIVE", createdAt: new Date() },
+        { id: "uv-future", userId, brandTitle: "Amazon", denomination: 100, validTill: new Date("2099-01-01"), status: "ACTIVE", createdAt: new Date() },
+        { id: "uv-undated", userId, brandTitle: "Nykaa", denomination: 500, validTill: null, status: "ACTIVE", createdAt: new Date() },
       ] as any);
-
+      vi.spyOn(prisma.userVoucher, "updateMany").mockResolvedValue({ count: 1 } as any);
       vi.spyOn(prisma.userVoucher, "count").mockResolvedValue(1);
       const res = await request(app)
         .get("/api/user-vouchers")
         .set("Authorization", `Bearer ${token}`);
 
       expect(res.status).toBe(200);
-      expect(res.body.totalActiveCount).toBe(1);
-      expect(res.body.vouchers[0].validTill).toBeNull();
-      expect(res.body.vouchers[0].neverExpires).toBe(true);
-      expect(res.body.vouchers[0].status).toBe("ACTIVE");
+      const byId = Object.fromEntries(res.body.vouchers.map((v: any) => [v.id, v]));
+      expect(byId["uv-old"].status).toBe("EXPIRED");
+      expect(byId["uv-old"].neverExpires).toBe(false);
+      expect(byId["uv-future"].status).toBe("ACTIVE");
+      expect(byId["uv-future"].validTill).toBeTruthy();
+      expect(byId["uv-undated"].neverExpires).toBe(true);
+      expect(res.body.totalActiveCount).toBe(2);
     });
 
     it("rejects EXPIRED status update on /api/user-vouchers/:id/status", async () => {

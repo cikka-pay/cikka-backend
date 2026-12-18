@@ -12,6 +12,8 @@ import {
 } from "../utils/userNotifications";
 import { subscribeUserNotifications } from "../utils/notificationBus";
 import { isValidExpoPushToken } from "../utils/expoPush";
+import { markOpened, recordAppOpen } from "../services/notificationEngine.service";
+import { broadcastDrop, broadcastEvent } from "../services/notificationTriggers.service";
 
 export const getUserNotifications = asyncHandler(async (req: Request, res: Response) => {
   const userId = req.user?.id;
@@ -209,6 +211,12 @@ export const syncCardDueRemindersHandler = asyncHandler(
       return;
     }
 
+    // Due reminders now come from the server cron (notificationTriggers.scheduleBillNotifications).
+    // Creating BILL_DUE rows here too would duplicate them, so this legacy endpoint is a no-op.
+    if (process.env.LEGACY_CARD_REMINDER_SYNC !== "true") {
+      res.status(200).json({ success: true, created: 0, disabled: true });
+      return;
+    }
     const cards: SyncCardInput[] = Array.isArray(req.body?.cards) ? req.body.cards : [];
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -400,6 +408,7 @@ export const registerUserPushTokenHandler = asyncHandler(
       update: { userId, platform, deviceId },
       create: { userId, token, platform, deviceId },
     });
+    void recordAppOpen(userId);
 
     res.status(200).json({ success: true });
   },
@@ -423,3 +432,72 @@ export const unregisterUserPushTokenHandler = asyncHandler(
     res.status(200).json({ success: true });
   },
 );
+
+/** POST /api/user-notifications/:id/opened — app calls this when a notification is tapped. Idempotent. */
+export const markUserNotificationOpened = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+  const r = await markOpened(userId, String(req.params.id));
+  if (!r.found) {
+    res.status(404).json({ success: false, error: "Notification not found" });
+    return;
+  }
+  res.status(200).json({ success: true, firstOpen: r.firstOpen });
+});
+
+/** POST /api/user-notifications/app-open — lightweight app-open ping (ends the promo fatigue throttle). */
+export const recordAppOpenHandler = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+  await recordAppOpen(userId);
+  res.status(200).json({ success: true });
+});
+
+/** GET /api/user-notifications/bill/:billId — resolves cikka://pay/bill/{billId}. billId = cardKey (billerId:last4) or CardBillCache id. */
+export const resolveBillLink = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Authentication required" });
+    return;
+  }
+  const key = decodeURIComponent(String(req.params.billId));
+  const row = await prisma.cardBillCache.findFirst({ where: { userId, OR: [{ cardKey: key }, { id: key }] } });
+  if (!row) {
+    res.status(404).json({ success: false, error: "Bill not found" });
+    return;
+  }
+  const { toCardBill, dueDaysLeft, computePrimaryCardKey } = await import("../services/cardBillCache.service");
+  const primary = await computePrimaryCardKey(userId);
+  res.status(200).json({
+    success: true,
+    data: { cardKey: row.cardKey, cardId: row.cardId, billerId: row.billerId, last4: row.last4, bill: toCardBill(row), dueDaysLeft: dueDaysLeft(row.dueDate, new Date()), isPrimary: row.cardKey === primary },
+  });
+});
+
+/** Admin: POST /api/admin/user-notifications/drop  { brand, product, productId, userIds? } (P3, caps + quiet hours apply). */
+export const adminBroadcastDropHandler = asyncHandler(async (req: Request, res: Response) => {
+  const { brand, product, productId, userIds } = req.body || {};
+  if (!brand || !product || !productId) {
+    res.status(400).json({ success: false, error: "brand, product and productId are required" });
+    return;
+  }
+  const r = await broadcastDrop({ brand: String(brand), product: String(product), productId: String(productId), userIds: Array.isArray(userIds) ? userIds.map(String) : undefined });
+  res.status(202).json({ success: true, ...r });
+});
+
+/** Admin: POST /api/admin/user-notifications/event  { name, eventId, userIds? } (P3). */
+export const adminBroadcastEventHandler = asyncHandler(async (req: Request, res: Response) => {
+  const { name, eventId, userIds } = req.body || {};
+  if (!name || !eventId) {
+    res.status(400).json({ success: false, error: "name and eventId are required" });
+    return;
+  }
+  const r = await broadcastEvent({ name: String(name), eventId: String(eventId), userIds: Array.isArray(userIds) ? userIds.map(String) : undefined });
+  res.status(202).json({ success: true, ...r });
+});

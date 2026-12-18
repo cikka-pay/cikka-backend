@@ -11,7 +11,8 @@ export function isValidExpoPushToken(token: string): boolean {
   );
 }
 
-function resolveAndroidChannelId(category?: string | null): string {
+export function resolveAndroidChannelId(category?: string | null, priority?: string | null): string {
+  if (priority === "P2" || priority === "P3") return "promotions";
   const norm = String(category || "").toLowerCase();
   if (norm === "orders") return "orders";
   if (norm === "bills") return "bills";
@@ -39,7 +40,7 @@ export async function dispatchExpoPushForNotification(
     if (tokens.length === 0) return;
 
     const meta = (notification.metadata || {}) as Record<string, unknown>;
-    const channelId = resolveAndroidChannelId(notification.category);
+    const channelId = resolveAndroidChannelId(notification.category, typeof meta.priority === "string" ? meta.priority : null);
     const imageUrl =
       typeof meta.imageUrl === "string" && /^https?:\/\//i.test(meta.imageUrl)
         ? meta.imageUrl
@@ -56,6 +57,8 @@ export async function dispatchExpoPushForNotification(
       data: {
         notificationId: notification.id,
         category: notification.category,
+        url: meta.url || undefined,
+        priority: meta.priority || undefined,
         screen: meta.screen || "notifications",
         params: meta.params || undefined,
         ...(imageUrl ? { imageUrl } : {}),

@@ -376,7 +376,7 @@ export const RewardsConfigService = {
 
     const [orders, bills] = await Promise.all([
       prisma.order.findMany({
-        where: { createdAt: { gte: since } },
+        where: { createdAt: { gte: since }, isReplacement: false },
         select: { totalAmount: true, seller: { select: { isSpecialSeller: true } } },
         take: 50_000,
       }),

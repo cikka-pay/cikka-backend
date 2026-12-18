@@ -13,7 +13,7 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { WalletTxType } from "../generated/prisma/client";
 import { normalizePhone } from "../utils/phone";
-import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyProfileBonus } from "./notificationTriggers.service";
 import { walletService } from "./wallet.service";
 import { triggerReferralOnProfileComplete } from "./referral.service";
 
@@ -179,15 +179,7 @@ export async function creditJoinerBonus(userId: string): Promise<boolean> {
     data: { joinerBonusCreditedAt: new Date() },
   });
   if (flipped.count === 1) {
-    await createUserNotificationSafely({
-      userId,
-      category: "rewards",
-      title: "Your welcome bonus is here 🎉",
-      body: `Your profile is complete. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
-      screen: "wallet",
-      actionLabel: "View wallet",
-      metadata: { type: "JOINER_BONUS" },
-    });
+    await notifyProfileBonus(userId);
   }
   return flipped.count === 1;
 }

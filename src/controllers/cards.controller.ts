@@ -269,6 +269,18 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
 
+  // The payment must be the Rs 1 verification charge of THIS order, and actually paid (no token is saved otherwise).
+  const basics = await razorpayService.fetchPaymentBasics(razorpay_payment_id);
+  if (basics) {
+    if (basics.orderId !== razorpay_order_id || basics.amountPaise !== TOKENIZE_VERIFY_AMOUNT_PAISE || (basics.status !== "captured" && basics.status !== "authorized")) {
+      res.status(400).json({ success: false, code: "VERIFY_PAYMENT_INVALID", error: "Card verification payment is invalid." });
+      return;
+    }
+  } else if (config.isProduction) {
+    res.status(503).json({ success: false, code: "VERIFY_UNAVAILABLE", error: "Could not confirm the card verification payment. Please try again." });
+    return;
+  }
+
   const refund = () => refundTokenizeCharge(razorpay_payment_id, owner.userId);
 
   let saved: Awaited<ReturnType<typeof razorpayTokenService.syncTokenFromPayment>>;

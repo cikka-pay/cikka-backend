@@ -285,6 +285,7 @@ export async function fetchCardBillWithPolicy(
   }
 
   const result = (await setuFetch(userId, body)) as FetchCardBillResult & Record<string, unknown>;
+  console.log(`[BillPay] card bill fetch reason=${reason} biller=${body.billerId} status=${result.status}${result.code ? ` code=${result.code}` : ""}`);
 
   // Link creation failed before any Setu fetch happened: give the attempt back.
   if (result.code === "LINK_CREATION_FAILED") {
@@ -315,6 +316,8 @@ export async function fetchCardBillWithPolicy(
         lastFetchedAt: now,
       },
     });
+    // Fresh bill: (re)schedule due-date reminders / Golden Hour (best effort, never blocks the fetch).
+    void import("./notificationTriggers.service").then((m) => m.scheduleBillNotifications(userId, now)).catch(() => {});
   }
   const after = await prisma.cardBillCache.findUnique({ where });
   return { http: 200, result, bill: after ? toCardBill(after) : null, cached: false, eligibility: evaluateEligibility(after, now, reason) };
@@ -469,11 +472,12 @@ export async function applyCardPaymentToCache(p: {
   userId: string; txnId: string; billerId?: string | null; category?: string | null;
   amountPaid: number; rawPayload?: unknown; paidAt?: Date | null;
 }): Promise<{ applied: boolean }> {
+  type Applied = { applied: boolean; cardKey?: string; remaining?: number };
   if (!isCreditCardCategory(p.category) || !(p.amountPaid > 0)) return { applied: false };
   const row = await findCacheRowForPayment(p.userId, p.billerId, p.amountPaid, p.rawPayload);
   if (!row) return { applied: false };
   const at = p.paidAt ?? new Date();
-  return prisma.$transaction(async (tx) => {
+  return prisma.$transaction(async (tx): Promise<Applied> => {
     const fresh = await tx.cardBillCache.findUnique({ where: { id: row.id } });
     if (!fresh || fresh.lastPaidTxnId === p.txnId) return { applied: false };
     const m = minusPayment({ billAmount: num(fresh.billAmount), minDue: num(fresh.minDue) }, p.amountPaid);
@@ -485,7 +489,20 @@ export async function applyCardPaymentToCache(p: {
         fetchCount: 0, nextFetchAt: null, streakCount: s.streakCount, lastStreakMonth: s.month,
       },
     });
-    return { applied: true };
+    return { applied: true, cardKey: fresh.cardKey, remaining: m.billAmount };
+  }).then(async (r) => {
+    if (r.applied && r.cardKey) {
+      // Payment landed: instantly purge pending reminders + Golden Hour alerts; re-schedule only if some bill remains.
+      try {
+        const nt = await import("./notificationTriggers.service");
+        const eng = await import("./notificationEngine.service");
+        await eng.cancelByKey(nt.billCancelKey(r.cardKey));
+        if ((r.remaining ?? 0) > 0) void nt.scheduleBillNotifications(p.userId);
+      } catch (e: any) {
+        console.warn(`[CardBill] notification cancel failed: ${e?.message}`);
+      }
+    }
+    return { applied: r.applied };
   });
 }
 

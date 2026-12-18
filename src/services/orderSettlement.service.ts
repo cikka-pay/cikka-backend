@@ -49,6 +49,14 @@ export async function settleOrderReversal(
   opts: { kind: ReversalKind; /** return id for RETURN, order id otherwise */ reversalId: string; reasonLabel: string }
 ) {
   const { kind, reversalId, reasonLabel } = opts;
+  if (order?.isReplacement) {
+    // Free replacement (damage claim): no payment, settlement, rewards or payout exist to reverse.
+    return {
+      pointsRestored: 0, cashbackRestored: 0, cashRefunded: 0, cashRefundId: undefined as string | undefined,
+      transferReversed: false, rewardsReversed: { pointsReversed: 0, cashbackReversed: 0, pointsShortfall: 0, cashShortfallPaise: 0 },
+      alreadyReversed: true,
+    } as any;
+  }
   const cancel = kind === "CANCEL";
   const reversalKey = `${kind}:${reversalId}`;
   const verb = cancel ? "cancelled" : kind === "RETURN" ? "returned" : "returned to origin (RTO)";
@@ -420,6 +428,8 @@ export async function settleReturnReversal(order: any, returnId: string, reasonL
 export async function finalizeReturnRefund(returnId: string, reasonLabel = `Return #${returnId}`): Promise<ReturnSettlementResult> {
   const ret = await prisma.return.findUniqueOrThrow({ where: { id: returnId }, include: { order: true } });
   if (ret.isExchange) throw new Error("Exchanges have no refund settlement.");
+  // Damage claim resolved with a free replacement: never refund (the original payout/rewards stay untouched).
+  if (ret.isDamageClaim && ret.resolution === "REPLACEMENT") throw new Error("Replacement claims have no refund settlement.");
   if (ret.status !== "APPROVED" && ret.status !== "REFUNDED") throw new Error(`Return ${returnId} is ${ret.status}, not approved.`);
   const result = await settleReturnReversal(ret.order, returnId, reasonLabel);
   await prisma.return.updateMany({ where: { id: returnId, status: "APPROVED" }, data: { status: "REFUNDED" } });

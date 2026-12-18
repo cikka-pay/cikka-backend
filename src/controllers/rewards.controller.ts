@@ -439,6 +439,7 @@ async function executeRedemptionFulfillment(params: {
 
       // WhatsApp alert to the product's seller with Pack Order / Cancel Order buttons.
       void notifySellerNewOrder(dbOrder.id);
+      void import("../services/notificationTriggers.service").then((m) => m.notifyCcartOrder({ userId: authenticatedUserId, orderId: dbOrder.id, orderNo: finalOrderId, points: orderPoints })).catch(() => {});
 
       // 5. Calculate Deterministic Settlement Breakdown (Paid by Cikka Corporate Treasury)
       const profile = await getSellerSettlementProfile(seller.id, category);

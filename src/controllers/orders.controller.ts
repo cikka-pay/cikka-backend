@@ -26,6 +26,7 @@ import { applySellerStrike } from "../services/sellerOrderOps.service";
 import { resolvePackAwb } from "../services/packBooking.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyOrderMilestone } from "../services/notificationTriggers.service";
 
 export const listOrders = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -437,7 +438,10 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       },
     };
     const msg = statusLabelMap[String(status).toUpperCase()];
-    if (msg) {
+    const engineKind = ({ SHIPPED: "SHIPPED", OUT_FOR_DELIVERY: "OFD", DELIVERED: "DELIVERED", CANCELLED: "CANCELLED" } as Record<string, any>)[String(status).toUpperCase()];
+    if (engineKind) {
+      await notifyOrderMilestone({ userId: updatedOrder.userId, orderId: updatedOrder.id, orderNo: updatedOrder.orderNumber, kind: engineKind, product: productLabel });
+    } else if (msg) {
       await createUserNotificationSafely({
         userId: updatedOrder.userId,
         category: "orders",
@@ -527,7 +531,11 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         },
       },
       returns: {
-        select: { orderItemId: true, productId: true, quantity: true, status: true, isExchange: true, settledAt: true },
+        select: {
+          id: true, orderItemId: true, productId: true, quantity: true, status: true, isExchange: true, settledAt: true, reason: true, createdAt: true,
+          evidencePhotos: true, resolution: true, isDamageClaim: true, slaDueAt: true, replacementOrderId: true,
+          replacementOrder: { select: { id: true, orderNumber: true, status: true } },
+        },
       },
       seller: {
         select: {
@@ -602,6 +610,12 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
     return {
       id: o.orderNumber || o.id,
       internalId: o.id,
+      isReplacement: !!(o as any).isReplacement,
+      damageClaims: (o.returns || []).filter((r: any) => r.isDamageClaim).map((r: any) => ({
+        returnId: r.id, status: r.status, resolution: r.resolution, evidencePhotos: r.evidencePhotos, slaDueAt: r.slaDueAt,
+        replacementOrderId: r.replacementOrderId, replacementOrderNumber: r.replacementOrder?.orderNumber ?? null, replacementStatus: r.replacementOrder?.status ?? null,
+      })),
+      parentOrderId: (o as any).parentOrderId ?? null,
       title: firstItem?.product?.name || "Cikka Mall Curated Order",
       brand: firstItem?.product?.brandName || o.seller?.businessName || "Cikka Mall",
       variant: firstItem?.variantId || "Standard",
@@ -638,6 +652,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         returnableQty,
         hasActiveReturn: openReturn,
         canReturn: flags.canReturn,
+        canReportDamage: flags.canReportDamage,
         canExchange: flags.canExchange,
         returnWindowEnded: flags.returnWindowEnded,
         returnWindowEndsAt: flags.returnWindowEndsAt,
@@ -648,6 +663,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       })),
       canCancel: (isPending || isPacked) && !o.rewardLockedAt,
       canReturn: itemFlags.some((x) => x.flags.canReturn),
+      canReportDamage: itemFlags.some((x) => x.flags.canReportDamage),
       canExchange: itemFlags.some((x) => x.flags.canExchange),
       returnWindowEnded: itemFlags.length > 0 && itemFlags.every((x) => x.flags.returnWindowEnded) && (isDelivered || o.status === OrderStatus.RETURNED),
       returnWindowEndsAt: itemFlags.map((x) => x.flags.returnWindowEndsAt).filter(Boolean).sort().pop() ?? null,
@@ -709,6 +725,9 @@ export async function cancelOrderBySeller(
   | { ok: true; order: any; strikes: number }
   | { ok: false; httpStatus: number; code: string; error: string }
 > {
+  if (order.isReplacement) {
+    return { ok: false, httpStatus: 400, code: "REPLACEMENT_NOT_CANCELLABLE", error: "A free replacement for a damage claim can't be cancelled. Dispatch it, or contact Cikka support." };
+  }
   if (!CANCELLABLE_STATUSES.includes(order.status)) {
     return { ok: false, httpStatus: 400, code: "ORDER_ALREADY_DISPATCHED", error: `An order that is ${order.status} can't be cancelled.` };
   }
@@ -737,15 +756,7 @@ export async function cancelOrderBySeller(
   }
 
   if (order.userId) {
-    await createUserNotificationSafely({
-      userId: order.userId,
-      category: "orders",
-      title: "Order cancelled by seller",
-      body: `Order #${order.orderNumber} was cancelled by the seller. Your full refund is on its way.`,
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "View Orders",
-    }).catch(() => null);
+    await notifyOrderMilestone({ userId: order.userId, orderId: order.id, orderNo: order.orderNumber, kind: "CANCELLED" });
   }
 
   const strikes = await applySellerStrike(order.sellerId, order.orderNumber, "Seller cancelled a paid order");
@@ -775,6 +786,11 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
 
   if (!order) {
     res.status(404).json({ success: false, error: "Order not found" });
+    return;
+  }
+
+  if (order.isReplacement) {
+    res.status(400).json({ success: false, code: "REPLACEMENT_NOT_CANCELLABLE", error: "A free replacement can't be cancelled. Contact support if you no longer need it." });
     return;
   }
 
@@ -865,22 +881,7 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
       })
       .catch(() => {});
 
-    await createUserNotificationSafely({
-      userId,
-      category: "orders",
-      title: "Order cancelled",
-      body: [
-        `Order #${order.orderNumber} is cancelled.`,
-        result.pointsRestored > 0 ? `${result.pointsRestored.toLocaleString("en-IN")} CI Points are back in your Rewards Wallet.` : "",
-        result.cashbackRestored > 0 ? `₹${result.cashbackRestored} cashback is back in your Rewards Wallet.` : "",
-        result.cashRefunded > 0 ? `₹${result.cashRefunded} will reach your original payment method in 2 to 4 business days.` : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "View Orders",
-    }).catch(() => null);
+    await notifyOrderMilestone({ userId, orderId: order.id, orderNo: order.orderNumber, kind: "CANCELLED" });
   }
 
   const updated = await prisma.order.findUnique({ where: { id: order.id } });

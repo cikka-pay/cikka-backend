@@ -295,8 +295,9 @@ async function emitBbpsStatusNotification(params: {
   amount: number;
   bbpsTxnId: string;
   errorMessage?: string | null;
+  rewards?: { cashbackEarned: number; ciPointsEarned: number } | null;
 }) {
-  const { userId, target, billerName, amount, bbpsTxnId, errorMessage } = params;
+  const { userId, target, billerName, amount, bbpsTxnId, errorMessage, rewards } = params;
   if (!userId) return;
   const { createUserNotificationSafely } = await import("../utils/userNotifications");
 
@@ -323,21 +324,15 @@ async function emitBbpsStatusNotification(params: {
   }
 
   if (target === BbpsTxnStatus.SUCCESS) {
-    await createUserNotificationSafely({
+    // Notification engine (P0 push + in-app, deduped per txn) + P2 Pay->Mall bridge +10 min.
+    const { notifyBillPaid } = await import("./notificationTriggers.service");
+    await notifyBillPaid({
       userId,
-      category: "bills",
-      title: `Bill Paid: ${billerName}`,
-      body: `₹${amount.toLocaleString("en-IN")} payment settled successfully via BBPS.`,
-      screen: "payment-history",
-      params: { highlightTxId: bbpsTxnId, initialFilter: "utilities" },
-      actionLabel: "View Receipt",
-      metadata: {
-        type: "BILL_PAID",
-        bbpsTxnId,
-        billerName,
-        amount,
-        status: "SUCCESS",
-      },
+      txnId: bbpsTxnId,
+      amount,
+      biller: billerName,
+      cashback: rewards?.cashbackEarned,
+      points: rewards?.ciPointsEarned,
     });
 
     // Mark matching unread BILL_DUE reminders for this biller as read
@@ -410,7 +405,7 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
             rawPayload,
           },
         });
-        await applyRewards(event, created);
+        const createdRewards = await applyRewards(event, created);
         if (userId) {
           await emitBbpsStatusNotification({
             userId,
@@ -419,6 +414,7 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
             amount: Number(created.amountPaid ?? created.billAmount ?? 0),
             bbpsTxnId: created.bbpsTxnId || created.refId || created.setuOrderId || created.id,
             errorMessage: err.message,
+            rewards: createdRewards,
           });
         }
         return;
@@ -455,7 +451,7 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
       if (res.count === 0) continue;
     }
 
-    await applyRewards(event, { ...existing, ...(data as Partial<BbpsTransaction>) });
+    const updatedRewards = await applyRewards(event, { ...existing, ...(data as Partial<BbpsTransaction>) });
     if (
       transition &&
       (target === BbpsTxnStatus.FAILED ||
@@ -474,6 +470,7 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
         amount: amtNum,
         bbpsTxnId: bbpsTxnIdStr,
         errorMessage: err.message,
+        rewards: updatedRewards,
       });
     }
     return;
@@ -499,16 +496,16 @@ async function applyRewards(
     BbpsTransaction,
     "id" | "status" | "userId" | "setuOrderId" | "bbpsTxnId" | "refId" | "amountPaid" | "billAmount" | "billerName" | "category"
   > & { sessionId?: string | null; billerId?: string | null; paidOn?: Date | null; rawPayload?: unknown }
-): Promise<void> {
+): Promise<{ cashbackEarned: number; ciPointsEarned: number } | null> {
   if (!txn.userId && event === "bill_payment_success" && txn.status === BbpsTxnStatus.SUCCESS) {
     // User not resolvable yet: remember the reward so the sweep applies it once userId is backfilled.
     console.warn(`[BillPay webhook][ALERT] SUCCESS for txn ${txn.id} without a resolvable user; reward queued`);
     await prisma.pendingBbpsReward
       .upsert({ where: { bbpsTxnId: txn.id }, update: {}, create: { bbpsTxnId: txn.id } })
       .catch((e: any) => console.error(`[BillPay webhook][ALERT] could not queue pending reward ${txn.id}: ${e?.message}`));
-    return;
+    return null;
   }
-  if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return;
+  if (!txn.userId || (!txn.setuOrderId && !txn.bbpsTxnId)) return null;
 
   // Referral: SUCCESS creates (if needed) + releases the referrer's held reward; FAILED/REFUNDED reverse it.
   try {
@@ -533,10 +530,10 @@ async function applyRewards(
       console.error(`[BillPay webhook] card cache update failed for txn ${txn.id}: ${e?.message || e}`);
     }
     // Credit + hold release in ONE transaction (no double-count, no dip); hold released only after all parts credited.
-    await creditBbpsSlabRewards(txn, {
+    const summary = await creditBbpsSlabRewards(txn, {
       releaseHold: (tx) => resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status, txn.setuOrderId, tx, txn.refId),
     });
-    return;
+    return null;
   }
 
   if (event === "bill_payment_refunded" && txn.status === BbpsTxnStatus.REFUNDED) {
@@ -544,6 +541,7 @@ async function applyRewards(
   }
   // Failed / refunded: only the unconfirmed hold goes away; older balance is untouched.
   await resolveBbpsRewardHold(txn.userId, txn.sessionId, txn.status, txn.setuOrderId, undefined, txn.refId);
+  return null;
 }
 
 // ── Dispute events ────────────────────────────────────────────────────────────────────

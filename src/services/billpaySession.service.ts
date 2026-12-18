@@ -236,9 +236,8 @@ export async function fetchCardBillService(
         const bill = data.bills?.[0] || data;
         return {
           status: "SUCCESS",
-          billAmount: String(bill.billAmount || bill.amount || "0.00"),
+          ...normalizeBillAmounts(bill),
           dueDate: bill.dueDate || bill.billDueDate,
-          minDue: String(bill.minDue || bill.minimumAmount || "0.00"),
           customerName: bill.customerName || data.customerName,
           billNumber: bill.billNumber,
           billDate: bill.billDate,
@@ -312,4 +311,37 @@ async function openSetuHostedPage(startUrl: string): Promise<{ cookieHeader: str
     return { cookieHeader: header(), html: await res.text() };
   }
   throw new Error("Too many redirects opening Setu billpay page");
+}
+
+const cleanMoney = (v: unknown): string => String(v ?? "").replace(/₹/g, "").replace(/,/g, "").trim();
+
+/**
+ * Setu BBPS sends billAmount as an INTEGER IN PAISE (e.g. 120885 = Rs 1,208.85); a value with a decimal point is
+ * already rupees. minDue is converted only when it is a whole number larger than the total (also paise), or when it
+ * comes from the "minimum" additionalInfo entry (rupees). Returns rupee strings with 2 decimals.
+ */
+export function normalizeBillAmounts(bill: any): { billAmount: string; minDue: string } {
+  const rawAmt = bill?.billAmount ?? bill?.amount ?? bill?.totalDue ?? bill?.totalAmount;
+  let amtStr = cleanMoney(rawAmt);
+  if (/^[0-9]+$/.test(amtStr) && parseFloat(amtStr) > 0) amtStr = (parseFloat(amtStr) / 100).toFixed(2);
+  const total = parseFloat(amtStr);
+
+  let minRaw: unknown = bill?.minDue ?? bill?.minimumAmount ?? bill?.minAmount ?? bill?.minimumPayableAmount;
+  let minFromInfo = false;
+  const addl = Array.isArray(bill?.additionalInfo) ? bill.additionalInfo : [];
+  for (const e of addl) {
+    const n = String(e?.name || e?.paramName || "").toLowerCase();
+    if (n.includes("minimum") && e?.value != null && e.value !== "") {
+      minRaw = e.value;
+      minFromInfo = true;
+    }
+  }
+  let minStr = cleanMoney(minRaw);
+  const minNum = parseFloat(minStr);
+  if (minStr && Number.isFinite(minNum)) {
+    if (!minFromInfo && /^[0-9]+$/.test(minStr) && Number.isFinite(total) && minNum > total) minStr = (minNum / 100).toFixed(2);
+  } else {
+    minStr = "0.00";
+  }
+  return { billAmount: Number.isFinite(total) ? amtStr : "0.00", minDue: minStr };
 }

@@ -71,8 +71,10 @@ router.post("/resend/test", adminResend.sendTestEmail);
 router.get("/resend/preview/:templateId", adminResend.getTemplatePreviewHandler);
 
 // User Notification Drops & Deal Campaigns
-import { broadcastUserNotificationHandler } from "../controllers/user-notification.controller";
+import { adminBroadcastDropHandler, adminBroadcastEventHandler, broadcastUserNotificationHandler } from "../controllers/user-notification.controller";
 router.post("/user-notifications/broadcast", broadcastUserNotificationHandler);
+router.post("/user-notifications/drop", adminBroadcastDropHandler);
+router.post("/user-notifications/event", adminBroadcastEventHandler);
 
 // Reward Control Plane — Founder Note dashboard (Cikka Mall + Cikka Pay reward logic)
 import * as rewardsCfg from "../controllers/admin-rewards-config.controller";

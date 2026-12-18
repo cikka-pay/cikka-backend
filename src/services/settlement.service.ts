@@ -132,6 +132,7 @@ export async function computeSettlementForPeriod(
     where: {
       sellerId,
       status: "DELIVERED",
+      isReplacement: false, // free damage-claim replacements are never revenue / payout
       createdAt: { gte: periodStart, lt: periodEnd },
     },
   });

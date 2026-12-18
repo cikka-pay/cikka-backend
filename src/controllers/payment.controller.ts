@@ -379,6 +379,15 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
 
+  // Notification engine: "order placed" (P0, deduped per Razorpay order) with the real reward figures.
+  if (req.user?.id && processedOrders.length > 0) {
+    void import("../services/notificationTriggers.service").then((m) => m.notifyMallOrderPlaced({
+      userId: req.user!.id, razorpayOrderId: razorpay_order_id,
+      orderNo: String(processedOrders[0]?.order_number || razorpay_order_id),
+      cashback: mallRewards.cashbackEarned, points: mallRewards.ciPointsEarned,
+    })).catch(() => {});
+  }
+
   // Referral: a referred friend's first real-money Mall order creates the referrer's HELD reward
   // (C-Cart / points orders excluded; released after delivery + return window by the referral cron).
   if (req.user?.id && processedOrders.length > 0) {

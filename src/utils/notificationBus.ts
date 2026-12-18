@@ -11,6 +11,9 @@ export interface LiveUserNotificationPayload {
   metadata?: Record<string, unknown> | null;
   created_at: string;
   createdAt?: string;
+  /** Notification engine: cikka:// deep link and tier (P0..P3). */
+  url?: string | null;
+  priority?: string | null;
 }
 
 const bus = new EventEmitter();

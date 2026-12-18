@@ -7,6 +7,7 @@ import { initReferralCron } from "./cron/referral.cron";
 import { initPaymentHardeningCron } from "./cron/paymentHardening.cron";
 import { initCcartPayoutCron } from "./cron/ccart-payout.cron";
 import { initTokenizeRefundCron } from "./cron/tokenize-refund.cron";
+import { initNotificationCron } from "./cron/notification.cron";
 import { initBbpsRatioCron } from "./cron/bbpsRatio.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { startJobs, stopJobs } from "./jobs";
@@ -39,6 +40,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   initReferralCron();
   initPaymentHardeningCron();
   initBbpsRatioCron();
+  initNotificationCron();
 
   // Start async job queue + workers (pg-boss)
   RewardsConfigService.init().catch((err) => console.error("❌ [rewards-config] init failed:", err));

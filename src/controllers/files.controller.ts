@@ -11,7 +11,8 @@ const IMAGE_FOLDERS = ["images", "products", "logos", "avatars", "reviews"] as c
  * Only these top-level folders are ever served publicly. Anything else (e.g. a future
  * "kyc/" or "documents/" folder) is never reachable through the public file routes.
  */
-export const PUBLIC_FOLDERS: readonly string[] = IMAGE_FOLDERS;
+// "returns" = damage-claim evidence photos (seller dashboard + buyer app render them via /files/returns/...).
+export const PUBLIC_FOLDERS: readonly string[] = [...IMAGE_FOLDERS, "returns"];
 export function isPublicKey(key: string): boolean {
   const first = String(key || "").replace(/^\/+/, "").split("/")[0];
   return PUBLIC_FOLDERS.includes(first);

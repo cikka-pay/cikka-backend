@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
+import { isVoucherExpired } from "../utils/voucherExpiry";
 
 export const listUserVouchers = asyncHandler(async (req: Request, res: Response) => {
   const authUserId = req.user?.id;
@@ -15,7 +16,13 @@ export const listUserVouchers = asyncHandler(async (req: Request, res: Response)
     orderBy: { createdAt: "desc" },
   });
 
-  // Reward Store policy: coupons never expire — normalize validTill & legacy EXPIRED rows.
+  // Real Hubble expiry: ACTIVE vouchers past validTill are marked EXPIRED (persisted). Vouchers without a date never expire.
+  const nowTs = new Date();
+  const toExpire = dbVouchers.filter((v) => v.status === "ACTIVE" && isVoucherExpired(v.validTill, nowTs)).map((v) => v.id);
+  if (toExpire.length) {
+    await prisma.userVoucher.updateMany({ where: { id: { in: toExpire }, status: "ACTIVE" }, data: { status: "EXPIRED" } }).catch(() => {});
+    for (const v of dbVouchers) if (toExpire.includes(v.id)) v.status = "EXPIRED";
+  }
   // Compute real-time global serial number across all Cikka users based on issuance order.
   const vouchers = await Promise.all(
     dbVouchers.map(async (v) => {
@@ -34,9 +41,7 @@ export const listUserVouchers = asyncHandler(async (req: Request, res: Response)
         ...(typeof globalSerialNumber === "number" && globalSerialNumber > 0
           ? { globalSerialNumber }
           : {}),
-        validTill: null,
-        neverExpires: true,
-        status: v.status === "EXPIRED" ? "ACTIVE" : v.status,
+        neverExpires: !v.validTill,
       };
     })
   );
@@ -123,9 +128,8 @@ export const getVoucherById = asyncHandler(async (req: Request, res: Response) =
     success: true,
     voucher: {
       ...voucher,
-      validTill: null,
-      neverExpires: true,
-      status: voucher.status === "EXPIRED" ? "ACTIVE" : voucher.status,
+      neverExpires: !voucher.validTill,
+      status: voucher.status === "ACTIVE" && isVoucherExpired(voucher.validTill) ? "EXPIRED" : voucher.status,
     },
   });
 });
@@ -145,11 +149,15 @@ export const updateVoucherStatus = asyncHandler(async (req: Request, res: Respon
     return;
   }
 
+  if (status === "REDEEMED" && isVoucherExpired(existing.validTill)) {
+    res.status(400).json({ success: false, code: "VOUCHER_EXPIRED", error: "This voucher has expired." });
+    return;
+  }
+
   const updated = await prisma.userVoucher.update({
     where: { id },
     data: {
       status: status as any,
-      validTill: null,
       redeemedAt: status === "REDEEMED" ? new Date() : null,
     },
   });
@@ -159,8 +167,7 @@ export const updateVoucherStatus = asyncHandler(async (req: Request, res: Respon
     message: `Voucher marked as ${status}`,
     voucher: {
       ...updated,
-      validTill: null,
-      neverExpires: true,
+      neverExpires: !updated.validTill,
     },
   });
 });

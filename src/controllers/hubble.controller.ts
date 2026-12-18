@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { parseHubbleValidTill } from "../utils/voucherExpiry";
 import { Request, Response } from 'express';
 import { HubbleService } from '../services/hubble.service';
 import { HubbleRestClient } from '../services/hubble-rest.service';
@@ -6,7 +7,7 @@ import { walletService } from '../services/wallet.service';
 import { RewardsCalcService } from '../services/rewardsCalc.service';
 import { prisma } from '../config/prisma';
 import { WalletTxType } from '../generated/prisma/client';
-import { createUserNotificationSafely } from '../utils/userNotifications';
+import { notifyVoucherRedeemed } from '../services/notificationTriggers.service';
 import { requirePhone, cleanIndianMobile } from '../utils/buyerPhone';
 import { config } from '../config/env';
 
@@ -599,7 +600,7 @@ export class HubbleController {
               const v = orderResult.vouchers[i];
               const vRef = v.id ? `${orderReference}_${v.id}` : `${orderReference}_${i}`;
 
-              // Reward Store policy: coupons never expire (validTill = null).
+              // Real expiry comes from the Hubble API response. A locally generated (mock/catalog) voucher has no real expiry, so it is never stamped.
               const createdVoucher = await prisma.userVoucher.create({
                 data: {
                   userId: authUserId,
@@ -612,31 +613,13 @@ export class HubbleController {
                   cardPin: v.cardPin || null,
                   denomination: Number(v.amount) || denomNum,
                   pointsBurned: RewardsCalcService.calculateCouponPointsRequired(Number(v.amount) || denomNum),
-                  validTill: null,
+                  validTill: orderResult.source === 'hubble_api' ? parseHubbleValidTill(v.validTill) : null,
                   cardType: v.cardType || brand?.cardType || "CARD_AND_PIN_NO_SECURED",
                   status: "ACTIVE",
                 },
               });
 
-              await createUserNotificationSafely({
-                userId: authUserId,
-                category: "rewards",
-                title: `${brandTitle} Coupon Ready`,
-                body: `₹${(Number(v.amount) || denomNum).toLocaleString("en-IN")} ${brandTitle} voucher added to My Coupons (Never Expires).`,
-                screen: "my-coupons",
-                params: {
-                  voucherId: createdVoucher.id,
-                  brandTitle,
-                  tab: "active",
-                },
-                actionLabel: "View Coupon",
-                metadata: {
-                  orderReference: vRef,
-                  voucherId: createdVoucher.id,
-                  brandTitle,
-                  denomination: Number(v.amount) || denomNum,
-                },
-              });
+              await notifyVoucherRedeemed({ userId: authUserId, voucherId: createdVoucher.id, value: Number(v.amount) || denomNum, brand: brandTitle });
             }
           } catch (persistErr: any) {
             console.warn("[HubbleController] Failed to persist vouchers to UserVoucher:", persistErr.message);

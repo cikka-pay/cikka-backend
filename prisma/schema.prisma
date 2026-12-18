@@ -429,6 +429,12 @@ model Order {
   isPointsRedemption   Boolean   @default(false)
   /// Exchanges used on this order (hard cap 2, enforced atomically in createExchange).
   exchangeCount        Int       @default(0)
+  /// Free replacement dispatched for a damage claim: total 0, no payment, no payout, no rewards, not seller revenue.
+  isReplacement        Boolean   @default(false)
+  parentOrderId        String?
+  parentOrder          Order?    @relation("OrderReplacements", fields: [parentOrderId], references: [id])
+  replacementOrders    Order[]   @relation("OrderReplacements")
+  replacementForReturn Return?   @relation("ReplacementOrder")
 
   /// Card that paid this order (set server-side from the Razorpay payment; null for UPI / netbanking / unknown).
   /// Used only for Primary Card scoring. payCardSource: RAZORPAY | SAVED_CARD.
@@ -450,6 +456,7 @@ model Order {
   @@index([sellerId, status])
   @@index([userId, status, createdAt])
   @@index([userId, payCardLast4, createdAt])
+  @@index([parentOrderId])
   @@map("orders")
 }
 
@@ -614,12 +621,22 @@ model Return {
   deltaRefundId     String?
   exchangeRoutedAt  DateTime?
 
+  // Damaged / defective claim (4h promise): 1-2 photos, buyer picks free replacement or full refund.
+  evidencePhotos    String[]  @default([])
+  resolution        String? // 'REPLACEMENT' | 'REFUND'
+  isDamageClaim     Boolean   @default(false)
+  /// Seller/ops decision deadline. Damage claims: createdAt + 4h. Null = legacy 24h/48h SLA.
+  slaDueAt          DateTime?
+  replacementOrderId String?  @unique
+  replacementOrder  Order?    @relation("ReplacementOrder", fields: [replacementOrderId], references: [id])
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([orderId])
   @@index([productId])
   @@index([orderId, productId, status])
+  @@index([isDamageClaim, status, slaDueAt])
   @@map("returns")
 }
 
@@ -1406,8 +1423,17 @@ model UserNotification {
   read      Boolean   @default(false)
   readAt    DateTime?
   createdAt DateTime  @default(now())
+  /// Notification engine tier: P0 transactional | P1 due-date/Golden Hour | P2 bridge | P3 retention
+  priority  String?
+  /// cikka:// deep link
+  url       String?
+  /// Set by POST /api/user-notifications/:id/opened (first tap wins)
+  openedAt  DateTime?
+  /// True once an unopened P2/P3 promo was counted by the fatigue sweep
+  ignoreCounted Boolean @default(false)
 
   @@index([userId, read, createdAt])
+  @@index([userId, priority, createdAt])
   @@map("UserNotification")
 }
 
@@ -1967,4 +1993,43 @@ model TokenizeRefund {
 
   @@index([status, nextAttemptAt])
   @@map("tokenize_refunds")
+}
+
+/// Notification engine: one row per notification to be (or already) delivered. See NOTIFICATION_ENGINE.md.
+model ScheduledNotification {
+  id             String    @id @default(uuid())
+  userId         String
+  type           String
+  priority       String // P0 | P1 | P2 | P3
+  title          String
+  body           String
+  url            String?
+  data           Json?
+  sendAt         DateTime
+  /// PENDING | PROCESSING | SENT | CANCELLED | SKIPPED
+  status         String    @default("PENDING")
+  cancelKey      String?
+  dedupeKey      String    @unique
+  channels       Json? // ["push","inapp"]
+  attempts       Int       @default(0)
+  skipReason     String?
+  notificationId String?
+  createdAt      DateTime  @default(now())
+  sentAt         DateTime?
+
+  @@index([status, sendAt])
+  @@index([cancelKey, status])
+  @@index([userId, priority, status, sentAt])
+  @@map("ScheduledNotification")
+}
+
+/// Per-user notification state: app-open tracking + promo fatigue throttle.
+model NotificationUserState {
+  userId                   String    @id
+  lastAppOpenAt            DateTime?
+  consecutiveIgnoredPromos Int       @default(0)
+  throttledSince           DateTime?
+  updatedAt                DateTime  @updatedAt
+
+  @@map("NotificationUserState")
 }

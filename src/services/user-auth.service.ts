@@ -210,18 +210,16 @@ export async function verifyUserOtpService(
       isExistingUser = true;
     }
 
-    const isBypass = isDevBypassPhone(phone);
     let dbUser = await prisma.user.upsert({
       where: { phone: loginPhone },
       update: {
         phoneVerified: true,
-        ...(isBypass ? { ciPoints: 100000, cashbackBalance: 10000.00 } : {}),
       },
       create: {
         phone: loginPhone,
         phoneVerified: true,
-        ciPoints: isBypass ? 100000 : 0,
-        cashbackBalance: isBypass ? 10000.00 : 0.00,
+        ciPoints: 0,
+        cashbackBalance: 0.00,
       },
     });
 
@@ -251,25 +249,6 @@ export async function verifyUserOtpService(
       } else {
         referralStatus = "INVALID";
       }
-    }
-
-    if (isBypass) {
-      await prisma.userWallet.upsert({
-        where: { userId: dbUser.id },
-        update: {
-          ciPoints: 100000,
-          cashPaise: 1000000, // ₹10,000 in paise
-          lifetimeEarnedPoints: 100000,
-          lifetimeEarnedPaise: 1000000,
-        },
-        create: {
-          userId: dbUser.id,
-          ciPoints: 100000,
-          cashPaise: 1000000, // ₹10,000 in paise
-          lifetimeEarnedPoints: 100000,
-          lifetimeEarnedPaise: 1000000,
-        },
-      }).catch((e) => console.warn('[user-auth] Bypass wallet seeding error:', e.message));
     }
 
     isVerified = Boolean(dbUser.name && dbUser.name !== 'DEV BYPASS USER');
@@ -399,36 +378,8 @@ export async function getUserProfileService(userId: string) {
   }
 
   // Authoritative balance from double-entry UserWallet takes precedence
-  const isBypass =
-    process.env.NODE_ENV !== "production" &&
-    (isDevBypassPhone(user.phone) || user.id === "dev-bypass-1" || user.id === "dev-bypass-user-id");
-  if (isBypass) {
-    if (!user.wallet || user.wallet.ciPoints < 100000 || user.wallet.cashPaise < 1000000) {
-      await prisma.userWallet.upsert({
-        where: { userId: user.id },
-        update: {
-          ciPoints: Math.max(user.wallet?.ciPoints ?? 0, 100000),
-          cashPaise: Math.max(user.wallet?.cashPaise ?? 0, 1000000),
-          lifetimeEarnedPoints: Math.max(user.wallet?.ciPoints ?? 0, 100000),
-          lifetimeEarnedPaise: Math.max(user.wallet?.cashPaise ?? 0, 1000000),
-        },
-        create: {
-          userId: user.id,
-          ciPoints: 100000,
-          cashPaise: 1000000,
-          lifetimeEarnedPoints: 100000,
-          lifetimeEarnedPaise: 1000000,
-        },
-      }).catch(() => {});
-    }
-  }
-
-  const effectiveCiPoints = isBypass
-    ? Math.max(user.wallet?.ciPoints ?? 0, 100000)
-    : (user.wallet ? user.wallet.ciPoints : 0);
-  const effectiveCashback = isBypass
-    ? Math.max(user.wallet ? user.wallet.cashPaise / 100 : 0, 10000)
-    : (user.wallet ? user.wallet.cashPaise / 100 : Number(user.cashbackBalance || 0));
+  const effectiveCiPoints = user.wallet ? user.wallet.ciPoints : 0;
+  const effectiveCashback = user.wallet ? user.wallet.cashPaise / 100 : Number(user.cashbackBalance || 0);
 
   const onboardingStep = await getOnboardingStep(user.id).catch(() => "CARD_REQUIRED" as OnboardingStep);
   return {

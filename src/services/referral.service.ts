@@ -18,7 +18,7 @@ import {
   tierPoints as ruleTierPoints,
   type MallOrderLite,
 } from "./referralRules";
-import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyReferral } from "./notificationTriggers.service";
 
 /**
  * Referral engine (A = referrer, B = referee). Contract: REWARDS_WALLET_CONTRACT.md "Referral".
@@ -61,15 +61,17 @@ export function meetsReferralBillThreshold(billAmount: unknown): boolean {
 }
 
 /** ONE predicate for "real-money Mall order" (used by onMallOrdersPaid, the sweep query and the create guard). */
-export const NON_REAL_ORDER_PREFIXES = ["ORD-RW-", "CIKKA-BYPASS-"] as const;
+export const NON_REAL_ORDER_PREFIXES = ["ORD-RW-", "CIKKA-BYPASS-", "REP-"] as const;
 export function isRealMoneyMallOrder(o: {
   userId?: string | null;
   status: string;
   isPointsRedemption?: boolean | null;
+  isReplacement?: boolean | null;
   orderNumber: string;
   customerName?: string | null;
 }): boolean {
   if (!o.userId) return false;
+  if (o.isReplacement) return false;
   if (o.status === OrderStatus.CANCELLED || o.status === OrderStatus.RETURNED) return false;
   if (o.isPointsRedemption) return false;
   if (NON_REAL_ORDER_PREFIXES.some((p) => String(o.orderNumber || "").startsWith(p))) return false;
@@ -82,6 +84,7 @@ export function realMoneyMallOrderWhere(): Prisma.OrderWhereInput {
   return {
     userId: { not: null },
     isPointsRedemption: false,
+    isReplacement: false,
     status: { notIn: [OrderStatus.CANCELLED, OrderStatus.RETURNED] },
     NOT: [
       ...NON_REAL_ORDER_PREFIXES.map((p) => ({ orderNumber: { startsWith: p } })),
@@ -296,13 +299,13 @@ export async function createReferralRewardIfEligible(refereeId: string, trigger:
   if (trigger.type === "MALL") {
     const o = await prisma.order.findUnique({
       where: { id: trigger.ref },
-      select: { userId: true, status: true, isPointsRedemption: true, orderNumber: true, customerName: true },
+      select: { userId: true, status: true, isPointsRedemption: true, isReplacement: true, orderNumber: true, customerName: true },
     });
     if (!o || o.userId !== refereeId || !isRealMoneyMallOrder(o)) return { created: false, reason: "not_real_money_order" };
   }
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const out = await prisma.$transaction(async (tx) => {
       // Serialize slot assignment per referrer.
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${referrerId} FOR UPDATE`;
       const existing = await tx.referralReward.findFirst({ where: { refereeId, status: { in: ACTIVE_STATUSES } }, select: { id: true } });
@@ -319,8 +322,16 @@ export async function createReferralRewardIfEligible(refereeId: string, trigger:
           triggerRef: trigger.ref,
         },
       });
-      return { created: true, rewardId: row.id };
+      return { created: true, rewardId: row.id, referrerId, points: row.points };
     });
+    if ((out as any).created && (out as any).referrerId) {
+      // Referrer is told their reward is on hold (P0 push + in-app, deduped per reward).
+      void (async () => {
+        const friend = await prisma.user.findUnique({ where: { id: refereeId }, select: { firstName: true, name: true } }).catch(() => null);
+        await notifyReferral({ userId: (out as any).referrerId, kind: "held", points: (out as any).points, friend: friend?.firstName || friend?.name || undefined, refId: out.rewardId! });
+      })();
+    }
+    return { created: out.created, rewardId: out.rewardId, ...("reason" in out ? { reason: (out as any).reason } : {}) };
   } catch (e: any) {
     if (e?.code === "P2002") return { created: false, reason: "exists" };
     throw e;
@@ -422,15 +433,7 @@ export async function releaseReferralReward(rewardId: string): Promise<boolean> 
     return { referrerId: r.referrerId, refereeId: r.refereeId, points };
   });
   if (!done) return false;
-  await createUserNotificationSafely({
-    userId: done.referrerId,
-    category: "rewards",
-    title: `You earned ${done.points} CI Points`,
-    body: "Your friend completed their first qualifying payment on Cikka. Thanks for spreading the word!",
-    screen: "wallet",
-    actionLabel: "View Points",
-    metadata: { type: "REFERRAL_BONUS", referredUserId: done.refereeId },
-  }).catch(() => {});
+  await notifyReferral({ userId: done.referrerId, kind: "unlocked", points: done.points, refId: rewardId });
   return true;
 }
 
@@ -442,12 +445,14 @@ export async function releaseReferralReward(rewardId: string): Promise<boolean> 
 export async function reverseReferralReward(rewardId: string): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await prisma.$transaction(async (tx) => {
+      let revInfo: { referrerId: string; points: number } | null = null;
+      const ok = await prisma.$transaction(async (tx) => {
         const r0 = await tx.referralReward.findUnique({ where: { id: rewardId } });
         if (!r0 || r0.status === S.REVERSED || r0.status === S.VOID) return false;
         await tx.$queryRaw`SELECT id FROM users WHERE id = ${r0.referrerId} FOR UPDATE`;
         const r = await tx.referralReward.findUnique({ where: { id: rewardId } });
         if (!r || r.status === S.REVERSED || r.status === S.VOID) return false;
+        revInfo = { referrerId: r.referrerId, points: r.points };
         if (r.status === S.PENDING_HOLD) {
           await tx.referralReward.update({ where: { id: r.id }, data: { status: S.VOID, reversedAt: new Date(), needsReviewAt: null } });
           return true;
@@ -455,6 +460,8 @@ export async function reverseReferralReward(rewardId: string): Promise<boolean> 
         await debitForReversal(tx, r);
         return true;
       });
+      if (ok && revInfo) await notifyReferral({ userId: (revInfo as any).referrerId, kind: "reversed", points: (revInfo as any).points, refId: rewardId });
+      return ok;
     } catch (e: any) {
       // A concurrent spend dropped the balance below what we read; re-read and retry.
       if (e?.code === "INSUFFICIENT_BALANCE" && attempt < 2) continue;
@@ -642,7 +649,7 @@ export async function onMallOrdersPaid(userId: string | null | undefined, orderI
   try {
     const orders = await prisma.order.findMany({
       where: { id: { in: orderIds }, userId },
-      select: { id: true, userId: true, status: true, isPointsRedemption: true, orderNumber: true, customerName: true },
+      select: { id: true, userId: true, status: true, isPointsRedemption: true, isReplacement: true, orderNumber: true, customerName: true },
       orderBy: { createdAt: "asc" },
     });
     const real = orders.find((o) => isRealMoneyMallOrder(o));
