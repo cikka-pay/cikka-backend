@@ -1,3 +1,43 @@
+-- Base tables: never created by an earlier migration (they only existed where the schema was pushed).
+-- Production lacked them, which made the ALTERs below fail with 42P01. Idempotent.
+CREATE TABLE IF NOT EXISTS "UserNotification" (
+  "id" TEXT NOT NULL,
+  "userId" TEXT NOT NULL,
+  "category" TEXT NOT NULL,
+  "title" TEXT NOT NULL,
+  "body" TEXT NOT NULL,
+  "metadata" JSONB,
+  "read" BOOLEAN NOT NULL DEFAULT false,
+  "readAt" TIMESTAMP(3),
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "UserNotification_pkey" PRIMARY KEY ("id")
+);
+CREATE INDEX IF NOT EXISTS "UserNotification_userId_read_createdAt_idx" ON "UserNotification"("userId", "read", "createdAt");
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'UserNotification_userId_fkey') THEN
+    ALTER TABLE "UserNotification" ADD CONSTRAINT "UserNotification_userId_fkey" FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS "UserPushToken" (
+  "id" TEXT NOT NULL,
+  "userId" TEXT NOT NULL,
+  "token" TEXT NOT NULL,
+  "platform" TEXT,
+  "deviceId" TEXT,
+  "isActive" BOOLEAN NOT NULL DEFAULT true,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "UserPushToken_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "UserPushToken_token_key" ON "UserPushToken"("token");
+CREATE INDEX IF NOT EXISTS "UserPushToken_userId_idx" ON "UserPushToken"("userId");
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'UserPushToken_userId_fkey') THEN
+    ALTER TABLE "UserPushToken" ADD CONSTRAINT "UserPushToken_userId_fkey" FOREIGN KEY ("userId") REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+END $$;
+
 ALTER TABLE "UserNotification" ADD COLUMN IF NOT EXISTS "priority" TEXT;
 ALTER TABLE "UserNotification" ADD COLUMN IF NOT EXISTS "url" TEXT;
 ALTER TABLE "UserNotification" ADD COLUMN IF NOT EXISTS "openedAt" TIMESTAMP(3);
