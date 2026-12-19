@@ -12,7 +12,8 @@ export function isValidExpoPushToken(token: string): boolean {
   );
 }
 
-function resolveAndroidChannelId(category?: string | null): string {
+export function resolveAndroidChannelId(category?: string | null, priority?: string | null): string {
+  if (priority === "P2" || priority === "P3") return "promotions";
   const norm = String(category || "").toLowerCase();
   if (norm === "orders") return "orders";
   if (norm === "bills") return "bills";
@@ -33,7 +34,11 @@ export async function dispatchExpoPushForNotification(
   try {
     // Admin settings (cikka-notification): global push switch + quiet hours. In-app notifications are unaffected.
     const settings = await getNotificationSettings();
-    if (!settings.pushEnabled || isInQuietHours(settings)) return;
+    if (!settings.pushEnabled) return;
+    // Quiet hours only hold back promotional pushes — payment / order / bill alerts must still get through.
+    const m = (notification.metadata || {}) as Record<string, unknown>;
+    const promo = m.isCampaign === true || m.priority === "P2" || m.priority === "P3" || notification.category === "deals";
+    if (promo && isInQuietHours(settings)) return;
 
     const rows = await prisma.userPushToken.findMany({
       where: { userId },
@@ -44,7 +49,7 @@ export async function dispatchExpoPushForNotification(
     if (tokens.length === 0) return;
 
     const meta = (notification.metadata || {}) as Record<string, unknown>;
-    const channelId = resolveAndroidChannelId(notification.category);
+    const channelId = resolveAndroidChannelId(notification.category, typeof meta.priority === "string" ? meta.priority : null);
     const imageUrl =
       typeof meta.imageUrl === "string" && /^https?:\/\//i.test(meta.imageUrl)
         ? meta.imageUrl
@@ -61,6 +66,8 @@ export async function dispatchExpoPushForNotification(
       data: {
         notificationId: notification.id,
         category: notification.category,
+        url: meta.url || undefined,
+        priority: meta.priority || undefined,
         screen: meta.screen || "notifications",
         params: meta.params || undefined,
         ...(imageUrl ? { imageUrl } : {}),

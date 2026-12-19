@@ -5,6 +5,10 @@ import { initOrderSLACron } from "./cron/order-sla.cron";
 import { initReturnSellerSlaCron } from "./cron/return-seller-sla.cron";
 import { initReferralCron } from "./cron/referral.cron";
 import { initPaymentHardeningCron } from "./cron/paymentHardening.cron";
+import { initCcartPayoutCron } from "./cron/ccart-payout.cron";
+import { initTokenizeRefundCron } from "./cron/tokenize-refund.cron";
+import { initNotificationCron } from "./cron/notification.cron";
+import { initBbpsRatioCron } from "./cron/bbpsRatio.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { initNotificationCampaignCron } from "./cron/notification-campaign.cron";
 import { startJobs, stopJobs } from "./jobs";
@@ -30,11 +34,15 @@ const server = app.listen(port, "0.0.0.0", () => {
 
   // Start background cron jobs
   initSettlementCron();
+  initCcartPayoutCron();
+  initTokenizeRefundCron();
   initReturnSellerSlaCron();
   initOrderSLACron();
   initReferralCron();
   initNotificationCampaignCron();
   initPaymentHardeningCron();
+  initBbpsRatioCron();
+  initNotificationCron();
 
   // Start async job queue + workers (pg-boss)
   RewardsConfigService.init().catch((err) => console.error("❌ [rewards-config] init failed:", err));

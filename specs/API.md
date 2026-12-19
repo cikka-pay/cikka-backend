@@ -68,8 +68,6 @@ curl -X POST http://localhost:4000/api/auth/signin/verify-otp \
 | POST | `/onboarding/kyb/verify-pan` | Yes | Verify PAN Number |
 | POST | `/onboarding/kyb/verify-cin` | Yes | Verify CIN Number |
 | PATCH | `/onboarding/step/3` | Yes | Update Step 3 (Authorized Signatory) |
-| POST | `/onboarding/kyb/send-aadhaar-otp` | Yes | Send Aadhaar OTP |
-| POST | `/onboarding/kyb/verify-aadhaar-otp`| Yes | Verify Aadhaar OTP |
 | PATCH | `/onboarding/step/4` | Yes | Update Step 4 (Bank Account) |
 | POST | `/onboarding/kyb/verify-bank` | Yes | Verify Bank Account via penny drop |
 | PATCH | `/onboarding/step/5` | Yes | Update Step 5 (Brand & Logistics) |

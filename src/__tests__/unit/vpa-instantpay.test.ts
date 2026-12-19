@@ -42,13 +42,13 @@ describe("InstantPay UPI VPA Verification API Integration", () => {
   it("should reject requests with missing VPA handle", async () => {
     const res = await request(app).post("/api/kyc/verify-vpa").set("Authorization", authHeader).send({});
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe("Validation failed");
+    expect(res.body.error).toBe("UPI VPA ID is required");
   });
 
   it("should reject invalid VPA format", async () => {
     const res = await request(app).post("/api/kyc/verify-vpa").set("Authorization", authHeader).send({ vpa: "invalid_vpa_no_at_sign" });
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe("Validation failed");
+    expect(res.body.error).toContain("Invalid UPI VPA format");
   });
 
   it("should successfully verify valid UPI VPA handle via InstantPay client", async () => {

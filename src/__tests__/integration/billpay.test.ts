@@ -9,6 +9,7 @@ import supertest from "supertest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { signUserToken } from "../../utils/jwt";
+import { dbAvailable } from "../dbAvailable";
 
 const RUN_ID = `ITBP${Date.now()}`;
 const ORDER_ID = `${RUN_ID}-ORDER-1`;
@@ -20,7 +21,7 @@ const VERIFIED_PHONE = `+9197${suffix}`;
 const UNVERIFIED_PHONE = `+9196${suffix}`;
 const OTHER_PHONE = `+9195${suffix}`;
 
-describe.skipIf(!process.env.DATABASE_URL)("Setu BillPay routes (integration)", () => {
+describe.skipIf(!dbAvailable)("Setu BillPay routes (integration)", () => {
   const ORIGINAL_KEY = process.env.SETU_BILLPAY_WEBHOOK_API_KEY;
   let userId: string;
   let token: string;

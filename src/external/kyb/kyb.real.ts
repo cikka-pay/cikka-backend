@@ -59,14 +59,6 @@ export const kybReal: KybService = {
     }
   },
 
-  async sendAadhaarOtp(aadhaar: string, mobile: string) {
-    return kybStub.sendAadhaarOtp(aadhaar, mobile);
-  },
-
-  async verifyAadhaarOtp(referenceId: string, otp: string) {
-    return kybStub.verifyAadhaarOtp(referenceId, otp);
-  },
-
   async verifyBank(ifsc: string, accountNumber: string) {
     try {
       const res = await instantpayReal.verifyBankAccount({

@@ -20,16 +20,6 @@ export interface CinVerifyResult {
   status: string; // Active | Struck Off | etc.
 }
 
-export interface AadhaarOtpResult {
-  otpSent: boolean;
-  referenceId?: string; // Used in verify step
-}
-
-export interface AadhaarVerifyResult {
-  valid: boolean;
-  name?: string;
-}
-
 export interface BankVerifyResult {
   valid: boolean;
   bankName: string;
@@ -40,7 +30,5 @@ export interface KybService {
   verifyGst(gstin: string): Promise<GstVerifyResult>;
   verifyPan(pan: string): Promise<PanVerifyResult>;
   verifyCin(cin: string): Promise<CinVerifyResult>;
-  sendAadhaarOtp(aadhaar: string, mobile: string): Promise<AadhaarOtpResult>;
-  verifyAadhaarOtp(referenceId: string, otp: string): Promise<AadhaarVerifyResult>;
   verifyBank(ifsc: string, accountNumber: string): Promise<BankVerifyResult>;
 }

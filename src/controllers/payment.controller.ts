@@ -18,6 +18,7 @@ import { prisma } from "../config/prisma";
 import { NotificationType, OnboardingStatus, OrderStatus } from "../generated/prisma/client";
 import { jobQueue } from "../jobs";
 import { razorpayService } from "../services/razorpay.service";
+import { recordOrderPayCard } from "../services/orderPayCard.service";
 import { razorpayRouteService } from "../services/razorpayRoute.service";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
@@ -25,6 +26,8 @@ import { getSellerSettlementProfile } from "../services/settlement.service";
 import { calculateSettlementBreakdown, DEFAULT_SETTLEMENT_CONFIG, round2 } from "../services/settlementCalculator.service";
 import { shipwayService } from "../services/shipway.service";
 import { quoteSellerShipment } from "../services/shippingQuote.service";
+import { assertCartPurchasable, sendCheckoutError } from "../services/checkoutGuard.service";
+import { DEV_PLACEHOLDER_PHONE, PhoneRequiredError, requirePhone } from "../utils/buyerPhone";
 import { asyncHandler } from "../utils/asyncHandler";
 
 /**
@@ -52,6 +55,15 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   if (!Array.isArray(cartItems) || cartItems.length === 0) {
     res.status(400).json({ success: false, error: "items are required: the payable amount is computed on the server" });
     return;
+  }
+
+  // Flag 30: never take money for a product that is inactive / out of stock / from a suspended seller,
+  // or (production) has no weight to quote shipping from.
+  try {
+    await assertCartPurchasable(cartItems);
+  } catch (e: any) {
+    if (sendCheckoutError(res, e)) return;
+    throw e;
   }
 
   // Don't take money for an address we can't ship to (only blocks when Shipway clearly says no).
@@ -140,6 +152,8 @@ export const cancelPaymentIntent = asyncHandler(async (req: Request, res: Respon
  * Helper to match or create a seller for a given pickup pincode
  */
 async function findOrCreateSeller(pickupPincode: string, categoryHint?: string): Promise<any> {
+  // Production never invents or guesses a seller (flag N7); dev/test keeps the legacy fallback.
+  if (config.isProduction) return null;
   try {
     const allSellers = await prisma.seller.findMany({
       include: { onboarding: true, commissionConfig: true },
@@ -170,7 +184,7 @@ async function findOrCreateSeller(pickupPincode: string, categoryHint?: string):
     // Auto-create a verified flagship seller if DB is empty
     const created = await prisma.seller.create({
       data: {
-        phone: "9876543210",
+        phone: DEV_PLACEHOLDER_PHONE,
         email: "partner@cikka.club",
         businessName: "Cikka Flagship Store",
         kycVerified: true,
@@ -194,6 +208,8 @@ async function getOrCreateProductForSeller(
   price: number,
   category: string
 ): Promise<string> {
+  // Production never invents a product (stock 99) or substitutes "any product" (flag N7).
+  if (config.isProduction) throw new Error(`Product "${name}" is not in the catalogue.`);
   try {
     const existing = await prisma.product.findFirst({
       where: {
@@ -321,6 +337,8 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     delivery_option: req.body.delivery_option,
     is_express: req.body.is_express || req.body.delivery_option === "express",
   });
+  // Primary Card scoring: remember which card paid (best effort, never blocks the order).
+  void recordOrderPayCard(processedOrders.map((p: any) => p.order_id), razorpay_payment_id);
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
   const { cashbackUsed } = await captureMallCashbackReservation(reservationId, processedOrders);
@@ -330,22 +348,19 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
-  const fallbackProductGsv = explicitSubtotal > 0
-    ? explicitSubtotal
-    : (totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees);
-  const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
+  // Flag 15: reward inputs come ONLY from server data (paid amount, order totals, seller.isSpecialSeller);
+  // req.body.subtotal / itemsTotal / is_special_seller are never read.
+  const fallbackProductGsv = totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees;
+  const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
       (acc: any, p: any) => {
         const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
-        const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
-          ? explicitSubtotal
-          : (p?.itemsTotal ?? p?.subtotal) !== undefined
-            ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-            : (rawOrderTotal > 11.79
-              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
-              : rawOrderTotal);
+        const itemGsv = (p?.itemsTotal ?? p?.subtotal) !== undefined
+          ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+          : (rawOrderTotal > 11.79
+            ? Math.round((rawOrderTotal - 11.79) * 100) / 100
+            : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
         return {
@@ -363,6 +378,15 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
 
   // Credit rewards asynchronously (only for logged-in buyers — guests have no wallet).
   await enqueueMallRewardCredit(req.user?.id, razorpay_order_id, razorpay_payment_id, mallRewards);
+
+  // Notification engine: "order placed" (P0, deduped per Razorpay order) with the real reward figures.
+  if (req.user?.id && processedOrders.length > 0) {
+    void import("../services/notificationTriggers.service").then((m) => m.notifyMallOrderPlaced({
+      userId: req.user!.id, razorpayOrderId: razorpay_order_id,
+      orderNo: String(processedOrders[0]?.order_number || razorpay_order_id),
+      cashback: mallRewards.cashbackEarned, points: mallRewards.ciPointsEarned,
+    })).catch(() => {});
+  }
 
   // Referral: a referred friend's first real-money Mall order creates the referrer's HELD reward
   // (C-Cart / points orders excluded; released after delivery + return window by the referral cron).
@@ -383,6 +407,9 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
       phone: syncPhone,
       paymentId: razorpay_payment_id,
       cardholderName: customer_name,
+      // Mall checkout: persist a token only on the explicit Save tick (server decides; card type from Razorpay).
+      purpose: "MALL",
+      saveRequested: req.body?.save_card === true || req.body?.save_card === "true",
     });
     console.log("[VerifyPayment Token Sync]", {
       paymentId: razorpay_payment_id,
@@ -407,6 +434,8 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
           customerId: savedCard.razorpayCustomerId,
           bankName: savedCard.bankName,
           cardNetwork: savedCard.cardNetwork,
+          cardType: savedCard.cardType,
+          savedFor: savedCard.savedFor,
           last4: savedCard.last4,
         },
       }
@@ -709,7 +738,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
             businessName: seller.businessName || "Cikka Merchant Partner",
             businessType: seller.onboarding?.businessType as any,
             email: seller.email || "seller@cikka.club",
-            phone: seller.phone || "9876543210",
+            phone: seller.phone || (config.isProduction ? "" : DEV_PLACEHOLDER_PHONE),
             signatoryName: seller.onboarding?.signatoryName || undefined,
             panNumber: seller.onboarding?.panNumber || undefined,
             gstNumber: seller.onboarding?.gstNumber || undefined,
@@ -787,7 +816,8 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
           totalDeductions: breakdown.totalSellerDeductions,
           netPayable: breakdown.sellerNetSettlement,
           status: "PENDING",
-          transferStatus: transferResult?.onHold ? "ON_HOLD" : "SETTLED",
+          // Honest status: never SETTLED unless Razorpay actually returned a transfer id.
+          transferStatus: transferResult?.transferId ? (transferResult.onHold ? "ON_HOLD" : "SETTLED") : "PENDING_TRANSFER",
           razorpayTransferId: transferResult?.transferId,
           razorpayPaymentId: razorpay_payment_id,
           holdUntil,
@@ -948,8 +978,18 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
   const paymentId = `pay_${crypto.randomBytes(7).toString("hex")}`;
 
   // 3. Mask registered phone for issuing bank notification display
-  const rawPhone = String(customer_phone || "9876549812").replace(/\D/g, "");
-  const phoneLast4 = rawPhone.length >= 4 ? rawPhone.slice(-4) : "9812";
+  let rawPhone: string;
+  try {
+    // The buyer's own verified phone (account), else the one submitted with checkout. Never invented.
+    rawPhone = requirePhone(ownerUser?.phone, customer_phone);
+  } catch (e: any) {
+    if (e instanceof PhoneRequiredError) {
+      res.status(400).json({ success: false, code: e.code, error: e.message });
+      return;
+    }
+    throw e;
+  }
+  const phoneLast4 = rawPhone.slice(-4);
 
   console.log(
     `[Tokenized Card 3DS Flow] Order: ${orderId}, Card: ${savedCard?.bankName} •••• ${savedCard?.last4}, User Phone: ••••${phoneLast4}`
@@ -1097,6 +1137,7 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     is_express: req.body.is_express || req.body.delivery_option === "express",
   });
   void amount; // client amount is never used
+  void recordOrderPayCard(processedOrders.map((p: any) => p.order_id), payment_id);
 
   // Cashback can only be used as a Cikka Mall discount: debit exactly what was applied (server-checked).
   const { cashbackUsed } = await captureMallCashbackReservation(reservationId, processedOrders);
@@ -1105,22 +1146,19 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     ? paidAmountPaise / 100
     : (Number(amount) ? (Number(amount) > 1000 ? Number(amount) / 100 : Number(amount)) : 0);
   const gsvFromOrders = processedOrders.reduce((sum: number, p: any) => sum + (Number(p?.gross_amount ?? p?.totalAmount) || 0), 0);
-  const explicitSubtotal = Number(req.body.subtotal || req.body.itemsTotal || 0);
-  const fallbackProductGsv = explicitSubtotal > 0
-    ? explicitSubtotal
-    : (totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees);
-  const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller) || Boolean(req.body.is_special_seller);
+  // Flag 15: reward inputs come ONLY from server data (paid amount, order totals, seller.isSpecialSeller);
+  // req.body.subtotal / itemsTotal / is_special_seller are never read.
+  const fallbackProductGsv = totalRupees > 11.79 ? Math.round((totalRupees - 11.79) * 100) / 100 : totalRupees;
+  const hasSpecialSeller = processedOrders.some((p: any) => p.is_special_seller);
   const mallRewards = gsvFromOrders > 0
     ? processedOrders.reduce(
       (acc: any, p: any) => {
         const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
-        const itemGsv = (processedOrders.length === 1 && explicitSubtotal > 0)
-          ? explicitSubtotal
-          : (p?.itemsTotal ?? p?.subtotal) !== undefined
-            ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-            : (rawOrderTotal > 11.79
-              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
-              : rawOrderTotal);
+        const itemGsv = (p?.itemsTotal ?? p?.subtotal) !== undefined
+          ? Number(p?.itemsTotal ?? p?.subtotal) || 0
+          : (rawOrderTotal > 11.79
+            ? Math.round((rawOrderTotal - 11.79) * 100) / 100
+            : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
         return {
@@ -1220,7 +1258,7 @@ export const processCustomPayment = asyncHandler(async (req: Request, res: Respo
     order_id: finalOrderId,
     customer_name: customer_name || "Cikka Mall Customer",
     customer_email: customer_email || "customer@cikka.club",
-    customer_phone: customer_phone || "9876549812",
+    customer_phone: requirePhone(customer_phone),
     delivery_address: delivery_address || "123, Sample Street, Mumbai – 400001",
     total_amount: amountInPaise / 100,
     carrier_name: "Bluedart",

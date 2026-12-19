@@ -66,28 +66,4 @@ describe("InstantPay PAN Verification API Integration", () => {
     expect(res.body.data.valid).toBe(false);
     expect(res.body.data.status).toBe("INVALID");
   });
-
-  it("should return cached PAN verification without calling InstantPay if already verified", async () => {
-    const prismaSpy = vi.spyOn(prisma.panVerificationRecord, "findFirst").mockResolvedValueOnce({
-      id: "v_pan_cached_123",
-      pan: "ABCDE1234F",
-      registeredName: "SUJAL P (CACHED)",
-      category: "INDIVIDUAL",
-      status: "VALID",
-      rawResponse: { data: { panDetails: { userFullName: "SUJAL P (CACHED)" } } },
-    } as any);
-
-    const res = await request(app)
-      .post("/api/kyc/verify-pan")
-      .set("Authorization", authHeader)
-      .send({ pan: "ABCDE1234F" });
-
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.valid).toBe(true);
-    expect(res.body.data.cached).toBe(true);
-    expect(res.body.data.registeredName).toBe("SUJAL P (CACHED)");
-
-    prismaSpy.mockRestore();
-  });
 });

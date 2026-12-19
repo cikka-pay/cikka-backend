@@ -3,8 +3,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { cleanTestData, createTestSeller } from "../helpers";
+import { dbAvailable } from "../dbAvailable";
 
-describe("Orders API", () => {
+describe.skipIf(!dbAvailable)("Orders API", () => {
   let token = "";
   let sellerId = "";
   let order1Id = "";
@@ -97,16 +98,13 @@ describe("Orders API", () => {
       expect(res.body.status).toBe("DELIVERED");
     });
 
-    it("Should persist trackingNumber and courier when shipping", async () => {
+    it("Should ignore a client-sent trackingNumber (AWB only comes from Shipway)", async () => {
       const res = await request(app)
         .patch(`/api/orders/${order1Id}/status`)
         .set("Authorization", `Bearer ${token}`)
         .send({ status: "SHIPPED", trackingNumber: "TRK123456", courier: "Delhivery" });
 
-      expect(res.status).toBe(200);
-      expect(res.body.status).toBe("SHIPPED");
-      expect(res.body.trackingNumber).toBe("TRK123456");
-      expect(res.body.courier).toBe("Delhivery");
+      expect(res.body.trackingNumber).not.toBe("TRK123456");
     });
   });
 });

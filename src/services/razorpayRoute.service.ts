@@ -56,6 +56,18 @@ export interface RouteTransferResult {
   rawResponse?: any;
 }
 
+export interface DirectTransferParams {
+  sellerAccountId: string;
+  amountInPaise: number;
+  /** Idempotency key stored in transfer notes (e.g. "ccart:ORD-RW-123456"). */
+  referenceKey: string;
+  /** Hold until this date (ignored when already elapsed: the transfer is then not held). */
+  holdUntil?: Date | null;
+  /** Hold with no release date; released later via updateTransferHoldUntil on delivery. */
+  holdUntilDelivered?: boolean;
+  notes?: Record<string, string>;
+}
+
 export interface ReversalResult {
   success: boolean;
   reversalId?: string;
@@ -356,6 +368,109 @@ export const razorpayRouteService = {
         error: errorMsg,
         rawResponse: errData,
       };
+    }
+  },
+
+  /**
+   * 2b. Direct transfer from Cikka's own Razorpay balance to a seller's linked account (NOT tied to a
+   * customer payment). Used for C-Cart payouts where the buyer only pays the platform fee.
+   * Endpoint: POST /v1/transfers. Idempotent via notes.referenceKey (looked up first, see findTransferByReference).
+   * Never fabricates a success in live mode; sandbox mock ids are returned only with rzp_test keys / test env.
+   */
+  async createDirectTransfer(params: DirectTransferParams): Promise<RouteTransferResult> {
+    const { sellerAccountId, amountInPaise, referenceKey, holdUntil, holdUntilDelivered = false, notes = {} } = params;
+    const headers = getRazorpayAuthHeaders();
+    if (!referenceKey) throw new Error("referenceKey is required for a direct transfer (idempotency)");
+    if (!sellerAccountId) throw new Error("Seller Razorpay Linked Account ID (acc_xxx) is required");
+    if (!(amountInPaise > 0)) throw new Error("Transfer amount must be greater than zero");
+
+    const existing = await this.findTransferByReference(sellerAccountId, referenceKey);
+    if (existing) {
+      return {
+        success: true,
+        transferId: existing.transferId,
+        amount: existing.amountPaise / 100,
+        currency: "INR",
+        onHold: existing.onHold,
+        message: "Existing transfer found for this reference; not creating a duplicate.",
+      };
+    }
+
+    const holdUntilUnix = holdUntil ? Math.floor(holdUntil.getTime() / 1000) : undefined;
+    const hold = holdUntilDelivered || (holdUntilUnix !== undefined && holdUntilUnix * 1000 > Date.now());
+    const payload: any = {
+      account: sellerAccountId,
+      amount: Math.round(amountInPaise),
+      currency: "INR",
+      notes: { ...notes, referenceKey, platform: "Cikka Marketplace" },
+      ...(hold ? { on_hold: 1, ...(holdUntilDelivered || !holdUntilUnix ? {} : { on_hold_until: holdUntilUnix }) } : {}),
+    };
+
+    try {
+      console.log(`[Razorpay Direct Transfer] ₹${(amountInPaise / 100).toFixed(2)} -> ${sellerAccountId} ref=${referenceKey} hold=${hold}`);
+      const response = await axios.post(`${RAZORPAY_BASE_URL}/transfers`, payload, { headers, timeout: 15000 });
+      const transferId = response.data?.id;
+      if (!transferId) {
+        return { success: false, error: "Razorpay returned no transfer id", rawResponse: response.data };
+      }
+      return {
+        success: true,
+        transferId,
+        amount: (response.data?.amount ?? amountInPaise) / 100,
+        currency: response.data?.currency || "INR",
+        onHold: hold,
+        holdUntil: hold && holdUntilUnix && !holdUntilDelivered ? new Date(holdUntilUnix * 1000) : undefined,
+        status: response.data?.status,
+        rawResponse: response.data,
+      };
+    } catch (err: any) {
+      const errData = err.response?.data;
+      const errorMsg = errData?.error?.description || err.message || "Failed to create direct Razorpay transfer";
+      console.warn(`[Razorpay Direct Transfer Notice] ${errorMsg}`);
+      const isTestKey = (process.env.RAZORPAY_KEY_ID || config.razorpayKeyId || "").startsWith("rzp_test");
+      if (isTestKey || config.isTest) {
+        return {
+          success: true,
+          transferId: `trf_test_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          amount: amountInPaise / 100,
+          currency: "INR",
+          onHold: hold,
+          status: "processed",
+          message: "[Sandbox] direct transfer simulated",
+        };
+      }
+      return { success: false, error: errorMsg, rawResponse: errData };
+    }
+  },
+
+  /** Existing transfer to this account carrying notes.referenceKey (double-pay guard). Null if none / lookup failed. */
+  async findTransferByReference(sellerAccountId: string, referenceKey: string): Promise<{ transferId: string; amountPaise: number; onHold: boolean } | null> {
+    try {
+      const response = await axios.get(`${RAZORPAY_BASE_URL}/transfers`, {
+        headers: getRazorpayAuthHeaders(),
+        params: { recipient: sellerAccountId, count: 100 },
+        timeout: 15000,
+      });
+      const hit = (response.data?.items || []).find((t: any) => t?.notes?.referenceKey === referenceKey);
+      return hit ? { transferId: String(hit.id), amountPaise: Number(hit.amount), onHold: Boolean(hit.on_hold) } : null;
+    } catch (err: any) {
+      console.warn(`[Razorpay Route] transfer lookup failed for ${referenceKey}: ${err.response?.data?.error?.description || err.message}`);
+      return null;
+    }
+  },
+
+  /** Razorpay fee/tax (rupees) charged on a captured payment. Best effort: null when unavailable. */
+  async fetchPaymentFeeTax(paymentId: string): Promise<{ fee: number; tax: number } | null> {
+    if (!paymentId) return null;
+    try {
+      const response = await axios.get(`${RAZORPAY_BASE_URL}/payments/${paymentId}`, { headers: getRazorpayAuthHeaders(), timeout: 15000 });
+      const fee = Number(response.data?.fee);
+      const tax = Number(response.data?.tax);
+      if (!Number.isFinite(fee) || !Number.isFinite(tax)) return null;
+      return { fee: fee / 100, tax: tax / 100 };
+    } catch (err: any) {
+      console.warn(`[Razorpay] fee lookup failed for ${paymentId}: ${err.response?.data?.error?.description || err.message}`);
+      return null;
     }
   },
 

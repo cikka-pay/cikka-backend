@@ -60,28 +60,6 @@ export interface InstantPayCinResult {
   rawResponse?: any;
 }
 
-export interface InstantPayAadhaarRequestOptions {
-  aadhaarNumber: string;
-  encryptedAadhaar?: string;
-  name?: string;
-  externalRef?: string;
-  latitude?: string;
-  longitude?: string;
-}
-
-export interface InstantPayAadhaarResult {
-  valid: boolean;
-  aadhaarNumber: string;
-  aadhaarHolderName?: string;
-  state?: string;
-  ageBand?: string;
-  gender?: string;
-  maskedMobile?: string;
-  status?: string;
-  error?: string;
-  rawResponse?: any;
-}
-
 export interface InstantPayVpaRequestOptions {
   vpa: string;
   name?: string;
@@ -126,7 +104,6 @@ export interface InstantPayBankAccountResult {
 
 export interface InstantPayDigiLockerVerifyAccountOptions {
   mobileNumber?: string;
-  aadhaarNumber?: string;
   externalRef?: string;
 }
 
@@ -172,7 +149,6 @@ export interface InstantPayClient {
   verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult>;
   verifyGstin(gstOrOptions: string | InstantPayGstinRequestOptions): Promise<InstantPayGstinResult>;
   verifyCin(cinOrOptions: string | InstantPayCinRequestOptions): Promise<InstantPayCinResult>;
-  verifyAadhaar(aadhaarOrOptions: string | InstantPayAadhaarRequestOptions): Promise<InstantPayAadhaarResult>;
   verifyVpa(vpaOrOptions: string | InstantPayVpaRequestOptions): Promise<InstantPayVpaResult>;
   verifyBankAccount(options: InstantPayBankAccountRequestOptions): Promise<InstantPayBankAccountResult>;
   verifyDigiLockerAccount(options: InstantPayDigiLockerVerifyAccountOptions): Promise<InstantPayDigiLockerVerifyAccountResult>;

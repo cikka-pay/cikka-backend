@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { cleanTestData, createTestSeller } from "../helpers";
+import { dbAvailable } from "../dbAvailable";
 
 // 1x1 transparent PNG
 const PNG = Buffer.from(
@@ -10,7 +11,7 @@ const PNG = Buffer.from(
   "base64"
 );
 
-describe("Onboarding logo upload", () => {
+describe.skipIf(!dbAvailable)("Onboarding logo upload", () => {
   let token = "";
   let sellerId = "";
 

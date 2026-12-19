@@ -11,8 +11,10 @@ import { finalizeReturnRefund, SettlementMissingError } from "../services/orderS
 import { issueRefundOnce, reverseTransferOnce } from "../services/refundClaim.service";
 import { availableReturnQty, exchangeDeltaPaise, isOrderFullyReturned, planItemReturn, toPaise } from "../services/returnMath";
 import { getMallCashbackUsedForOrder } from "../services/mallCashback.service";
-import { buildItemFlags, evaluateExchangeEligibility, evaluateReturnEligibility, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
+import { buildItemFlags, evaluateDamageClaimEligibility, evaluateExchangeEligibility, evaluateReturnEligibility, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
 import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyOrderMilestone } from "../services/notificationTriggers.service";
+import { createReplacementOrder, isDamageReason, isValidResolution, validateDamagePhotos, DAMAGE_SLA_HOURS } from "../services/damageClaim.service";
 
 export const listReturns = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -43,6 +45,7 @@ export const listReturns = asyncHandler(async (req: Request, res: Response) => {
           },
         },
         product: true,
+        replacementOrder: { select: { id: true, orderNumber: true, status: true } },
       },
       orderBy: { createdAt: "desc" },
     }),
@@ -111,6 +114,85 @@ function pickOrderItem(items: any[], productId?: string, variantId?: string): { 
   return { item: matches[0] };
 }
 
+/**
+ * Approval of a REQUESTED return (seller click OR damage-claim auto-approval): books the free Shipway reverse pickup
+ * (only once; a booking failure leaves the return REQUESTED), then applies the returned units atomically.
+ * REPLACEMENT damage claims additionally create the free replacement order (and never refund).
+ */
+export async function approveReturnCore(
+  ret: any,
+  sellerId: string
+): Promise<{ ok: true; reverseDetails: any; replacementOrder?: any; replacementError?: string } | { ok: false; http: number; code: string; error: string }> {
+  const id: string = ret.id;
+  const isReplacement = ret.isDamageClaim === true && ret.resolution === "REPLACEMENT";
+  if (isReplacement) {
+    const prod = await prisma.product.findUnique({ where: { id: ret.productId }, select: { stockQty: true } });
+    if (!prod || (prod.stockQty ?? 0) < (ret.quantity || 1)) {
+      return { ok: false, http: 409, code: "REPLACEMENT_OUT_OF_STOCK", error: "The replacement item is out of stock. Restock it or offer the buyer a refund." };
+    }
+  }
+  let reverseDetails: any = null;
+  // 1. Book the reverse pickup with Shipway (only once). If booking fails the return is NOT approved.
+  if (!ret.reverseAwb && !ret.reverseShipwayOrderId) {
+    try {
+      reverseDetails = await bookReturnPickup(ret, ret.order, ret.isDamageClaim ? { refundAmount: Number(ret.lineTotal ?? ret.refundAmount ?? 0) } : undefined);
+    } catch (err: any) {
+      return { ok: false, http: err instanceof ReversePickupError ? 400 : 502, code: "REVERSE_PICKUP_FAILED", error: err.message || "Could not book the return pickup." };
+    }
+    await prisma.notification.create({
+      data: {
+        sellerId,
+        type: NotificationType.ORDER,
+        title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
+        body: `Return approved. ${reverseDetails.courier ? `Courier ${reverseDetails.courier}. ` : ""}${
+          reverseDetails.reverseAwb ? `Reverse AWB: ${reverseDetails.reverseAwb}` : "Tracking number will be assigned shortly."
+        }`,
+        metadata: { returnId: ret.id, orderId: ret.order.id, reverseAwb: reverseDetails.reverseAwb },
+      },
+    }).catch(() => {});
+  }
+
+  // 2. Atomic approval under the order row lock: re-check rewards weren't consumed, apply the returned units
+  //    (never beyond the ordered quantity) and mark the order RETURNED only when every unit is back.
+  const approval = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${ret.order.id} FOR UPDATE`;
+    const fresh = await tx.order.findUniqueOrThrow({ where: { id: ret.order.id }, select: { rewardLockedAt: true, status: true } });
+    // A free replacement doesn't touch rewards/money, so a reward-locked order may still get one.
+    if (fresh.rewardLockedAt && !isReplacement) return { error: { http: 409, code: "REWARD_LOCKED", message: "This order's rewards were withdrawn; the return can't be approved." } };
+    const moved = await tx.return.updateMany({ where: { id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.APPROVED } });
+    if (moved.count === 0) return { error: { http: 409, code: "STATUS_CHANGED", message: "Return status just changed. Refresh and retry." } };
+    const items = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
+    const item = items.find((i) => i.id === ret.orderItemId) ?? items.find((i) => i.productId === ret.productId);
+    if (!item) return { error: { http: 409, code: "NO_PRODUCT", message: "The returned item is no longer part of this order." } };
+    const applied = await tx.$executeRaw`
+      UPDATE order_items SET "returnedQty" = "returnedQty" + ${ret.quantity}
+      WHERE id = ${item.id} AND "returnedQty" + ${ret.quantity} <= quantity`;
+    if (applied !== 1) return { error: { http: 409, code: "RETURN_QTY_EXCEEDED", message: "More units than were ordered would be returned." } };
+    const after = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
+    const fully = isOrderFullyReturned(after);
+    // A replaced order is NOT "returned": the buyer keeps a (replacement) item and nothing is refunded.
+    if (fully && !isReplacement) {
+      await tx.order.updateMany({ where: { id: ret.order.id, status: { in: [OrderStatus.DELIVERED, OrderStatus.EXCHANGE] } }, data: { status: OrderStatus.RETURNED } });
+    }
+    return { fully };
+  });
+  if ("error" in approval && approval.error) {
+    // The pickup (if just booked) stays; the seller can retry or ops can cancel it.
+    return { ok: false, http: approval.error.http, code: approval.error.code, error: approval.error.message };
+  }
+  if (isReplacement) {
+    try {
+      const replacementOrder = await createReplacementOrder(id);
+      return { ok: true, reverseDetails, replacementOrder };
+    } catch (err: any) {
+      // Approved + pickup booked, replacement missing: the SLA cron retries creation (see return-seller-sla.cron).
+      console.error(`[Replacement][ALERT] return ${id}: replacement order not created: ${err?.message}`);
+      return { ok: true, reverseDetails, replacementError: err?.message || "replacement failed" };
+    }
+  }
+  return { ok: true, reverseDetails };
+}
+
 export const updateReturnStatus = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const sellerId = req.seller!.id;
@@ -153,8 +235,17 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     return;
   }
 
+  if (status === "REFUNDED" && ret.isDamageClaim && ret.resolution === "REPLACEMENT") {
+    res.status(409).json({ error: "This claim was resolved with a free replacement, so there is nothing to refund.", code: "REPLACEMENT_NO_REFUND" });
+    return;
+  }
+
   // APPROVED -> APPROVED: nothing left to do (pickup already booked, units already applied). Pure no-op.
   if (ret.status === ReturnStatus.APPROVED && status === "APPROVED") {
+    // A replacement claim approved earlier whose replacement order failed to create: retry it (idempotent).
+    if (ret.isDamageClaim && ret.resolution === "REPLACEMENT" && !ret.replacementOrderId) {
+      await createReplacementOrder(id).catch((e: any) => console.error(`[Replacement][ALERT] retry for return ${id}: ${e?.message}`));
+    }
     const current = await prisma.return.findUniqueOrThrow({ where: { id }, include: { order: true, product: true } });
     res.json({ ...current, reverseDetails: null, settlement: null, noop: true });
     return;
@@ -163,58 +254,12 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
   let reverseDetails: any = null;
 
   if (ret.status === ReturnStatus.REQUESTED && status === "APPROVED") {
-    // 1. Book the reverse pickup with Shipway (only once). If booking fails the return is NOT approved.
-    if (!ret.reverseAwb && !ret.reverseShipwayOrderId) {
-      try {
-        reverseDetails = await bookReturnPickup(ret, ret.order);
-      } catch (err: any) {
-        res.status(err instanceof ReversePickupError ? 400 : 502).json({
-          success: false,
-          code: "REVERSE_PICKUP_FAILED",
-          error: err.message || "Could not book the return pickup.",
-        });
-        return;
-      }
-      await prisma.notification.create({
-        data: {
-          sellerId,
-          type: NotificationType.ORDER,
-          title: `Reverse Pickup Booked: #${ret.order.orderNumber}`,
-          body: `Return approved. ${reverseDetails.courier ? `Courier ${reverseDetails.courier}. ` : ""}${
-            reverseDetails.reverseAwb ? `Reverse AWB: ${reverseDetails.reverseAwb}` : "Tracking number will be assigned shortly."
-          }`,
-          metadata: { returnId: ret.id, orderId: ret.order.id, reverseAwb: reverseDetails.reverseAwb },
-        },
-      }).catch(() => {});
-    }
-
-    // 2. Atomic approval under the order row lock: re-check rewards weren't consumed, apply the returned units
-    //    (never beyond the ordered quantity) and mark the order RETURNED only when every unit is back.
-    const approval = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${ret.order.id} FOR UPDATE`;
-      const fresh = await tx.order.findUniqueOrThrow({ where: { id: ret.order.id }, select: { rewardLockedAt: true, status: true } });
-      if (fresh.rewardLockedAt) return { error: { http: 409, code: "REWARD_LOCKED", message: "This order's rewards were withdrawn; the return can't be approved." } };
-      const moved = await tx.return.updateMany({ where: { id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.APPROVED } });
-      if (moved.count === 0) return { error: { http: 409, code: "STATUS_CHANGED", message: "Return status just changed. Refresh and retry." } };
-      const items = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
-      const item = items.find((i) => i.id === ret.orderItemId) ?? items.find((i) => i.productId === ret.productId);
-      if (!item) return { error: { http: 409, code: "NO_PRODUCT", message: "The returned item is no longer part of this order." } };
-      const applied = await tx.$executeRaw`
-        UPDATE order_items SET "returnedQty" = "returnedQty" + ${ret.quantity}
-        WHERE id = ${item.id} AND "returnedQty" + ${ret.quantity} <= quantity`;
-      if (applied !== 1) return { error: { http: 409, code: "RETURN_QTY_EXCEEDED", message: "More units than were ordered would be returned." } };
-      const after = await tx.orderItem.findMany({ where: { orderId: ret.order.id } });
-      const fully = isOrderFullyReturned(after);
-      if (fully) {
-        await tx.order.updateMany({ where: { id: ret.order.id, status: { in: [OrderStatus.DELIVERED, OrderStatus.EXCHANGE] } }, data: { status: OrderStatus.RETURNED } });
-      }
-      return { fully };
-    });
-    if ("error" in approval && approval.error) {
-      // The pickup (if just booked) stays; the seller can retry or ops can cancel it.
-      res.status(approval.error.http).json({ success: false, code: approval.error.code, error: approval.error.message });
+    const approved = await approveReturnCore(ret, sellerId);
+    if (!approved.ok) {
+      res.status(approved.http).json({ success: false, code: approved.code, error: approved.error });
       return;
     }
+    reverseDetails = approved.reverseDetails;
   } else if (status === "REJECTED") {
     const moved = await prisma.return.updateMany({ where: { id, status: ret.status }, data: { status: ReturnStatus.REJECTED } });
     if (moved.count === 0) {
@@ -276,7 +321,12 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
       },
     };
     const msg = returnStatusMsgs[String(status).toUpperCase()];
-    if (msg) {
+    const retKind = ({ APPROVED: "RETURN_APPROVED", REJECTED: "RETURN_DECLINED" } as Record<string, any>)[String(status).toUpperCase()];
+    if (updatedReturn.isDamageClaim && status === "APPROVED") {
+      await notifyDamageClaimApproved(updatedReturn, updatedReturn.order);
+    } else if (retKind) {
+      await notifyOrderMilestone({ userId: updatedReturn.order.userId, orderId: updatedReturn.order.id, orderNo: updatedReturn.order.orderNumber, kind: retKind, reason: String(req.body?.reason || req.body?.rejectionReason || req.body?.sellerNote || "it is not eligible under the return policy"), dedupeSuffix: updatedReturn.id });
+    } else if (msg) {
       await createUserNotificationSafely({
         userId: updatedReturn.order.userId,
         category: "orders",
@@ -312,10 +362,117 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
   });
 });
 
+/** Buyer message once a damage claim is approved: free pickup + what happens next. */
+async function notifyDamageClaimApproved(ret: any, order: { id: string; orderNumber: string; userId: string | null }) {
+  if (!order.userId) return;
+  const replacement = ret.resolution === "REPLACEMENT";
+  await createUserNotificationSafely({
+    userId: order.userId,
+    category: "orders",
+    title: `Claim approved · #${order.orderNumber}`,
+    body: replacement
+      ? `Your damage claim for ${ret.product?.name || "your item"} is approved. We'll collect the damaged item at no cost to you and your free replacement will be dispatched within ${DAMAGE_SLA_HOURS} hours.`
+      : `Your damage claim for ${ret.product?.name || "your item"} is approved. We'll collect the damaged item at no cost to you; your full refund is released once we receive it.`,
+    screen: "orders",
+    params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+    actionLabel: "Track Order",
+    metadata: { type: "DAMAGE_CLAIM_APPROVED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id, resolution: ret.resolution },
+  });
+}
+
+/**
+ * Post-create flow of a damage claim: tell the seller (photos + 4h deadline), then auto-approve through the existing
+ * approval path (free reverse pickup). If the pickup can't be booked the claim stays REQUESTED (cron escalates) and the
+ * buyer is told honestly that it is NOT approved yet.
+ */
+async function handleDamageClaimCreated(ret: any, order: any, authUserId: string, res: Response) {
+  const resolutionLabel = ret.resolution === "REPLACEMENT" ? "free replacement" : "full refund";
+  await prisma.notification.create({
+    data: {
+      sellerId: order.sellerId,
+      type: NotificationType.ORDER,
+      title: `Damaged item claim (${DAMAGE_SLA_HOURS}h): #${order.orderNumber}`,
+      body: `Customer reported ${ret.quantity} x ${ret.product?.name || "item"} as damaged/defective and chose a ${resolutionLabel}. Photos attached. Cikka books the free pickup${ret.resolution === "REPLACEMENT" ? ` and the replacement must be dispatched within ${DAMAGE_SLA_HOURS} hours` : ""}.`,
+      metadata: { returnId: ret.id, orderId: order.id, orderNumber: order.orderNumber, deliveredReturn: true, damageClaim: true, resolution: ret.resolution, evidencePhotos: ret.evidencePhotos, slaDueAt: ret.slaDueAt },
+    },
+  }).catch(() => {});
+
+  const approved = await approveReturnCore({ ...ret, order }, order.sellerId).catch((e: any) => ({ ok: false as const, http: 500, code: "AUTO_APPROVE_ERROR", error: e?.message || "error" }));
+  const autoApproved = approved.ok === true;
+  if (!autoApproved) console.warn(`[DamageClaim] auto-approval failed for return ${ret.id}: ${(approved as any).code} ${(approved as any).error}`);
+
+  // Seller WhatsApp: skip when the replacement notification (which sends its own) already went out.
+  const replacementSent = autoApproved && ret.resolution === "REPLACEMENT" && (approved as any).replacementOrder;
+  if (!replacementSent) {
+    try {
+      const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
+      if (sellerPhone) {
+        const wa = await metaWhatsAppService.sendReturnRequestAlert({
+          sellerPhone, sellerName: order.seller?.businessName || undefined, orderNumber: order.orderNumber,
+          productName: ret.product?.name || "Product", reason: `DAMAGED/DEFECTIVE - customer chose ${resolutionLabel.toUpperCase()} (photos in dashboard)`, slaHours: DAMAGE_SLA_HOURS,
+        });
+        if (wa.success && wa.messageId) await prisma.return.update({ where: { id: ret.id }, data: { sellerWhatsappMessageId: wa.messageId } }).catch(() => {});
+      }
+    } catch (waErr: any) {
+      console.warn(`[DamageClaim] WhatsApp to seller errored for return ${ret.id}: ${waErr?.message}`);
+    }
+  }
+
+  const current = await prisma.return.findUniqueOrThrow({
+    where: { id: ret.id },
+    include: { order: true, product: true, replacementOrder: { select: { id: true, orderNumber: true, status: true } } },
+  });
+  if (autoApproved) {
+    await notifyDamageClaimApproved(current, order);
+  } else {
+    await createUserNotificationSafely({
+      userId: authUserId,
+      category: "orders",
+      title: `Claim received · #${order.orderNumber}`,
+      body: `We received your damage claim for ${ret.product?.name || "your item"}. We're arranging the free pickup and will update you within ${DAMAGE_SLA_HOURS} hours.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: { type: "DAMAGE_CLAIM_RECEIVED", orderId: order.id, orderNumber: order.orderNumber, returnId: ret.id },
+    });
+  }
+
+  res.status(201).json({
+    success: true,
+    inTransit: false,
+    autoApproved,
+    isDamageClaim: true,
+    resolution: current.resolution,
+    slaDueAt: current.slaDueAt,
+    message: autoApproved
+      ? ret.resolution === "REPLACEMENT"
+        ? `Claim approved. We'll collect the damaged item for free and dispatch your replacement within ${DAMAGE_SLA_HOURS} hours.`
+        : "Claim approved. We'll collect the damaged item for free and refund you in full once we receive it."
+      : `Claim received. We couldn't complete the automatic approval yet (it is not approved yet) - our team will update you within ${DAMAGE_SLA_HOURS} hours.`,
+    data: current,
+  });
+}
+
 export const createReturn = asyncHandler(async (req: Request, res: Response) => {
   // refundAmount from the client is deliberately ignored: the refund is always computed server-side.
   const { orderId, orderNumber, productId, variantId, reason } = req.body;
   const authUserId = (req as any).user?.id;
+  // Damaged / defective claim: photos + resolution are mandatory and validated BEFORE anything is written.
+  const isDamage = isDamageReason(reason);
+  let damagePhotos: string[] = [];
+  const resolution: "REPLACEMENT" | "REFUND" = isDamage ? (req.body.resolution as any) : "REFUND";
+  if (isDamage) {
+    const photoCheck = validateDamagePhotos(req.body.photos);
+    if (!photoCheck.ok) {
+      res.status(photoCheck.httpStatus).json({ success: false, code: photoCheck.code, error: photoCheck.error });
+      return;
+    }
+    damagePhotos = photoCheck.photos;
+    if (!isValidResolution(req.body.resolution)) {
+      res.status(400).json({ success: false, code: "INVALID_RESOLUTION", error: "Choose REPLACEMENT or REFUND." });
+      return;
+    }
+  }
 
   if (!authUserId) {
     res.status(401).json({ error: "Authentication required", code: "AUTH_REQUIRED" });
@@ -351,17 +508,17 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
     await tx.$queryRaw`SELECT id FROM orders WHERE id = ${order.id} FOR UPDATE`;
     const fresh = await tx.order.findUniqueOrThrow({
       where: { id: order.id },
-      select: { status: true, deliveredAt: true, rewardLockedAt: true, isPointsRedemption: true },
+      select: { status: true, deliveredAt: true, rewardLockedAt: true, isPointsRedemption: true, isReplacement: true },
     });
     const freshItem = await tx.orderItem.findUniqueOrThrow({ where: { id: item.id } });
     const openQty = await openReturnQty(tx, order.id, item);
     const avail = availableReturnQty(freshItem, openQty);
     // Default quantity = everything still returnable on this line.
     const quantity = req.body.quantity === undefined || req.body.quantity === null ? Math.max(1, avail) : Number(req.body.quantity);
-    const elig = evaluateReturnEligibility(
-      { ...fresh, items: [{ product: item.product }] },
-      { item: { quantity: freshItem.quantity, returnedQty: freshItem.returnedQty, openQty }, quantity }
-    );
+    const itemState = { quantity: freshItem.quantity, returnedQty: freshItem.returnedQty, openQty };
+    const elig = isDamage
+      ? evaluateDamageClaimEligibility({ ...fresh, items: [{ product: item.product }] }, { item: itemState, quantity, resolution })
+      : evaluateReturnEligibility({ ...fresh, items: [{ product: item.product }] }, { item: itemState, quantity });
     if (!elig.ok) return { elig };
 
     const lineTotalPaise = toPaise(freshItem.unitPrice) * quantity;
@@ -389,8 +546,15 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
         quantity,
         lineTotal: lineTotalPaise / 100,
         reason: reason ? String(reason).slice(0, 500) : "Product return requested after delivery",
-        refundAmount: estimate,
+        // A replacement claim refunds nothing (the buyer gets a free replacement instead).
+        refundAmount: isDamage && resolution === "REPLACEMENT" ? 0 : estimate,
         status: ReturnStatus.REQUESTED,
+        ...(isDamage && {
+          isDamageClaim: true,
+          resolution,
+          evidencePhotos: damagePhotos,
+          slaDueAt: new Date(Date.now() + DAMAGE_SLA_HOURS * 3_600_000),
+        }),
       },
       include: { order: true, product: true },
     });
@@ -402,6 +566,11 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
     return;
   }
   const ret = outcome.created!;
+
+  if (isDamage) {
+    await handleDamageClaimCreated(ret, order, authUserId, res);
+    return;
+  }
 
   // Seller Dashboard notification
   await prisma.notification.create({

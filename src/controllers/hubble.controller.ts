@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { parseHubbleValidTill } from "../utils/voucherExpiry";
 import { Request, Response } from 'express';
 import { HubbleService } from '../services/hubble.service';
 import { HubbleRestClient } from '../services/hubble-rest.service';
@@ -6,7 +7,9 @@ import { walletService } from '../services/wallet.service';
 import { RewardsCalcService } from '../services/rewardsCalc.service';
 import { prisma } from '../config/prisma';
 import { WalletTxType } from '../generated/prisma/client';
-import { createUserNotificationSafely } from '../utils/userNotifications';
+import { notifyVoucherRedeemed } from '../services/notificationTriggers.service';
+import { requirePhone, cleanIndianMobile } from '../utils/buyerPhone';
+import { config } from '../config/env';
 
 export const HUBBLE_MAX_QUANTITY = 10;
 
@@ -121,7 +124,8 @@ export class HubbleController {
       const { phone, userId, name, email } = req.body || {};
 
       // User session fallback (authenticated user preferred)
-      const userPhone = dbUser?.phone?.replace(/\D/g, '').slice(-10) || phone || (req as any).user?.phone || '9876543210';
+      // Real phone only (account, then request); production never invents one.
+      const userPhone = requirePhone(dbUser?.phone, phone, (req as any).user?.phone);
       const userIdentifier = dbUser?.id || userId || (req as any).user?.id || `cikka_${userPhone}`;
       const userName = dbUser?.name || name || (req as any).user?.name || 'Cikka User';
       const userEmail = dbUser?.email || email || (req as any).user?.email || `${userPhone}@cikka.app`;
@@ -147,6 +151,10 @@ export class HubbleController {
       });
     } catch (error: any) {
       console.error('[HubbleController] Failed to generate SSO token:', error);
+      if (error?.code === 'PHONE_REQUIRED') {
+        res.status(400).json({ success: false, code: 'PHONE_REQUIRED', error: error.message });
+        return;
+      }
       res.status(500).json({
         success: false,
         error: error.message || 'Failed to generate Hubble SSO token',
@@ -523,6 +531,16 @@ export class HubbleController {
         return;
       }
 
+      // Real buyer phone must exist BEFORE points are debited (no invented number, flag N8).
+      {
+        const buyer = await prisma.user.findUnique({ where: { id: authUserId }, select: { phone: true } });
+        const effectivePhone = customerDetails ? customerDetails.phoneNumber : (buyer?.phone || (req as any).user?.phone);
+        if (config.isProduction && !cleanIndianMobile(effectivePhone)) {
+          res.status(400).json({ success: false, code: 'PHONE_REQUIRED', error: 'A verified mobile number is required. Please add your phone number to your profile.' });
+          return;
+        }
+      }
+
       // 2. Generate unique order reference and atomically debit points BEFORE calling partner
       const orderReference = `hubble_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       let debitResult;
@@ -565,7 +583,7 @@ export class HubbleController {
           ],
           customerDetails: customerDetails || {
             name: user?.name || (req as any).user?.name || 'Cikka Member',
-            phoneNumber: (user?.phone || (req as any).user?.phone || '9876543210').replace(/\D/g, '').slice(-10),
+            phoneNumber: requirePhone(user?.phone, (req as any).user?.phone),
             email: user?.email || (req as any).user?.email || 'member@cikka.app',
           },
         });
@@ -582,7 +600,7 @@ export class HubbleController {
               const v = orderResult.vouchers[i];
               const vRef = v.id ? `${orderReference}_${v.id}` : `${orderReference}_${i}`;
 
-              // Reward Store policy: coupons never expire (validTill = null).
+              // Real expiry comes from the Hubble API response. A locally generated (mock/catalog) voucher has no real expiry, so it is never stamped.
               const createdVoucher = await prisma.userVoucher.create({
                 data: {
                   userId: authUserId,
@@ -595,33 +613,13 @@ export class HubbleController {
                   cardPin: v.cardPin || null,
                   denomination: Number(v.amount) || denomNum,
                   pointsBurned: RewardsCalcService.calculateCouponPointsRequired(Number(v.amount) || denomNum),
-                  validTill: null,
+                  validTill: orderResult.source === 'hubble_api' ? parseHubbleValidTill(v.validTill) : null,
                   cardType: v.cardType || brand?.cardType || "CARD_AND_PIN_NO_SECURED",
                   status: "ACTIVE",
                 },
               });
 
-              await createUserNotificationSafely({
-                userId: authUserId,
-                category: "rewards",
-                templateKey: "VOUCHER_READY",
-                vars: { brand: brandTitle, amount: (Number(v.amount) || denomNum).toLocaleString("en-IN") },
-                title: `${brandTitle} Coupon Ready`,
-                body: `₹${(Number(v.amount) || denomNum).toLocaleString("en-IN")} ${brandTitle} voucher added to My Coupons (Never Expires).`,
-                screen: "my-coupons",
-                params: {
-                  voucherId: createdVoucher.id,
-                  brandTitle,
-                  tab: "active",
-                },
-                actionLabel: "View Coupon",
-                metadata: {
-                  orderReference: vRef,
-                  voucherId: createdVoucher.id,
-                  brandTitle,
-                  denomination: Number(v.amount) || denomNum,
-                },
-              });
+              await notifyVoucherRedeemed({ userId: authUserId, voucherId: createdVoucher.id, value: Number(v.amount) || denomNum, brand: brandTitle });
             }
           } catch (persistErr: any) {
             console.warn("[HubbleController] Failed to persist vouchers to UserVoucher:", persistErr.message);

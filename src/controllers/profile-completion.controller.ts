@@ -41,10 +41,10 @@ export const getStatus = wrap(async (_req, res, userId) => {
   res.json({ success: true, data });
 });
 
-/** PATCH /api/user/profile-completion — body: { email?, aadhaar? } */
+/** PATCH /api/user/profile-completion — body: { email? } */
 export const updateDetails = wrap(async (req, res, userId) => {
-  const { email, aadhaar } = req.body || {};
-  const data = await updateProfileDetails(userId, { email, aadhaar });
+  const { email } = req.body || {};
+  const data = await updateProfileDetails(userId, { email });
   res.json({ success: true, data });
 });
 

@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import app from "../../app";
 import { config } from "../../config/env";
+import { prisma } from "../../config/prisma";
 import { signAdminToken } from "../../utils/jwt";
 import { razorpayService } from "../../services/razorpay.service";
 
@@ -29,7 +30,11 @@ describe("Seller JWT verification", () => {
     expect(res.status).toBe(401);
   });
 
-  it("rejects a token signed with a publicly known dev secret", async () => {
+  // If the environment itself is configured with the publicly known dev secret (e.g. a local .env copied
+  // from the example), that token is legitimately valid there, so this check only applies otherwise.
+  const DEV_SECRET = "cikka-dev-secret-do-not-use-in-production-0000000000000000";
+  const envUsesDevSecret = [process.env.JWT_SECRET, process.env.JWT_SELLER_SECRET, config.jwtSellerSecret].includes(DEV_SECRET);
+  it.skipIf(envUsesDevSecret)("rejects a token signed with a publicly known dev secret", async () => {
     const forged = jwt.sign(
       { sub: "any-seller-id", role: "seller" },
       "cikka-dev-secret-do-not-use-in-production-0000000000000000"
@@ -73,7 +78,10 @@ describe("Admin API protection", () => {
   });
 
   it("does not log in an unknown admin with the old default password", async () => {
+    // No such admin exists: stub the lookup so this does not depend on a live database.
+    const spy = vi.spyOn(prisma.adminUser, "findUnique").mockResolvedValue(null as any);
     const res = await request(app).post("/api/admin/auth/login").send({ email: "admin@cikka.in", password: "admin123" });
+    spy.mockRestore();
     expect(res.status).toBe(401);
   });
 });

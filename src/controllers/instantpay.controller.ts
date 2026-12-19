@@ -2,7 +2,6 @@ import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { instantpayClient } from "../external";
 import {
-  verifyAadhaarService,
   verifyBankAccountService,
   verifyCinService,
   verifyGstinService,
@@ -210,11 +209,6 @@ export const verifyCin = asyncHandler(async (req: Request, res: Response) => {
   });
 });
 
-/**
- * POST /api/kyc/verify-aadhaar
- * POST /api/instantpay/verify-aadhaar
- * Perform Aadhaar Demographic verification via InstantPay API.
- */
 function isEntityOrCompanyName(name?: string | null): boolean {
   if (!name) return false;
   const upper = name.toUpperCase().trim();
@@ -234,118 +228,6 @@ function isEntityOrCompanyName(name?: string | null): boolean {
     upper.includes("CO.")
   );
 }
-
-export const verifyAadhaar = asyncHandler(async (req: Request, res: Response) => {
-  const { aadhaarNumber, externalRef, latitude, longitude } = req.body;
-  let name = (req.body.name || "").trim();
-  const sellerId = req.seller?.id;
-  const userId = req.user?.id;
-
-  // Never use a corporate / entity name for an individual Aadhaar signatory
-  if (isEntityOrCompanyName(name)) {
-    name = "";
-  }
-
-  // If human signatory name was not provided, resolve from existing verified signatory records
-  if (!name && sellerId) {
-    try {
-      const ob = await prisma.sellerOnboarding.findUnique({
-        where: { sellerId },
-        select: { signatoryName: true },
-      });
-      if (
-        ob?.signatoryName &&
-        !isEntityOrCompanyName(ob.signatoryName) &&
-        ob.signatoryName !== "Aadhaar Verified" &&
-        ob.signatoryName !== "Authorized Signatory"
-      ) {
-        name = ob.signatoryName.trim();
-      } else {
-        const sellerRec = await prisma.seller.findUnique({
-          where: { id: sellerId },
-          select: { phone: true, email: true },
-        });
-        const match = await prisma.sellerOnboarding.findFirst({
-          where: {
-            OR: [
-              ...(aadhaarNumber ? [{ signatoryAadhaar: aadhaarNumber }] : []),
-              ...(sellerRec?.phone ? [{ seller: { phone: sellerRec.phone } }] : []),
-              ...(sellerRec?.email ? [{ seller: { email: sellerRec.email } }] : []),
-            ],
-            AND: [
-              { signatoryName: { not: null } },
-              { signatoryName: { notIn: ["Aadhaar Verified", "Authorized Signatory", ""] } },
-            ],
-          },
-          select: { signatoryName: true },
-          orderBy: { updatedAt: "desc" },
-        });
-        if (match?.signatoryName && !isEntityOrCompanyName(match.signatoryName)) {
-          name = match.signatoryName.trim();
-        }
-      }
-    } catch (e: any) {
-      console.warn(`[Aadhaar Name Resolution Warning] ${e.message}`);
-    }
-  }
-
-  const result = await verifyAadhaarService({
-    sellerId,
-    userId,
-    aadhaarNumber,
-    name: name || undefined,
-    externalRef,
-    latitude,
-    longitude,
-  });
-
-  const failureMessage =
-    result.error ||
-    (result.status && result.status !== "VALID" ? `Aadhaar verification failed: ${result.status}` : "Aadhaar verification failed");
-
-  let resolvedHolderName =
-    result.aadhaarHolderName && !isEntityOrCompanyName(result.aadhaarHolderName)
-      ? result.aadhaarHolderName
-      : (name && !isEntityOrCompanyName(name) ? name : undefined);
-
-  // Sync verified Aadhaar to SellerOnboarding if seller is authenticated
-  if (result.valid && sellerId) {
-    const rawHolder = (resolvedHolderName || result.aadhaarHolderName || name || "").trim();
-    const verifiedName =
-      rawHolder &&
-      !isEntityOrCompanyName(rawHolder) &&
-      rawHolder !== "Aadhaar Verified" &&
-      rawHolder !== "Authorized Signatory"
-        ? rawHolder
-        : undefined;
-
-    await ensureSeller(sellerId);
-    await prisma.sellerOnboarding.upsert({
-      where: { sellerId },
-      update: {
-        signatoryAadhaar: result.aadhaarNumber || aadhaarNumber,
-        signatoryAadhaarVerified: true,
-        ...(verifiedName ? { signatoryName: verifiedName } : {}),
-      },
-      create: {
-        sellerId,
-        signatoryAadhaar: result.aadhaarNumber || aadhaarNumber,
-        signatoryAadhaarVerified: true,
-        ...(verifiedName ? { signatoryName: verifiedName } : {}),
-      },
-    }).catch((err) => console.warn(`[InstantPay Onboarding Sync] Aadhaar sync skipped: ${err.message}`));
-  }
-
-  res.status(200).json({
-    success: true,
-    data: {
-      ...result,
-      aadhaarHolderName: resolvedHolderName,
-    },
-    message: result.valid ? "Aadhaar verification successful" : failureMessage,
-    error: result.valid ? undefined : failureMessage,
-  });
-});
 
 /**
  * POST /api/kyc/verify-vpa

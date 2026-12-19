@@ -73,4 +73,6 @@ USER cikka
 EXPOSE 4000
 
 # Ensure migrations are applied before starting (safe to run repeatedly)
-CMD ["sh", "-c", "node node_modules/prisma/build/index.js migrate deploy && node dist/server.js"]
+# Self-heal: these migrations are idempotent (IF NOT EXISTS), so if one is left marked failed by an
+# interrupted start (P3009) mark it rolled back and let migrate deploy re-apply it. No-op when not failed.
+CMD ["sh", "-c", "P=node_modules/prisma/build/index.js; for m in 20261229100000_notification_engine 20261230100000_damage_claims; do node $P migrate resolve --rolled-back $m >/dev/null 2>&1 || true; done; node $P migrate deploy && node dist/server.js"]

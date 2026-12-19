@@ -1,6 +1,7 @@
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { razorpayService } from "./razorpay.service";
+import { requirePhone } from "../utils/buyerPhone";
 
 function getRazorpayAuthHeaders() {
   const keyId = (process.env.RAZORPAY_KEY_ID || config.razorpayKeyId || "").trim();
@@ -31,6 +32,29 @@ export interface SaveTokenDTO {
   expiryMonth?: string;
   expiryYear?: string;
   isDefault?: boolean;
+  /** Where the card may appear. Default PAY (credit only; debit/prepaid/unknown never land in PAY). */
+  savedFor?: "PAY" | "MALL";
+}
+
+export type CardKind = "credit" | "debit" | "prepaid" | "unknown";
+export type SavedForScope = "PAY" | "MALL";
+
+/** Razorpay card.type (credit|debit|prepaid) -> our normalised kind. Anything else is 'unknown'. */
+export function normalizeCardType(t: unknown): CardKind {
+  const v = typeof t === "string" ? t.trim().toLowerCase() : "";
+  return v === "credit" || v === "debit" || v === "prepaid" ? v : "unknown";
+}
+
+/** Cikka Pay is credit-only: only a proven credit card may be saved for PAY. */
+export function scopeForCardKind(kind: CardKind): SavedForScope {
+  return kind === "credit" ? "PAY" : "MALL";
+}
+
+export class DebitNotAllowedInPayError extends Error {
+  code = "DEBIT_NOT_ALLOWED_IN_PAY";
+  constructor() {
+    super("Debit and prepaid cards cannot be added to Cikka Pay. They can be saved for Mall checkout only.");
+  }
 }
 
 const FAKE_TOKEN_PREFIX_RE = /^token_(hq|hdfc|icici|axis)_/;
@@ -77,6 +101,18 @@ async function revokeLegacyFakeTokens(params: {
   return hadDefault;
 }
 
+/** Fill/upgrade type + scope of an existing row from the authoritative Razorpay card entity. */
+function existingTypeUpdate(existing: { cardType?: string | null; savedFor?: string | null }, kind: CardKind, forcePay = false) {
+  const out: { cardType?: string; savedFor?: string } = {};
+  if (kind !== "unknown" && (existing.cardType || "").toLowerCase() !== kind) out.cardType = kind;
+  const was = (existing.cardType || "").toLowerCase();
+  // MALL -> PAY only when a card of unknown type is later proven credit (or the user explicitly adds it to Pay as credit).
+  if (existing.savedFor === "MALL" && kind === "credit" && (forcePay || was === "unknown")) out.savedFor = "PAY";
+  // A debit/prepaid token can never sit in PAY.
+  if (existing.savedFor === "PAY" && (kind === "debit" || kind === "prepaid") && was !== "debit" && was !== "prepaid") out.savedFor = "MALL";
+  return out;
+}
+
 export const razorpayTokenService = {
   /**
    * 1. Get or create Customer ID on Razorpay
@@ -100,15 +136,18 @@ export const razorpayTokenService = {
   /**
    * 2. Fetch all saved tokenized cards for the user (RBI CoF Compliant)
    */
-  async getSavedCards(phone: string = "9876549812", userId?: string) {
+  async getSavedCards(phone: string = "", userId?: string, scope: "pay" | "mall" = "pay") {
+    if (!phone && !userId) return [];
     // Owner scope: cards linked to this user, plus legacy phone-only rows for the
     // user's own (DB-verified) phone. Callers must pass the authenticated identity.
-    const whereClause: any = userId ? { OR: [{ userId }, { userId: null, phone }] } : { phone };
+    const whereClause: any = userId ? (phone ? { OR: [{ userId }, { userId: null, phone }] } : { userId }) : { phone };
 
     const cards = await prisma.userSavedCard.findMany({
       where: {
         ...whereClause,
         status: "ACTIVE",
+        // Cikka Pay deck / bill fetch / card art: PAY-scope credit cards only. Mall: every active token.
+        ...(scope === "pay" ? { savedFor: "PAY", cardType: { equals: "credit", mode: "insensitive" } } : {}),
       },
       orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
     });
@@ -158,6 +197,8 @@ export const razorpayTokenService = {
         where: { razorpayTokenId: tokenId },
       });
 
+      const kind = normalizeCardType(t?.card?.type);
+
       if (existing) {
         const updated = await prisma.userSavedCard.update({
           where: { id: existing.id },
@@ -167,6 +208,7 @@ export const razorpayTokenService = {
             razorpayCustomerId: params.customerId,
             status: "ACTIVE",
             ...(hadDefault ? { isDefault: true } : {}),
+            ...existingTypeUpdate(existing, kind),
           },
         });
         synced.push(updated);
@@ -178,8 +220,9 @@ export const razorpayTokenService = {
             razorpayCustomerId: params.customerId,
             razorpayTokenId: tokenId,
             bankName: t.card?.issuer || t.bank || "Card",
-            cardNetwork: t.card?.network || "Visa",
-            cardType: t.card?.type || "credit",
+            cardNetwork: t.card?.network || "Unknown",
+            cardType: kind,
+            savedFor: scopeForCardKind(kind),
             last4,
             cardholderName: t.card?.name || "Cikka Member",
             expiryMonth: t.card?.expiry_month ? String(t.card.expiry_month).padStart(2, "0") : null,
@@ -202,7 +245,12 @@ export const razorpayTokenService = {
     phone?: string;
     paymentId: string;
     cardholderName?: string;
+    /** PAY = Cikka Pay tokenise flow (credit only). MALL = Mall checkout payment (needs saveRequested). */
+    purpose?: "PAY" | "MALL";
+    /** Explicit "Save card" tick from the buyer (server-side decision input; MALL purpose only). */
+    saveRequested?: boolean;
   }) {
+    const purpose = params.purpose || "PAY";
     if (!params.paymentId || !params.paymentId.startsWith("pay_")) return null;
     const details = await razorpayService.fetchPaymentDetails(params.paymentId);
     console.log("[Razorpay Payment Details]", {
@@ -241,8 +289,9 @@ export const razorpayTokenService = {
 
     const cleanPhone = params.phone ? String(params.phone).replace(/\D/g, "").slice(-10) : undefined;
     const bankName = details.card?.issuer || "Card";
-    const cardNetwork = details.card?.network || "Visa";
-    const cardType = details.card?.type || "credit";
+    const cardNetwork = details.card?.network || "Unknown";
+    // Authoritative type: Razorpay's payment card entity, never a client-claimed value.
+    const kind = normalizeCardType(details.card?.type);
     const expiryMonth = details.card?.expiry_month ? String(details.card.expiry_month) : undefined;
     const expiryYear = details.card?.expiry_year ? String(details.card.expiry_year).slice(-2) : undefined;
 
@@ -256,6 +305,25 @@ export const razorpayTokenService = {
       where: { razorpayTokenId: tokenId },
     });
 
+    // Mall payment WITHOUT the Save tick: never persist or keep a token for it. A pre-existing saved row
+    // (1-tap payment with an already saved card) is left exactly as it is.
+    if (purpose === "MALL" && !params.saveRequested) {
+      if (existing && existing.status === "ACTIVE") return existing;
+      if (customerId?.startsWith("cust_") && tokenId.startsWith("token_")) {
+        await razorpayService.deleteCustomerToken(customerId, tokenId).catch(() => false);
+      }
+      return null;
+    }
+
+    // Cikka Pay is credit-only: a known debit/prepaid card is rejected (token revoked); unknown is Mall-only.
+    if (purpose === "PAY" && (kind === "debit" || kind === "prepaid")) {
+      if (!existing && customerId?.startsWith("cust_") && tokenId.startsWith("token_")) {
+        await razorpayService.deleteCustomerToken(customerId, tokenId).catch(() => false);
+      }
+      throw new DebitNotAllowedInPayError();
+    }
+    const savedFor: SavedForScope = scopeForCardKind(kind);
+
     if (existing) {
       return prisma.userSavedCard.update({
         where: { id: existing.id },
@@ -265,6 +333,7 @@ export const razorpayTokenService = {
           razorpayCustomerId: customerId || existing.razorpayCustomerId,
           status: "ACTIVE",
           ...(hadDefault ? { isDefault: true } : {}),
+          ...existingTypeUpdate(existing, kind, purpose === "PAY"),
         },
       });
     }
@@ -277,7 +346,8 @@ export const razorpayTokenService = {
         razorpayTokenId: tokenId,
         bankName,
         cardNetwork,
-        cardType,
+        cardType: kind,
+        savedFor,
         last4,
         cardholderName: params.cardholderName || "Cikka Member",
         expiryMonth: expiryMonth || null,
@@ -292,7 +362,13 @@ export const razorpayTokenService = {
    * 3. Tokenize & Save New Card (RBI CoF compliant - No raw PAN stored)
    */
   async saveCardToken(data: SaveTokenDTO) {
-    const phone = data.phone || "9876549812";
+    const phone = requirePhone(data.phone);
+    const kind = normalizeCardType(data.cardType);
+    const savedFor: SavedForScope = data.savedFor === "MALL" ? "MALL" : "PAY";
+    // Server-side guard: a PAY-scope row can never be a known debit/prepaid card.
+    if (savedFor === "PAY" && (kind === "debit" || kind === "prepaid")) throw new DebitNotAllowedInPayError();
+    // Unknown type at save time => Mall-only until a later sync proves credit.
+    const effectiveScope: SavedForScope = savedFor === "PAY" && kind !== "credit" ? "MALL" : savedFor;
     const customerId = data.razorpayCustomerId || (await this.getOrCreateCustomer(phone));
 
     const tokenId = data.razorpayTokenId || `token_hq_${Date.now()}_${data.last4}`;
@@ -312,11 +388,12 @@ export const razorpayTokenService = {
         razorpayTokenId: tokenId,
         bankName: data.bankName,
         cardNetwork: data.cardNetwork,
-        cardType: data.cardType || "credit",
+        cardType: kind,
+        savedFor: effectiveScope,
         last4: data.last4,
         cardholderName: data.cardholderName || "Cikka Member",
-        expiryMonth: data.expiryMonth || "12",
-        expiryYear: data.expiryYear || "29",
+        expiryMonth: data.expiryMonth || null,
+        expiryYear: data.expiryYear || null,
         isDefault: Boolean(data.isDefault),
         status: "ACTIVE",
       },

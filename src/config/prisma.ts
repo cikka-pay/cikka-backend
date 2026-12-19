@@ -18,17 +18,15 @@ assertFieldEncryptionConfigured();
 const ENCRYPTED_STRING_FIELDS = new Set([
   "panNumber", // SellerOnboarding (legacy User rows too)
   "signatoryPersonalPan", // SellerOnboarding
-  "signatoryAadhaar", // SellerOnboarding
   "bankAccountNumber", // SellerOnboarding
 ]);
-/** Raw KYC provider payloads (contain PAN / Aadhaar / bank data). */
+/** Raw KYC provider payloads (contain PAN / bank data). */
 const ENCRYPTED_JSON_FIELDS = new Set(["panData", "bankData", "rawResponse"]);
 /** Model-specific columns with generic names. */
 const MODEL_STRING_FIELDS: Record<string, Set<string>> = {
   PanVerificationRecord: new Set(["pan"]),
   PanSubmission: new Set(["pan"]),
   KycPortalUser: new Set(["totpSecret"]),
-  User: new Set(["aadhaarNumber"]), // complete-profile; AadhaarVerificationRecord keeps its masked value
 };
 
 const WRITE_OPS = new Set([

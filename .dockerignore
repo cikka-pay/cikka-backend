@@ -11,3 +11,12 @@ docker-compose*.yml
 specs
 README.md
 scripts/setup.sh
+
+# tests never go in the image
+src/__tests__
+tests
+src/lib/jobs/testing
+src/lib/jobs/**/__tests__
+vitest.config.ts
+**/*.test.ts
+**/*.spec.ts

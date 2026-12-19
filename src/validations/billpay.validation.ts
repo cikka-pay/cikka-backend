@@ -23,6 +23,9 @@ export const fetchCardBillSchema = z.object({
   billerId: z.string().trim().min(1).max(100),
   last4: z.string().trim().min(4).max(4),
   mobileNumber: z.string().trim().optional(),
+  cardKey: z.string().trim().min(1).max(160).optional(),
+  cardId: z.string().trim().max(100).optional(),
+  reason: z.enum(["ADD_CARD", "MANUAL", "BACKGROUND"]).optional(),
 });
 
 export type FetchCardBillBody = z.infer<typeof fetchCardBillSchema>;

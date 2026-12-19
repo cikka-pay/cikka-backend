@@ -8,8 +8,6 @@ import {
   verifyPan,
   verifyCin,
   updateStep3,
-  sendAadhaarOtp,
-  verifyAadhaarOtp,
   updateStep4,
   verifyBank,
   updateStep5,
@@ -20,6 +18,8 @@ import {
   validateDomain,
 } from "../controllers/onboarding.controller";
 import { requireAuth } from "../middleware/auth.middleware";
+import { validate } from "../middleware/validate.middleware";
+import { updateStep3Schema } from "../validations/onboarding.validation";
 import { uploadLogo as uploadLogoMiddleware, handleMulterError } from "../middleware/upload.middleware";
 import { checkPennyDropRateLimit } from "../services/pennydrop-limiter.service";
 
@@ -46,9 +46,7 @@ router.post("/kyb/verify-pan", verifyPan);
 router.post("/kyb/verify-cin", verifyCin);
 
 // Step 3: Authorized Signatory
-router.patch("/step/3", updateStep3);
-router.post("/kyb/send-aadhaar-otp", sendAadhaarOtp);
-router.post("/kyb/verify-aadhaar-otp", verifyAadhaarOtp);
+router.patch("/step/3", validate({ body: updateStep3Schema }), updateStep3);
 
 // Step 4: Bank Account
 router.patch("/step/4", updateStep4);

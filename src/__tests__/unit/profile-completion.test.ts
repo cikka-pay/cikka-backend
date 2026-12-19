@@ -23,7 +23,7 @@ vi.mock("../../config/prisma", () => ({
       findFirst: vi.fn(async ({ where }: any) => pick(db.users.find((u) => match(u, where)))),
       update: vi.fn(async ({ where, data }: any) => {
         const u = db.users.find((x) => match(x, where))!;
-        for (const k of ["alternatePhone", "aadhaarHash", "email"]) {
+        for (const k of ["alternatePhone", "email"]) {
           if (data[k] && db.users.some((o) => o !== u && o[k] === data[k])) throw Object.assign(new Error("dup"), { code: "P2002" });
         }
         Object.assign(u, data);
@@ -48,17 +48,14 @@ import {
   applyRewardBoost,
   creditJoinerBonus,
   getProfileCompletion,
-  isValidAadhaar,
-  maskAadhaar,
   sendAlternatePhoneOtp,
   updateProfileDetails,
   verifyAlternatePhoneOtp,
 } from "../../services/profileCompletion.service";
 
-const VALID_AADHAAR = "234123412346"; // passes Verhoeff
 const user = (o: U = {}): U => ({
   id: "u1", phone: "+919800000001", email: null, firstName: null, lastName: null,
-  aadhaarNumber: null, aadhaarHash: null, alternatePhone: null, alternatePhoneVerifiedAt: null,
+  alternatePhone: null, alternatePhoneVerifiedAt: null,
   profileCompletedAt: null, joinerBonusCreditedAt: null, rewardBoostGrantedAt: null, rewardBoostUsedAt: null,
   rewardBoostUsedRef: null, ...o,
 });
@@ -70,35 +67,12 @@ beforeEach(() => {
   process.env.ALT_PHONE_MOCK_OTP = "true";
 });
 
-describe("Aadhaar validation", () => {
-  it("accepts a Verhoeff-valid number and masks it", () => {
-    expect(isValidAadhaar(VALID_AADHAAR)).toBe(true);
-    expect(isValidAadhaar("2341 2341 2346")).toBe(true);
-    expect(maskAadhaar(VALID_AADHAAR)).toBe("XXXX XXXX 2346");
-  });
-  it.each(["234123412345", "123412341234", "23412341234", "abcd"])("rejects %s", (a) => {
-    expect(isValidAadhaar(a)).toBe(false);
-  });
-});
-
-describe("profile details", () => {
-  it("rejects an Aadhaar already used by another account", async () => {
-    await updateProfileDetails("u1", { aadhaar: VALID_AADHAAR });
-    db.users.push(user({ id: "u2", phone: "+919800000002" }));
-    await expect(updateProfileDetails("u2", { aadhaar: VALID_AADHAAR })).rejects.toMatchObject({ code: "AADHAAR_TAKEN" });
-  });
-  it("never returns the Aadhaar unmasked", async () => {
-    const s = await updateProfileDetails("u1", { aadhaar: VALID_AADHAAR });
-    expect(JSON.stringify(s)).not.toContain(VALID_AADHAAR);
-  });
-});
-
 describe("joiner bonus (paid once when the profile is complete)", () => {
   const completeProfile = async () => {
     db.addresses.push({ userId: "u1" });
     db.users[0].alternatePhone = "+919876543210";
     db.users[0].alternatePhoneVerifiedAt = new Date();
-    await updateProfileDetails("u1", { email: "a@b.com", aadhaar: VALID_AADHAAR });
+    await updateProfileDetails("u1", { email: "a@b.com" });
   };
 
   it("does not count the profile as complete without a verified alternate phone", async () => {

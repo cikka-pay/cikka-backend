@@ -237,52 +237,7 @@ export const walletService = {
    */
   async getBalance(userId: string): Promise<WalletBalance> {
     try {
-      let isBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
-      if (!isBypass && isDevBypassAllowed()) {
-        const u = await prisma.user.findUnique({
-          where: { id: userId },
-          select: { phone: true },
-        });
-        if (u && (await isDevBypassPhone(u.phone))) {
-          isBypass = true;
-        }
-      }
-
-      let wallet = await prisma.userWallet.findUnique({ where: { userId } });
-
-      if (isBypass) {
-        if (!wallet) {
-          try {
-            wallet = await prisma.userWallet.create({
-              data: {
-                userId,
-                ciPoints: 100000,
-                cashPaise: 1000000, // ₹10,000 in paise
-                mainCiPoints: 100000, // dev only: spendable too (isDevBypassAllowed)
-                mainCashPaise: 1000000,
-                lifetimeEarnedPoints: 100000,
-                lifetimeEarnedPaise: 1000000,
-              },
-            });
-          } catch (_wErr) {
-            wallet = await prisma.userWallet.findUnique({ where: { userId } });
-          }
-        } else if (wallet.ciPoints < 100000 || wallet.cashPaise < 1000000 || wallet.mainCiPoints < 100000 || wallet.mainCashPaise < 1000000) {
-          try {
-            wallet = await prisma.userWallet.update({
-              where: { userId },
-              data: {
-                ciPoints: Math.max(wallet.ciPoints, 100000),
-                cashPaise: Math.max(wallet.cashPaise, 1000000),
-                mainCiPoints: Math.max(wallet.mainCiPoints, 100000),
-                mainCashPaise: Math.max(wallet.mainCashPaise, 1000000),
-                lifetimeEarnedPoints: Math.max(wallet.lifetimeEarnedPoints, 100000),
-                lifetimeEarnedPaise: Math.max(wallet.lifetimeEarnedPaise, 1000000),
-              },
-            });
-          } catch (_uErr) {}
-        }
-      }
+      const wallet = await prisma.userWallet.findUnique({ where: { userId } });
 
       if (!wallet) {
         return {
@@ -314,14 +269,13 @@ export const walletService = {
       };
     } catch (err: any) {
       console.warn(`[WalletService Warning] getBalance fallback: ${err.message}`);
-      const fallbackBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
       return {
-        ciPoints: fallbackBypass ? 100000 : 0,
-        cashPaise: fallbackBypass ? 1000000 : 0,
-        cashRupees: fallbackBypass ? 10000 : 0,
-        lifetimeEarnedPoints: fallbackBypass ? 100000 : 0,
+        ciPoints: 0,
+        cashPaise: 0,
+        cashRupees: 0,
+        lifetimeEarnedPoints: 0,
         lifetimeRedeemedPoints: 0,
-        lifetimeEarnedPaise: fallbackBypass ? 1000000 : 0,
+        lifetimeEarnedPaise: 0,
         lifetimeRedeemedPaise: 0,
         walletId: "",
         mainCiPoints: 0,
@@ -336,58 +290,12 @@ export const walletService = {
    */
   async getLedger(userId: string, limit = 20, cursor?: string) {
     try {
-      let isBypass = isDevBypassAllowed() && (userId === "dev-bypass-1" || userId === "dev-bypass-user-id");
-      if (!isBypass && isDevBypassAllowed()) {
-        const u = await prisma.user.findUnique({
-          where: { id: userId },
-          select: { phone: true },
-        });
-        if (u && (await isDevBypassPhone(u.phone))) {
-          isBypass = true;
-        }
-      }
-
-      let entries = await prisma.loyaltyLedger.findMany({
+      const entries = await prisma.loyaltyLedger.findMany({
         where: { userId },
         orderBy: { createdAt: "desc" },
         take: limit + 1,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       });
-
-      if (isBypass && entries.length === 0) {
-        try {
-          await prisma.loyaltyLedger.createMany({
-            data: [
-              {
-                userId,
-                txType: WalletTxType.EARN_SIGNUP,
-                pointsDelta: 100000,
-                cashPaiseDelta: 0,
-                balanceAfterPoints: 100000,
-                balanceAfterPaise: 0,
-                description: "Dev Bypass Account Welcome CI Points Bonus",
-                idempotencyKey: `BYPASS_SIGNUP_POINTS_${userId}`,
-              },
-              {
-                userId,
-                txType: WalletTxType.EARN_CASHBACK,
-                pointsDelta: 0,
-                cashPaiseDelta: 1000000,
-                balanceAfterPoints: 100000,
-                balanceAfterPaise: 1000000,
-                description: "Dev Bypass Account Welcome Cashback Bonus",
-                idempotencyKey: `BYPASS_SIGNUP_CASHBACK_${userId}`,
-              },
-            ],
-            skipDuplicates: true,
-          });
-          entries = await prisma.loyaltyLedger.findMany({
-            where: { userId },
-            orderBy: { createdAt: "desc" },
-            take: limit + 1,
-          });
-        } catch (_seedErr) {}
-      }
 
       let nextCursor: string | null = null;
       if (entries.length > limit) {

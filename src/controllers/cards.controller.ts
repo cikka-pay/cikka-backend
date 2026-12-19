@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
+import { refundTokenizeCharge } from "../services/tokenizeRefund.service";
+import { config } from "../config/env";
 import { prisma } from "../config/prisma";
-import { isRealRazorpayToken, razorpayTokenService } from "../services/razorpayToken.service";
+import { isRealRazorpayToken, razorpayTokenService, DebitNotAllowedInPayError, normalizeCardType } from "../services/razorpayToken.service";
 import { razorpayService } from "../services/razorpay.service";
 import { asyncHandler } from "../utils/asyncHandler";
 
@@ -12,12 +14,14 @@ async function cardOwner(req: Request): Promise<{ userId: string; phone: string 
 }
 
 /**
- * GET /api/cards/saved
- * Fetch all active saved tokenized credit cards for the user (RBI CoF compliant)
+ * GET /api/cards/saved   (also GET /api/cards)
+ * Default (no scope): Cikka Pay list = PAY-scope CREDIT cards only (feeds the deck, bill fetch, card art).
+ * ?scope=mall: Mall checkout list = every active saved token (credit + debit/prepaid, PAY and MALL).
  */
 export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Response) => {
   const owner = await cardOwner(req);
-  let cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
+  const scope: "pay" | "mall" = String(req.query.scope || "").toLowerCase() === "mall" ? "mall" : "pay";
+  let cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId, scope);
   let customerId =
     cards.find(
       (c) =>
@@ -39,7 +43,7 @@ export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Respo
         phone: owner.phone,
         customerId,
       });
-      cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId);
+      cards = await razorpayTokenService.getSavedCards(owner.phone || "", owner.userId, scope);
     } catch (err: any) {
       console.warn(`[GetSavedCards Token Sync Notice]: ${err?.message}`);
     }
@@ -55,6 +59,7 @@ export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Respo
       bankName: c.bankName,
       cardNetwork: c.cardNetwork,
       cardType: c.cardType,
+      savedFor: c.savedFor,
       last4: c.last4,
       cardholderName: c.cardholderName,
       expiryMonth: c.expiryMonth,
@@ -66,44 +71,76 @@ export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Respo
 });
 
 /**
+ * Normalises POST /cards/save input. No environment invents card data: bankName and last4 are
+ * mandatory; unknown network is "Unknown" and unknown expiry stays empty.
+ */
+export function resolveCardSaveInput(body: any, _isProduction?: boolean):
+  | { ok: true; value: { bankName: string; cardNetwork: string; cardType: string; savedFor: "PAY" | "MALL"; last4: string; cardholderName: string; expiryMonth?: string; expiryYear?: string; isDefault: boolean } }
+  | { ok: false; error: string } {
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const digits = str(body.last4).replace(/\D/g, "");
+  if (digits.length < 4) {
+    return { ok: false, error: "Last 4 digits of card are required for tokenization record" };
+  }
+  const bankName = str(body.bankName);
+  if (!bankName) {
+    return { ok: false, error: "bankName is required" };
+  }
+  return {
+    ok: true,
+    value: {
+      bankName,
+      cardNetwork: str(body.cardNetwork) || "Unknown",
+      // Missing/unrecognised type is 'unknown' (treated as Mall-only); the server never assumes credit.
+      cardType: normalizeCardType(body.cardType),
+      savedFor: String(body.savedFor || body.scope || "").toUpperCase() === "MALL" ? "MALL" : "PAY",
+      last4: digits.slice(-4),
+      cardholderName: str(body.cardholderName) || "CIKKA MEMBER",
+      expiryMonth: str(body.expiryMonth) || undefined,
+      expiryYear: str(body.expiryYear) || undefined,
+      isDefault: Boolean(body.isDefault),
+    },
+  };
+}
+
+/**
  * POST /api/cards/save
  * POST /api/cards/tokenize
  * Tokenize newly added card and store token (RBI compliant - zero PAN stored)
  */
 export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Response) => {
-  const {
-    bankName = "HDFC Bank",
-    cardNetwork = "Visa",
-    cardType = "credit",
-    last4,
-    cardholderName = "CIKKA MEMBER",
-    expiryMonth = "08",
-    expiryYear = "28",
-    isDefault = false,
-  } = req.body;
+  const body = req.body || {};
   const owner = await cardOwner(req);
   const phone = owner.phone || "";
-
-  if (!last4 || last4.length < 4) {
-    res.status(400).json({
-      success: false,
-      error: "Last 4 digits of card are required for tokenization record",
-    });
+  const resolved = resolveCardSaveInput(body, config.isProduction);
+  if (!resolved.ok) {
+    res.status(400).json({ success: false, error: resolved.error });
     return;
   }
+  const { bankName, cardNetwork, cardType, savedFor, last4, cardholderName, expiryMonth, expiryYear, isDefault } = resolved.value;
 
-  const savedCard = await razorpayTokenService.saveCardToken({
+  let savedCard: Awaited<ReturnType<typeof razorpayTokenService.saveCardToken>>;
+  try {
+    savedCard = await razorpayTokenService.saveCardToken({
     phone,
     userId: owner.userId,
     bankName,
     cardNetwork,
     cardType,
-    last4: last4.slice(-4),
+    last4,
     cardholderName,
     expiryMonth,
     expiryYear,
     isDefault,
+    savedFor,
   });
+  } catch (e) {
+    if (e instanceof DebitNotAllowedInPayError) {
+      res.status(400).json({ success: false, code: e.code, error: e.message });
+      return;
+    }
+    throw e;
+  }
 
   res.status(201).json({
     success: true,
@@ -114,6 +151,7 @@ export const saveCardTokenHandler = asyncHandler(async (req: Request, res: Respo
       bankName: savedCard.bankName,
       cardNetwork: savedCard.cardNetwork,
       cardType: savedCard.cardType,
+      savedFor: savedCard.savedFor,
       last4: savedCard.last4,
       isDefault: savedCard.isDefault,
     },
@@ -140,6 +178,31 @@ export const deleteCardTokenHandler = asyncHandler(async (req: Request, res: Res
     razorpayTokensDeleted: result.razorpayTokensDeleted,
     razorpayTokensFailed: result.razorpayTokensFailed,
   });
+});
+
+const NETWORK_PATCH: Record<string, string> = { visa: "VISA", mastercard: "MASTERCARD", rupay: "RUPAY", amex: "AMEX" };
+
+/**
+ * PATCH /api/cards/:id/network  { network: "visa|mastercard|rupay|amex" }
+ * Stores the network detected by the Card Art IIN lookup. Owner-scoped by card id AND user id (no IDOR);
+ * the id alone is never enough. Unknown card or someone else's card -> the same 404.
+ */
+export const updateCardNetworkHandler = asyncHandler(async (req: Request, res: Response) => {
+  const raw = (req.body as any)?.network;
+  const network = typeof raw === "string" ? NETWORK_PATCH[raw] : undefined;
+  if (!network || !Object.prototype.hasOwnProperty.call(NETWORK_PATCH, raw)) {
+    res.status(400).json({ success: false, code: "INVALID_NETWORK" });
+    return;
+  }
+  const r = await prisma.userSavedCard.updateMany({
+    where: { id: String(req.params.id), userId: req.user!.id, status: "ACTIVE" },
+    data: { cardNetwork: network },
+  });
+  if (r.count === 0) {
+    res.status(404).json({ success: false, error: "Card not found" });
+    return;
+  }
+  res.status(200).json({ success: true, network });
 });
 
 /** ₹1 verification payment used to tokenise a card through Razorpay's hosted checkout; refunded at once. */
@@ -192,6 +255,10 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
   const expectedLast4 = String(req.body?.last4 || "").replace(/\D/g, "").slice(-4);
 
+  if (expectedLast4.length !== 4) {
+    res.status(400).json({ success: false, code: "LAST4_REQUIRED", error: "Card last 4 digits are required." });
+    return;
+  }
   if (!razorpayService.verifyPaymentSignature(razorpay_order_id, razorpay_payment_id, razorpay_signature)) {
     res.status(400).json({ success: false, code: "INVALID_SIGNATURE", error: "Card verification failed." });
     return;
@@ -202,19 +269,40 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
 
-  const refund = () =>
-    razorpayService
-      .refundPayment(razorpay_payment_id, TOKENIZE_VERIFY_AMOUNT_PAISE, { purpose: TOKENIZE_PURPOSE })
-      .catch((e: any) => ({ success: false, error: e?.message }));
+  // The payment must be the Rs 1 verification charge of THIS order, and actually paid (no token is saved otherwise).
+  const basics = await razorpayService.fetchPaymentBasics(razorpay_payment_id);
+  if (basics) {
+    if (basics.orderId !== razorpay_order_id || basics.amountPaise !== TOKENIZE_VERIFY_AMOUNT_PAISE || (basics.status !== "captured" && basics.status !== "authorized")) {
+      res.status(400).json({ success: false, code: "VERIFY_PAYMENT_INVALID", error: "Card verification payment is invalid." });
+      return;
+    }
+  } else if (config.isProduction) {
+    res.status(503).json({ success: false, code: "VERIFY_UNAVAILABLE", error: "Could not confirm the card verification payment. Please try again." });
+    return;
+  }
 
-  const saved = await razorpayTokenService.syncTokenFromPayment({
-    userId: owner.userId,
-    phone: owner.phone || undefined,
-    paymentId: razorpay_payment_id,
-  });
+  const refund = () => refundTokenizeCharge(razorpay_payment_id, owner.userId);
+
+  let saved: Awaited<ReturnType<typeof razorpayTokenService.syncTokenFromPayment>>;
+  try {
+    saved = await razorpayTokenService.syncTokenFromPayment({
+      userId: owner.userId,
+      phone: owner.phone || undefined,
+      paymentId: razorpay_payment_id,
+      purpose: "PAY",
+    });
+  } catch (e) {
+    // The Rs1 was captured: refund on this failure path too, then surface the error.
+    await refund();
+    if (e instanceof DebitNotAllowedInPayError) {
+      res.status(400).json({ success: false, code: e.code, error: e.message });
+      return;
+    }
+    throw e;
+  }
   const refundRes = await refund();
   if (!refundRes?.success) {
-    console.warn(`[Tokenize] ₹1 verification refund failed for ${razorpay_payment_id}: ${(refundRes as any)?.error || "unknown"}`);
+    console.warn(`[Tokenize] ₹1 refund for ${razorpay_payment_id} failed; queued for automatic retry.`);
   }
 
   if (!saved || !isRealRazorpayToken(saved.razorpayTokenId)) {
@@ -222,7 +310,7 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
   // The card entered on Razorpay must be the Cikka Pay card the user tapped.
-  if (expectedLast4 && saved.last4 !== expectedLast4) {
+  if (saved.last4 !== expectedLast4) {
     if (saved.razorpayCustomerId) {
       await razorpayService.deleteCustomerToken(saved.razorpayCustomerId, saved.razorpayTokenId).catch(() => false);
     }
@@ -245,6 +333,7 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
       bankName: saved.bankName,
       cardNetwork: saved.cardNetwork,
       cardType: saved.cardType,
+      savedFor: saved.savedFor,
       last4: saved.last4,
     },
   });

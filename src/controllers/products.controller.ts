@@ -1,4 +1,6 @@
 import { Request, Response } from "express";
+import { DEV_PLACEHOLDER_PHONE } from "../utils/buyerPhone";
+import { assertCartPurchasable, sendCheckoutError } from "../services/checkoutGuard.service";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
 import { Prisma } from "../generated/prisma/client";
@@ -47,7 +49,7 @@ async function getValidSellerId(req: Request): Promise<string> {
 
     const newSeller = await prisma.seller.create({
       data: {
-        phone: "+919876543210",
+        phone: `+91${DEV_PLACEHOLDER_PHONE}`,
         businessName: "Aura Vogue Store",
         phoneVerified: true,
         onboardingStatus: "VERIFIED",
@@ -572,6 +574,14 @@ export const getMallQuote = asyncHandler(async (req: Request, res: Response) => 
   if (!Array.isArray(items) || items.length === 0) {
     res.status(400).json({ success: false, code: "EMPTY_CART", error: "Your bag is empty." });
     return;
+  }
+
+  // Flag 30: an inactive / out-of-stock / suspended-seller product (or, in production, one with no weight) can't be quoted.
+  try {
+    await assertCartPurchasable(items);
+  } catch (e: any) {
+    if (sendCheckoutError(res, e)) return;
+    throw e;
   }
 
   let subtotal = 0;

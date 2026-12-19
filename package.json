@@ -18,7 +18,6 @@
     "create-support-admin": "tsx scripts/create-support-admin.ts",
     "create-notification-admin": "tsx scripts/create-notification-admin.ts",
     "delete-seller": "tsx scripts/delete-seller.ts",
-    "migrate:images": "tsx src/scripts/migrate-base64-images.ts",
     "publish:products": "tsx scripts/publish-all-pending-products.ts",
     "prisma:studio": "prisma studio",
     "prisma:migrate": "prisma migrate dev",

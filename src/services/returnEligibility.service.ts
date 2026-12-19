@@ -2,6 +2,11 @@ import { OrderStatus } from "../generated/prisma/client";
 import { RETURN_WINDOW_DAYS, parseReturnPolicy, returnPolicyLabel } from "./orderRewardLock.service";
 import { availableReturnQty } from "./returnMath";
 
+/** Damaged / defective claims: always allowed within this many days of delivery (even for NON_RETURNABLE products). */
+export const DAMAGE_CLAIM_WINDOW_DAYS = 7;
+/** Seller / ops decision + replacement dispatch promise for a damage claim. */
+export const DAMAGE_CLAIM_SLA_HOURS = 4;
+
 /** Hard cap of exchanges per order. */
 export const MAX_EXCHANGES_PER_ORDER = 2;
 
@@ -10,6 +15,8 @@ export interface EligibilityOrder {
   deliveredAt?: Date | null;
   rewardLockedAt?: Date | null;
   isPointsRedemption?: boolean | null;
+  /** Free damage-claim replacement order: no payment, nothing to refund, so it can't be returned / exchanged. */
+  isReplacement?: boolean | null;
   /** Items (already narrowed to the product being returned when a productId was given). */
   items?: Array<{ product?: { returnPolicy?: string | null } | null }>;
 }
@@ -43,6 +50,9 @@ export function evaluateReturnEligibility(
   const now = opts.now ?? new Date();
   if (order.isPointsRedemption) {
     return fail(400, "C_CART_NO_RETURN", "Products redeemed with CI Points (C-Cart) can't be returned or exchanged.");
+  }
+  if (order.isReplacement) {
+    return fail(400, "REPLACEMENT_NO_RETURN", "This is a free replacement order. If it has a problem, please contact Cikka support.");
   }
   if (!isDeliveredLike(order.status as string)) {
     const early = ([OrderStatus.PENDING, OrderStatus.PACKED, OrderStatus.SHIPPED] as string[]).includes(order.status as string);
@@ -97,6 +107,9 @@ export function evaluateExchangeEligibility(
   if (order.isPointsRedemption) {
     return fail(400, "C_CART_NO_RETURN", "Products redeemed with CI Points (C-Cart) can't be returned or exchanged.");
   }
+  if (order.isReplacement) {
+    return fail(400, "REPLACEMENT_NO_RETURN", "This is a free replacement order and can't be exchanged.");
+  }
   if (!isDeliveredLike(order.status as string)) {
     return fail(400, "EXCHANGE_NOT_DELIVERED", `Exchanges are only possible for delivered orders (this order is ${order.status}).`);
   }
@@ -121,7 +134,55 @@ export function evaluateExchangeEligibility(
   return { ok: true, windowDays, deadline };
 }
 
+/**
+ * Damaged / defective claim of ONE order line. Differences from a normal return (documented in DAMAGE_CLAIMS.md):
+ *  - allowed for NON_RETURNABLE / NO_RETURN / EXCHANGE_ONLY products too (window = the product's return window, else 7 days);
+ *  - a reward-locked order may still claim a REPLACEMENT (the lock message promises replacement stays available), never a REFUND;
+ *  - C-Cart (points) orders and free replacement orders stay blocked.
+ */
+export function evaluateDamageClaimEligibility(
+  order: EligibilityOrder,
+  opts: { resolution?: string | null; item?: ItemReturnState; quantity?: number; now?: Date }
+): Eligibility {
+  const now = opts.now ?? new Date();
+  if (order.isPointsRedemption) {
+    return fail(400, "C_CART_NO_RETURN", "Products redeemed with CI Points (C-Cart) can't be returned or exchanged.");
+  }
+  if (order.isReplacement) {
+    return fail(400, "REPLACEMENT_NO_RETURN", "This is a free replacement order. If it has a problem, please contact Cikka support.");
+  }
+  if (!isDeliveredLike(order.status as string)) {
+    return fail(400, "RETURN_NOT_DELIVERED", `Damage claims are only possible for delivered orders (this order is ${order.status}).`);
+  }
+  if (order.rewardLockedAt && opts.resolution !== "REPLACEMENT") {
+    return fail(403, "REWARD_LOCKED", "A refund isn't available for this order because its rewards were withdrawn. You can still choose a free replacement.");
+  }
+  if (opts.item) {
+    const avail = availableReturnQty(opts.item, opts.item.openQty ?? 0);
+    const want = opts.quantity ?? 1;
+    if (!Number.isInteger(want) || want < 1) return fail(400, "RETURN_QTY_INVALID", "Quantity must be a whole number of at least 1.");
+    if (avail <= 0) {
+      return (opts.item.openQty ?? 0) > 0
+        ? fail(409, "RETURN_ALREADY_OPEN", "A claim already exists for this item.")
+        : fail(409, "RETURN_ALREADY_RETURNED", "All units of this item have already been returned or replaced.");
+    }
+    if (want > avail) return fail(409, "RETURN_QTY_EXCEEDED", `Only ${avail} unit(s) of this item can still be claimed.`);
+  }
+  if (!order.deliveredAt) {
+    return fail(409, "DELIVERY_DATE_MISSING", "This order has no recorded delivery date yet. Please contact support.");
+  }
+  const parsed = (order.items ?? []).map((i) => parseReturnPolicy(i?.product?.returnPolicy));
+  const days = parsed.filter((p) => p.kind === "RETURN").map((p) => p.days).filter((d): d is number => d !== null && d > 0);
+  const windowDays = days.length ? Math.max(...days) : DAMAGE_CLAIM_WINDOW_DAYS;
+  const deadline = new Date(order.deliveredAt.getTime() + windowDays * DAY);
+  if (now.getTime() > deadline.getTime()) {
+    return fail(400, "CLAIM_WINDOW_EXPIRED", `The ${windowDays}-day window to report a damaged or defective item has closed.`);
+  }
+  return { ok: true, windowDays, deadline };
+}
+
 export interface ItemFlags {
+  canReportDamage: boolean;
   canReturn: boolean;
   canExchange: boolean;
   returnWindowEnded: boolean;
@@ -144,7 +205,9 @@ export function buildItemFlags(
   const windowDays = policy.kind === "RETURN" ? policy.days ?? RETURN_WINDOW_DAYS : policy.kind === "EXCHANGE_ONLY" ? policy.days ?? RETURN_WINDOW_DAYS : 0;
   const endsAt = order.deliveredAt && windowDays > 0 ? new Date(order.deliveredAt.getTime() + windowDays * DAY) : null;
   const deliveredLike = isDeliveredLike(order.status as string);
+  const dmg = evaluateDamageClaimEligibility(narrowed, { item, now, resolution: "REPLACEMENT" });
   return {
+    canReportDamage: dmg.ok,
     canReturn: ret.ok,
     canExchange: ex.ok,
     returnWindowEnded: deliveredLike && (policy.kind === "NO_RETURN" || (endsAt ? now.getTime() > endsAt.getTime() : false)),

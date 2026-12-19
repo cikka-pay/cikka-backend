@@ -198,6 +198,8 @@ export function formatUserNotification(n: {
   read: boolean;
   metadata: unknown;
   createdAt: Date;
+  url?: string | null;
+  priority?: string | null;
 }): LiveUserNotificationPayload {
   const meta =
     n.metadata && typeof n.metadata === "object"
@@ -214,6 +216,8 @@ export function formatUserNotification(n: {
     metadata: meta ?? null,
     created_at: n.createdAt.toISOString(),
     createdAt: n.createdAt.toISOString(),
+    url: n.url ?? (typeof meta?.url === "string" ? meta.url : null),
+    priority: n.priority ?? (typeof meta?.priority === "string" ? meta.priority : null),
   };
 }
 
@@ -302,6 +306,10 @@ export function isExcludedUserNotification(notif: {
   metadata?: unknown;
 }): boolean {
   if (String(notif.category || "").trim() === PREFS_SENTINEL_CATEGORY) {
+    return true;
+  }
+  // P3 push-only notifications are not shown in the in-app list.
+  if ((notif.metadata as Record<string, unknown> | null | undefined)?.pushOnly === true) {
     return true;
   }
   return isWalletCreditOrCashbackNotification(notif);

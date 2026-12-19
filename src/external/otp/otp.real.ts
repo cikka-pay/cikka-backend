@@ -91,7 +91,7 @@ export const otpReal: OtpService = {
 
       try {
         const resData = await sendViaMsg91(envTemplateId);
-        console.log(`[MSG91 OTP Success] Sent OTP to +91${rawNumber} via ${dltConfig.templateName} (Template ID: ${envTemplateId}) (Request ID: ${resData.request_id || "N/A"})`);
+        console.log(`[MSG91 OTP Success] Sent OTP to +91******${rawNumber.slice(-4)} via ${dltConfig.templateName} (Template ID: ${envTemplateId}) (Request ID: ${resData.request_id || "N/A"})`);
         return;
       } catch (err: any) {
         // Fallback to default approved template if specific template fails
@@ -99,7 +99,7 @@ export const otpReal: OtpService = {
         if (envTemplateId !== fallbackId) {
           console.warn(`[MSG91 Warning] Template ${envTemplateId} failed (${err.message}). Retrying with approved fallback template ${fallbackId}...`);
           const resData = await sendViaMsg91(fallbackId);
-          console.log(`[MSG91 OTP Fallback Success] Sent OTP to +91${rawNumber} via fallback template ${fallbackId} (Request ID: ${resData.request_id || "N/A"})`);
+          console.log(`[MSG91 OTP Fallback Success] Sent OTP to +91******${rawNumber.slice(-4)} via fallback template ${fallbackId} (Request ID: ${resData.request_id || "N/A"})`);
           return;
         }
         throw err;
@@ -130,7 +130,8 @@ export const otpReal: OtpService = {
       return;
     }
 
-    // 3. Fallback check for missing credentials
+    // 3. Fallback check for missing credentials (never print the OTP in production)
+    if (process.env.NODE_ENV === "production") return;
     console.log(`
 ==================================================
   📱 CIKKA DEV OTP GENERATED
@@ -173,7 +174,7 @@ export const otpReal: OtpService = {
         throw new Error(`MSG91 Resend OTP failed: ${resData.message || response.statusText}`);
       }
 
-      console.log(`[MSG91 Resend OTP Success] Resent OTP (${retryType}) to +91${rawNumber}`);
+      console.log(`[MSG91 Resend OTP Success] Resent OTP (${retryType}) to +91******${rawNumber.slice(-4)}`);
       return {
         success: true,
         message: resData.message || "OTP resent successfully via MSG91",
@@ -205,7 +206,7 @@ export const otpReal: OtpService = {
     });
 
     if (result.success) {
-      console.log(`[Resend OTP Email Success] Dispatched OTP ${code} to ${email} (Resend ID: ${result.id})`);
+      console.log(`[Resend OTP Email Success] Dispatched OTP email (Resend ID: ${result.id})`);
     } else {
       console.error(`[Resend OTP Email Error] Failed to send OTP to ${email}:`, result.error);
     }

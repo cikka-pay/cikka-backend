@@ -19,7 +19,7 @@ function startOfMonth(date: Date): Date {
 
 async function sumOrderTotals(sellerId: string, from: Date, to: Date): Promise<number> {
   const result = await prisma.order.aggregate({
-    where: { sellerId, createdAt: { gte: from, lt: to } },
+    where: { sellerId, isReplacement: false, createdAt: { gte: from, lt: to } },
     _sum: { totalAmount: true },
   });
   return Number(result._sum.totalAmount || 0);
@@ -37,7 +37,7 @@ export async function getSummary(sellerId: string, role: string = "ADMIN") {
         where: { sellerId, status: "PENDING" },
         _sum: { netPayable: true },
       }),
-      prisma.order.count({ where: { sellerId, createdAt: { gte: weekStart, lt: now } } }),
+      prisma.order.count({ where: { sellerId, isReplacement: false, createdAt: { gte: weekStart, lt: now } } }),
       sumOrderTotals(sellerId, weekStart, now),
       sumOrderTotals(sellerId, lastWeekStart, weekStart),
       prisma.order.count({ where: { sellerId, status: "PENDING" } }),
@@ -151,14 +151,14 @@ export async function getSettlementBreakdown(
       },
     }),
     prisma.order.aggregate({
-      where: { sellerId, createdAt: createdAtFilter },
+      where: { sellerId, isReplacement: false, createdAt: createdAtFilter },
       _sum: { totalAmount: true },
     }),
     prisma.order.count({
-      where: { sellerId, createdAt: createdAtFilter },
+      where: { sellerId, isReplacement: false, createdAt: createdAtFilter },
     }),
     prisma.orderItem.aggregate({
-      where: { order: { sellerId, createdAt: createdAtFilter } },
+      where: { order: { sellerId, isReplacement: false, createdAt: createdAtFilter } },
       _sum: { quantity: true },
     }),
     prisma.settlement.findFirst({

@@ -11,13 +11,16 @@ import {
   deleteUserNotification,
   registerUserPushTokenHandler,
   unregisterUserPushTokenHandler,
+  markUserNotificationOpened,
+  recordAppOpenHandler,
+  resolveBillLink,
 } from "../controllers/user-notification.controller";
 
 const router = Router();
 
 // Allow ?token= query param on SSE stream (for EventSource clients without custom headers)
 router.use((req: Request, _res: Response, next: NextFunction) => {
-  if (!req.headers.authorization && typeof req.query.token === "string" && req.query.token.trim()) {
+  if (req.path === "/stream" && !req.headers.authorization && typeof req.query.token === "string" && req.query.token.trim()) {
     req.headers.authorization = `Bearer ${req.query.token.trim()}`;
   }
   next();
@@ -47,6 +50,11 @@ router.patch("/:id/read", markUserNotificationAsRead);
 // POST & DELETE /api/user-notifications/push-token — register/remove device Expo push token
 router.post("/push-token", registerUserPushTokenHandler);
 router.delete("/push-token", unregisterUserPushTokenHandler);
+
+router.post("/app-open", recordAppOpenHandler);
+router.get("/bill/:billId", resolveBillLink);
+// POST /api/user-notifications/:id/opened — notification tapped (idempotent)
+router.post("/:id/opened", markUserNotificationOpened);
 
 // DELETE /api/user-notifications/:id — delete notification
 router.delete("/:id", deleteUserNotification);

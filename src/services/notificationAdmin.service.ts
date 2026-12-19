@@ -1,6 +1,7 @@
 import { prisma } from "../config/prisma";
 import { Prisma } from "../generated/prisma/client";
-import { createUserNotificationSafely, PREFS_SENTINEL_CATEGORY } from "../utils/userNotifications";
+import { PREFS_SENTINEL_CATEGORY } from "../utils/userNotifications";
+import { notify } from "./notificationEngine.service";
 import { getNotificationSettings } from "./notificationSettings.service";
 import { getOverrides, resolveTemplate, TEMPLATE_CATALOG } from "./notificationTemplates.service";
 
@@ -179,34 +180,33 @@ async function resolveSegmentUserIds(segmentId: string): Promise<{ name: string;
 
 /* ─────────────────────────── unpaid bills ─────────────────────────── */
 
+/** A bill is outstanding when an amount is due and nothing was paid since the bill was generated/fetched. */
+const UNPAID_SQL = Prisma.sql`(c."billAmount" > 0 AND (c."lastPaidAt" IS NULL OR c."lastPaidAt" < COALESCE(c."billDate", c."lastFetchedAt", c."createdAt")))`;
 const BILL_WINDOW_DAYS = 30;
 export const BILL_BUCKETS = [
-  { id: "bills:unpaid", label: "Unpaid bills · all", min: 0, max: 9999 },
-  { id: "bills:unpaid:0-2", label: "Unpaid · reminded in last 2 days", min: 0, max: 2 },
-  { id: "bills:unpaid:3-7", label: "Unpaid · reminded 3–7 days ago", min: 3, max: 7 },
-  { id: "bills:unpaid:8-30", label: "Unpaid · reminded 8–30 days ago", min: 8, max: 9999 },
+  { id: "bills:unpaid", label: "Unpaid bills · all", min: -99999, max: 99999 },
+  { id: "bills:overdue", label: "Overdue (due date passed)", min: -99999, max: -1 },
+  { id: "bills:due-0-3", label: "Due in 0–3 days", min: 0, max: 3 },
+  { id: "bills:due-4-7", label: "Due in 4–7 days", min: 4, max: 7 },
+  { id: "bills:due-8plus", label: "Due in 8+ days", min: 8, max: 99999 },
 ];
 
 /**
- * Users who were sent a bill-due reminder in the last 30 days and have had NO successful bill payment
- * since their latest reminder. `days` = whole days since that latest reminder.
+ * Per user with a tracked credit-card bill (CardBillCache, due within the last 30 / next 45 days):
+ * `paid` = nothing outstanding; otherwise `days` = days until (negative = past) the earliest unpaid due date.
  */
 async function billTracking(): Promise<{ userId: string; days: number; paid: boolean }[]> {
-  return prisma.$queryRaw(Prisma.sql`
-    WITH rem AS (
-      SELECT n."userId", MAX(n."createdAt") AS last_at
-      FROM "UserNotification" n
-      WHERE n."metadata"->>'type' = 'BILL_DUE' AND n."createdAt" >= now() - (${BILL_WINDOW_DAYS} * interval '1 day')
-      GROUP BY n."userId"
-    )
-    SELECT r."userId" AS "userId",
-           FLOOR(EXTRACT(EPOCH FROM (now() - r.last_at)) / 86400)::int AS days,
-           EXISTS (
-             SELECT 1 FROM "bbps_transactions" t
-             WHERE t."userId" = r."userId" AND t."status" = 'SUCCESS' AND COALESCE(t."paidOn", t."createdAt") >= r.last_at
-           ) AS paid
-    FROM rem r
+  const rows = await prisma.$queryRaw<{ userId: string; days: number | null; unpaid: boolean }[]>(Prisma.sql`
+    SELECT c."userId" AS "userId",
+           MIN(FLOOR(EXTRACT(EPOCH FROM (c."dueDate" - now())) / 86400)) FILTER (WHERE ${UNPAID_SQL})::int AS days,
+           COALESCE(bool_or(${UNPAID_SQL}), false) AS unpaid
+    FROM "card_bill_cache" c
+    WHERE c."dueDate" IS NOT NULL
+      AND c."dueDate" >= now() - (${BILL_WINDOW_DAYS} * interval '1 day')
+      AND c."dueDate" <= now() + interval '45 days'
+    GROUP BY c."userId"
   `);
+  return rows.map((r) => ({ userId: r.userId, days: r.days ?? 0, paid: !r.unpaid }));
 }
 
 async function unpaidBillUsers() {
@@ -239,7 +239,7 @@ export async function getBillsOverview() {
         hasAudience: inB.length > 0,
       };
     }),
-    sampleTitle: "Your bill is waiting",
+    sampleTitle: "Your card bill is due soon",
     sampleBody: "Pay on time with Cikka Pay and earn CI Points + cashback on every bill.",
   };
 }
@@ -371,7 +371,7 @@ export async function createCampaign(
 
   const settings = await getNotificationSettings();
   if (!settings.categories.deals) throw new AdminError(409, "Deals notifications are turned off in Settings");
-  const tpl = await resolveTemplate("CAMPAIGN", { title, body });
+  const tpl = await resolveTemplate("PROMO_CAMPAIGN", { campaignTitle: title, campaignBody: body });
   if (tpl.disabled) throw new AdminError(409, "The Campaign template is disabled in Templates");
 
   const { name, userIds } = await resolveSegmentUserIds(segmentId);
@@ -439,6 +439,18 @@ async function sentToday(): Promise<number> {
   return agg._sum.deliveredCount ?? 0;
 }
 
+function screenToUrl(screen: string | null): string | undefined {
+  switch (screen) {
+    case "wallet": return "cikka://wallet/main";
+    case "orders": return "cikka://orders";
+    case "my-coupons": return "cikka://wallet/vouchers";
+    case "payment-history":
+    case "pay": return "cikka://pay";
+    case "profile": return "cikka://profile";
+    default: return undefined; // opens the notifications screen
+  }
+}
+
 /** Sends a campaign that is already claimed (status Sending). Applies daily cap and per-user promo cap. */
 async function deliverCampaign(id: string): Promise<void> {
   const c = await prisma.notificationCampaign.findUnique({ where: { id } });
@@ -474,21 +486,22 @@ async function deliverCampaign(id: string): Promise<void> {
     const CONCURRENCY = 20;
     for (let i = 0; i < userIds.length; i += CONCURRENCY) {
       const batch = userIds.slice(i, i + CONCURRENCY);
+      // Through the notification engine (P2 promo) so weekly caps, fatigue throttle and quiet hours all apply.
       const results = await Promise.all(
         batch.map((userId) =>
-          createUserNotificationSafely({
+          notify({
             userId,
-            category: "deals",
+            type: "PROMO_CAMPAIGN",
+            priority: "P2",
             title: c.title,
             body: c.body,
-            screen: (c.screen as any) || "notifications",
-            templateKey: "CAMPAIGN",
-            vars: { title: c.title, body: c.body },
-            metadata: { type: "CAMPAIGN", isCampaign: true, campaignId: c.id, segmentId: c.segmentId, ...(c.imageUrl ? { imageUrl: c.imageUrl } : {}) },
+            url: screenToUrl(c.screen),
+            data: { isCampaign: true, campaignId: c.id, segmentId: c.segmentId, campaignTitle: c.title, campaignBody: c.body, ...(c.imageUrl ? { imageUrl: c.imageUrl } : {}) },
+            dedupeKey: `campaign:${c.id}:${userId}`,
           }).catch(() => null),
         ),
       );
-      delivered += results.filter(Boolean).length;
+      delivered += results.filter((r) => r && (r.status === "SENT" || r.status === "PENDING")).length;
       if (i % (CONCURRENCY * 10) === 0) {
         await prisma.notificationCampaign.update({ where: { id }, data: { deliveredCount: delivered } });
       }
@@ -553,7 +566,7 @@ export async function getOverview() {
   const ctrRow = await prisma.$queryRaw<{ n: number }[]>(Prisma.sql`
     SELECT COUNT(*)::int AS n FROM "UserNotification" n
     WHERE n."category" <> ${PREFS_SENTINEL_CATEGORY} AND n."createdAt" >= ${d30}
-      AND n."readAt" IS NOT NULL AND n."readAt" <= n."createdAt" + interval '24 hours'
+      AND COALESCE(n."readAt", n."openedAt") IS NOT NULL AND COALESCE(n."readAt", n."openedAt") <= n."createdAt" + interval '24 hours'
   `);
 
   const monthlyRows = await prisma.$queryRaw<{ m: Date; recipients: number; readers: number }[]>(Prisma.sql`

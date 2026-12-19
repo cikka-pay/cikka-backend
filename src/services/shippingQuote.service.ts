@@ -2,8 +2,10 @@ import { prisma } from "../config/prisma";
 import { shipwayService } from "./shipway.service";
 import { ensureSellerShipwayWarehouse } from "./shipwayWarehouse.service";
 import { DEFAULT_SETTLEMENT_CONFIG } from "./settlementCalculator.service";
+import { config } from "../config/env";
+import { CheckoutError } from "./checkoutGuard.service";
 
-/** Used only when a product has no weight on file (listing now requires the actual weight). */
+/** Non-production only: used when a product has no weight on file. Production fails with PRODUCT_WEIGHT_MISSING instead (flag 43). */
 const FALLBACK_UNIT_WEIGHT_GRAMS = 500;
 
 export interface ShipmentQuote {
@@ -31,6 +33,10 @@ export async function quoteSellerShipment(params: {
   });
   const grams = params.items.reduce((sum, it) => {
     const w = products.find((p) => p.id === it.productId)?.weightGrams;
+    if (!(w && w > 0) && config.isProduction) {
+      console.error(`[ShippingQuote][ALERT] product ${it.productId} has no weight; refusing to guess 500 g. Backfill weightGrams.`);
+      throw new CheckoutError("PRODUCT_WEIGHT_MISSING", "This item can't be shipped right now. Please try again later.");
+    }
     return sum + (w && w > 0 ? w : FALLBACK_UNIT_WEIGHT_GRAMS) * Math.max(1, it.qty);
   }, 0);
   const weightKg = Math.max(0.1, Math.round(grams / 10) / 100);

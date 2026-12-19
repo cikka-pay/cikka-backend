@@ -9,6 +9,7 @@ import {
   isGenericCarrierDisplayLabel,
   shipwayService,
 } from "../services/shipway.service";
+import { recordShippingVarianceAtPack } from "../services/shippingVariance.service";
 import { ensureOrderShipwayWarehouse, ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 import { walletService } from "../services/wallet.service";
 import { razorpayService } from "../services/razorpay.service";
@@ -22,8 +23,10 @@ import { canTransition, startDeliveryHold } from "../services/orderStatusMachine
 import { buildItemFlags, MAX_EXCHANGES_PER_ORDER } from "../services/returnEligibility.service";
 import { availableReturnQty } from "../services/returnMath";
 import { applySellerStrike } from "../services/sellerOrderOps.service";
+import { resolvePackAwb } from "../services/packBooking.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createUserNotificationSafely } from "../utils/userNotifications";
+import { notifyOrderMilestone } from "../services/notificationTriggers.service";
 
 export const listOrders = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -254,7 +257,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
 export const updateOrderStatus = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const sellerId = req.seller!.id;
-  const { status, trackingNumber, courier } = req.body;
+  const { status, courier } = req.body;
 
   const order = await prisma.order.findFirst({
     where: { id, sellerId },
@@ -313,11 +316,13 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     return;
   }
 
-  let assignedAwb = trackingNumber || order.trackingNumber;
+  // The AWB only ever comes from Shipway (booked below or already stored on the order); a client-sent trackingNumber is ignored.
+  let assignedAwb = order.trackingNumber;
   let assignedCourier = courier || order.courier;
   let assignedShipwayOrderId = order.shipwayOrderId;
   let assignedShipwayShipmentId = order.shipwayShipmentId;
   let assignedLabelUrl = order.shippingLabelUrl;
+  let bookedNowFromPincode: string | null = null;
 
   // When seller packs or dispatches the order, request REAL carrier allocation & label from Shipway
   if ((status === "PACKED" || status === "SHIPPED") && !assignedAwb) {
@@ -333,7 +338,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
 
     const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
-    const pushRes = await shipwayService.pushOrderData({
+    const outcome = await resolvePackAwb(assignedAwb, () => shipwayService.pushOrderData({
       order_id: order.orderNumber,
       customer_name: order.customerName,
       customer_email: toEmail,
@@ -353,20 +358,27 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
         product_code: it.product?.sku || "SKU",
         product_quantity: it.quantity,
       })),
-    });
+    }));
 
-    if (pushRes.status === "failed") {
+    if (!outcome.ok) {
+      if (outcome.code === "AWB_NOT_GENERATED") {
+        console.error(`[Pack][ALERT] Shipway returned success without an AWB for order #${order.orderNumber}; order left ${order.status}.`);
+        res.status(502).json({ error: outcome.message, code: "AWB_NOT_GENERATED", retryable: true });
+        return;
+      }
       res.status(400).json({
-        error: `Shipway Allocation Failed: ${pushRes.message || "Shipway could not create shipment. Please check courier integrations and wallet balance."}`,
+        error: `Shipway Allocation Failed: ${outcome.message || "Shipway could not create shipment. Please check courier integrations and wallet balance."}`,
       });
       return;
     }
 
-    assignedAwb = pushRes.awb_number || assignedAwb;
+    const pushRes = outcome.push as NonNullable<typeof outcome.push>;
+    assignedAwb = outcome.awb;
     assignedCourier = pushRes.carrier_name || assignedCourier || "Shipway Courier";
     assignedShipwayOrderId = pushRes.shipway_order_id || assignedShipwayOrderId;
     assignedShipwayShipmentId = pushRes.shipway_shipment_id || assignedShipwayShipmentId;
     assignedLabelUrl = pushRes.label_url || assignedLabelUrl;
+    bookedNowFromPincode = fromPincode || null;
   }
 
   const markDelivered = status === OrderStatus.DELIVERED && order.status !== OrderStatus.DELIVERED;
@@ -384,6 +396,11 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       shippingLabelUrl: assignedLabelUrl,
     },
   });
+
+  // Flag 42: re-check the shipping charge against the courier actually booked (never blocks Pack).
+  if (bookedNowFromPincode) {
+    await recordShippingVarianceAtPack(order, assignedCourier, bookedNowFromPincode);
+  }
 
   // Manual "Delivered" starts the T+7 payout hold, same as the courier's delivery event.
   if (deliveredAt) {
@@ -422,7 +439,10 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     };
     const statusKey = String(status).toUpperCase();
     const msg = statusLabelMap[statusKey];
-    if (msg) {
+    const engineKind = ({ SHIPPED: "SHIPPED", OUT_FOR_DELIVERY: "OFD", DELIVERED: "DELIVERED", CANCELLED: "CANCELLED" } as Record<string, any>)[statusKey];
+    if (engineKind) {
+      await notifyOrderMilestone({ userId: updatedOrder.userId, orderId: updatedOrder.id, orderNo: updatedOrder.orderNumber, kind: engineKind, product: productLabel });
+    } else if (msg) {
       await createUserNotificationSafely({
         userId: updatedOrder.userId,
         category: "orders",
@@ -458,7 +478,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
       metaWhatsAppService.sendShippingLabelDocument({
         sellerPhone,
         orderNumber: order.orderNumber,
-        awbNumber: assignedAwb,
+        awbNumber: assignedAwb as string,
         courierName: assignedCourier,
         labelUrl,
       }).catch((waErr: any) => {
@@ -518,7 +538,11 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         },
       },
       returns: {
-        select: { orderItemId: true, productId: true, quantity: true, status: true, isExchange: true, settledAt: true },
+        select: {
+          id: true, orderItemId: true, productId: true, quantity: true, status: true, isExchange: true, settledAt: true, reason: true, createdAt: true,
+          evidencePhotos: true, resolution: true, isDamageClaim: true, slaDueAt: true, replacementOrderId: true,
+          replacementOrder: { select: { id: true, orderNumber: true, status: true } },
+        },
       },
       seller: {
         select: {
@@ -593,6 +617,12 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
     return {
       id: o.orderNumber || o.id,
       internalId: o.id,
+      isReplacement: !!(o as any).isReplacement,
+      damageClaims: (o.returns || []).filter((r: any) => r.isDamageClaim).map((r: any) => ({
+        returnId: r.id, status: r.status, resolution: r.resolution, evidencePhotos: r.evidencePhotos, slaDueAt: r.slaDueAt,
+        replacementOrderId: r.replacementOrderId, replacementOrderNumber: r.replacementOrder?.orderNumber ?? null, replacementStatus: r.replacementOrder?.status ?? null,
+      })),
+      parentOrderId: (o as any).parentOrderId ?? null,
       title: firstItem?.product?.name || "Cikka Mall Curated Order",
       brand: firstItem?.product?.brandName || o.seller?.businessName || "Cikka Mall",
       variant: firstItem?.variantId || "Standard",
@@ -629,6 +659,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
         returnableQty,
         hasActiveReturn: openReturn,
         canReturn: flags.canReturn,
+        canReportDamage: flags.canReportDamage,
         canExchange: flags.canExchange,
         returnWindowEnded: flags.returnWindowEnded,
         returnWindowEndsAt: flags.returnWindowEndsAt,
@@ -639,6 +670,7 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
       })),
       canCancel: (isPending || isPacked) && !o.rewardLockedAt,
       canReturn: itemFlags.some((x) => x.flags.canReturn),
+      canReportDamage: itemFlags.some((x) => x.flags.canReportDamage),
       canExchange: itemFlags.some((x) => x.flags.canExchange),
       returnWindowEnded: itemFlags.length > 0 && itemFlags.every((x) => x.flags.returnWindowEnded) && (isDelivered || o.status === OrderStatus.RETURNED),
       returnWindowEndsAt: itemFlags.map((x) => x.flags.returnWindowEndsAt).filter(Boolean).sort().pop() ?? null,
@@ -700,6 +732,9 @@ export async function cancelOrderBySeller(
   | { ok: true; order: any; strikes: number }
   | { ok: false; httpStatus: number; code: string; error: string }
 > {
+  if (order.isReplacement) {
+    return { ok: false, httpStatus: 400, code: "REPLACEMENT_NOT_CANCELLABLE", error: "A free replacement for a damage claim can't be cancelled. Dispatch it, or contact Cikka support." };
+  }
   if (!CANCELLABLE_STATUSES.includes(order.status)) {
     return { ok: false, httpStatus: 400, code: "ORDER_ALREADY_DISPATCHED", error: `An order that is ${order.status} can't be cancelled.` };
   }
@@ -728,17 +763,7 @@ export async function cancelOrderBySeller(
   }
 
   if (order.userId) {
-    await createUserNotificationSafely({
-      userId: order.userId,
-      category: "orders",
-      templateKey: "ORDER_CANCELLED_BY_SELLER",
-      vars: { orderNumber: order.orderNumber },
-      title: "Order cancelled by seller",
-      body: `Order #${order.orderNumber} was cancelled by the seller. Your full refund is on its way.`,
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "View Orders",
-    }).catch(() => null);
+    await notifyOrderMilestone({ userId: order.userId, orderId: order.id, orderNo: order.orderNumber, kind: "CANCELLED" });
   }
 
   const strikes = await applySellerStrike(order.sellerId, order.orderNumber, "Seller cancelled a paid order");
@@ -768,6 +793,11 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
 
   if (!order) {
     res.status(404).json({ success: false, error: "Order not found" });
+    return;
+  }
+
+  if (order.isReplacement) {
+    res.status(400).json({ success: false, code: "REPLACEMENT_NOT_CANCELLABLE", error: "A free replacement can't be cancelled. Contact support if you no longer need it." });
     return;
   }
 
@@ -858,24 +888,7 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
       })
       .catch(() => {});
 
-    const refundSummary = [
-      result.pointsRestored > 0 ? `${result.pointsRestored.toLocaleString("en-IN")} CI Points are back in your Rewards Wallet.` : "",
-      result.cashbackRestored > 0 ? `₹${result.cashbackRestored} cashback is back in your Rewards Wallet.` : "",
-      result.cashRefunded > 0 ? `₹${result.cashRefunded} will reach your original payment method in 2 to 4 business days.` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    await createUserNotificationSafely({
-      userId,
-      category: "orders",
-      templateKey: "ORDER_CANCELLED_BY_BUYER",
-      vars: { orderNumber: order.orderNumber, refundSummary },
-      title: "Order cancelled",
-      body: [`Order #${order.orderNumber} is cancelled.`, refundSummary].filter(Boolean).join(" "),
-      screen: "orders",
-      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
-      actionLabel: "View Orders",
-    }).catch(() => null);
+    await notifyOrderMilestone({ userId, orderId: order.id, orderNo: order.orderNumber, kind: "CANCELLED" });
   }
 
   const updated = await prisma.order.findUnique({ where: { id: order.id } });

@@ -215,8 +215,9 @@ model SellerOnboarding {
   signatoryName            String?
   signatoryTitle           String? // Director | Owner | Authorized Signatory | Managing Partner
   signatoryPersonalPan     String?
-  signatoryAadhaar         String?
-  signatoryAadhaarVerified Boolean @default(false)
+  signatoryDob             DateTime? @db.Date // Signatory date of birth (>= 18y), collected next to PAN
+  signatoryAadhaar         String? // DEPRECATED: Aadhaar no longer collected
+  signatoryAadhaarVerified Boolean @default(false) // DEPRECATED: Aadhaar no longer collected
   signatoryMobile          String?
   signatoryEmail           String?
 
@@ -428,6 +429,19 @@ model Order {
   isPointsRedemption   Boolean   @default(false)
   /// Exchanges used on this order (hard cap 2, enforced atomically in createExchange).
   exchangeCount        Int       @default(0)
+  /// Free replacement dispatched for a damage claim: total 0, no payment, no payout, no rewards, not seller revenue.
+  isReplacement        Boolean   @default(false)
+  parentOrderId        String?
+  parentOrder          Order?    @relation("OrderReplacements", fields: [parentOrderId], references: [id])
+  replacementOrders    Order[]   @relation("OrderReplacements")
+  replacementForReturn Return?   @relation("ReplacementOrder")
+
+  /// Card that paid this order (set server-side from the Razorpay payment; null for UPI / netbanking / unknown).
+  /// Used only for Primary Card scoring. payCardSource: RAZORPAY | SAVED_CARD.
+  payCardLast4   String?
+  payCardNetwork String?
+  payCardBank    String?
+  payCardSource  String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -441,6 +455,8 @@ model Order {
   @@index([sellerId, createdAt])
   @@index([sellerId, status])
   @@index([userId, status, createdAt])
+  @@index([userId, payCardLast4, createdAt])
+  @@index([parentOrderId])
   @@map("orders")
 }
 
@@ -605,12 +621,22 @@ model Return {
   deltaRefundId     String?
   exchangeRoutedAt  DateTime?
 
+  // Damaged / defective claim (4h promise): 1-2 photos, buyer picks free replacement or full refund.
+  evidencePhotos    String[]  @default([])
+  resolution        String? // 'REPLACEMENT' | 'REFUND'
+  isDamageClaim     Boolean   @default(false)
+  /// Seller/ops decision deadline. Damage claims: createdAt + 4h. Null = legacy 24h/48h SLA.
+  slaDueAt          DateTime?
+  replacementOrderId String?  @unique
+  replacementOrder  Order?    @relation("ReplacementOrder", fields: [replacementOrderId], references: [id])
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([orderId])
   @@index([productId])
   @@index([orderId, productId, status])
+  @@index([isDamageClaim, status, slaDueAt])
   @@map("returns")
 }
 
@@ -683,9 +709,9 @@ model User {
   alternatePhone           String?   @unique
   alternatePhoneVerifiedAt DateTime?
   /// Encrypted at rest (field encryption extension). Never returned unmasked.
-  aadhaarNumber            String?
+  aadhaarNumber            String? // DEPRECATED: Aadhaar no longer collected
   /// HMAC of the normalized Aadhaar — blocks the same Aadhaar on two accounts.
-  aadhaarHash              String?   @unique
+  aadhaarHash              String?   @unique // DEPRECATED: Aadhaar no longer collected
   /// Set when every required profile item is filled in.
   profileCompletedAt       DateTime?
   /// One-time reward boost on the next Cikka Pay / Cikka Mall earn (granted on profile completion).
@@ -759,7 +785,8 @@ model UserSavedCard {
 
   bankName       String // HDFC Bank, ICICI Bank, SBI, etc.
   cardNetwork    String // Visa, Mastercard, RuPay, Amex
-  cardType       String  @default("credit") // credit | debit
+  cardType       String  @default("credit") // credit | debit | prepaid | unknown (from the Razorpay card entity)
+  savedFor       String  @default("PAY") // PAY (Cikka Pay credit cards; also usable in Mall) | MALL (Mall checkout 1-tap only)
   last4          String // e.g. "4821"
   cardholderName String?
   expiryMonth    String? // "05"
@@ -1023,6 +1050,7 @@ model CinVerificationRecord {
 // AADHAAR VERIFICATION RECORD — InstantPay Aadhaar Demographic Ledger
 // ============================================================
 
+// DEPRECATED: Aadhaar no longer collected (table kept; no code writes to it)
 model AadhaarVerificationRecord {
   id                String  @id @default(uuid())
   sellerId          String?
@@ -1395,8 +1423,17 @@ model UserNotification {
   read      Boolean   @default(false)
   readAt    DateTime?
   createdAt DateTime  @default(now())
+  /// Notification engine tier: P0 transactional | P1 due-date/Golden Hour | P2 bridge | P3 retention
+  priority  String?
+  /// cikka:// deep link
+  url       String?
+  /// Set by POST /api/user-notifications/:id/opened (first tap wins)
+  openedAt  DateTime?
+  /// True once an unopened P2/P3 promo was counted by the fatigue sweep
+  ignoreCounted Boolean @default(false)
 
   @@index([userId, read, createdAt])
+  @@index([userId, priority, createdAt])
   @@map("UserNotification")
 }
 
@@ -1935,4 +1972,142 @@ model ProductInterestEvent {
   @@index([userId, createdAt])
   @@index([userId, type, category, createdAt])
   @@map("product_interest_events")
+}
+
+// ============================================================
+// CARD BILL CACHE — last fetched Setu bill per (user, card) + fetch ladder / streak state.
+// cardKey = `${billerId}:${last4}`. Amounts are rupees Decimal(12,2).
+// ============================================================
+model CardBillCache {
+  id              String    @id @default(uuid())
+  userId          String
+  cardKey         String
+  cardId          String?
+  billerId        String
+  last4           String
+  billAmount      Decimal   @default(0) @db.Decimal(12, 2)
+  minDue          Decimal   @default(0) @db.Decimal(12, 2)
+  dueDate         DateTime?
+  billDate        DateTime?
+  billNumber      String?
+  customerName    String?
+  lastFetchedAt   DateTime?
+  fetchCount      Int       @default(0)
+  nextFetchAt     DateTime?
+  lastPaidAt      DateTime?
+  lastPaidTxnId   String?
+  streakCount     Int       @default(0)
+  lastStreakMonth String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@unique([userId, cardKey])
+  @@index([userId, billerId])
+  @@map("card_bill_cache")
+}
+
+/// One row per fetch request outcome; feeds the global Fetches:Payments (5:1) monitor.
+model BillFetchLog {
+  id        String   @id @default(uuid())
+  userId    String
+  cardKey   String
+  reason    String // ADD_CARD | MANUAL | BACKGROUND
+  outcome   String // SETU_CALL | CACHE_HIT | REFUSED | FAILED
+  createdAt DateTime @default(now())
+
+  @@index([createdAt, outcome])
+  @@index([userId, cardKey, createdAt])
+  @@map("bill_fetch_logs")
+}
+
+/// Razorpay IIN (BIN) lookup cache. Card Art only. Holds the 6-8 digit IIN, never a full PAN.
+model CardIinCache {
+  iin          String   @id
+  network      String   @default("UNKNOWN")
+  type         String   @default("unknown")
+  subType      String   @default("unknown")
+  issuerCode   String?
+  issuerName   String?
+  international Boolean  @default(false)
+  raw          Json?
+  fetchedAt    DateTime @default(now())
+  notFound     Boolean  @default(false)
+
+  @@map("card_iin_cache")
+}
+
+/// Crowd-sourced card-art picks per IIN.
+model CardVariantChoice {
+  iin   String
+  artId String
+  count Int    @default(0)
+
+  @@id([iin, artId])
+  @@map("card_variant_choices")
+}
+
+/// One pick per (user, iin) so a single user cannot inflate counts.
+model CardVariantChoiceUser {
+  userId    String
+  iin       String
+  artId     String
+  updatedAt DateTime @default(now())
+
+  @@id([userId, iin])
+  @@map("card_variant_choice_users")
+}
+
+/// Rs 1 card-verification charge: one row per captured payment so a failed refund is retried by a cron, never lost.
+model TokenizeRefund {
+  paymentId     String    @id
+  userId        String
+  status        String    @default("PENDING") // PENDING | REFUNDED | FAILED
+  attempts      Int       @default(0)
+  lastError     String?
+  refundId      String?
+  nextAttemptAt DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@map("tokenize_refunds")
+}
+
+/// Notification engine: one row per notification to be (or already) delivered. See NOTIFICATION_ENGINE.md.
+model ScheduledNotification {
+  id             String    @id @default(uuid())
+  userId         String
+  type           String
+  priority       String // P0 | P1 | P2 | P3
+  title          String
+  body           String
+  url            String?
+  data           Json?
+  sendAt         DateTime
+  /// PENDING | PROCESSING | SENT | CANCELLED | SKIPPED
+  status         String    @default("PENDING")
+  cancelKey      String?
+  dedupeKey      String    @unique
+  channels       Json? // ["push","inapp"]
+  attempts       Int       @default(0)
+  skipReason     String?
+  notificationId String?
+  createdAt      DateTime  @default(now())
+  sentAt         DateTime?
+
+  @@index([status, sendAt])
+  @@index([cancelKey, status])
+  @@index([userId, priority, status, sentAt])
+  @@map("ScheduledNotification")
+}
+
+/// Per-user notification state: app-open tracking + promo fatigue throttle.
+model NotificationUserState {
+  userId                   String    @id
+  lastAppOpenAt            DateTime?
+  consecutiveIgnoredPromos Int       @default(0)
+  throttledSince           DateTime?
+  updatedAt                DateTime  @updatedAt
+
+  @@map("NotificationUserState")
 }

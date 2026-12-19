@@ -38,11 +38,11 @@ export async function verifyPanService(dto: VerifyPanDTO) {
   const formattedPan = pan.toUpperCase().trim();
 
   // 1. Explicit dev bypass PAN (AAAAA1111A) — zero InstantPay API calls
-  if (formattedPan === "AAAAA1111A") {
+  if (!config.isProduction && formattedPan === "AAAAA1111A") {
     console.log("==================================================");
     console.log(`🔍 [InstantPay PAN Bypass Active]`);
     console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App Dev Bypass"}`);
-    console.log(`PAN: ${formattedPan} -> ZERO HTTP requests to InstantPay API`);
+    console.log(`PAN: ${maskPan(formattedPan)} -> ZERO HTTP requests to InstantPay API`);
     console.log("==================================================");
     return {
       verificationId: `v_pan_dev_${Date.now()}`,
@@ -65,7 +65,7 @@ export async function verifyPanService(dto: VerifyPanDTO) {
 
   console.log("==================================================");
   console.log(`🔍 [InstantPay PAN V1 Verification Result]`);
-  console.log(`PAN: ${formattedPan}`);
+  console.log(`PAN: ${maskPan(formattedPan)}`);
   console.log(`Valid: ${result.valid}`);
   console.log(`Registered Name: ${result.registeredName || "N/A"}`);
   console.log(`Category: ${result.category || "INDIVIDUAL"}`);
@@ -225,78 +225,6 @@ export async function verifyCinService(dto: VerifyCinDTO) {
   };
 }
 
-export interface VerifyAadhaarDTO {
-  aadhaarNumber: string;
-  name?: string;
-  sellerId?: string;
-  userId?: string;
-  externalRef?: string;
-  latitude?: string;
-  longitude?: string;
-}
-
-export async function verifyAadhaarService(dto: VerifyAadhaarDTO) {
-  const { aadhaarNumber, name, sellerId, userId, externalRef, latitude, longitude } = dto;
-
-  if (!aadhaarNumber) {
-    throw new Error(INSTANTPAY_ERRORS.AADHAAR_REQUIRED);
-  }
-
-  const formattedAadhaar = aadhaarNumber.trim();
-  const aadhaarRegex = /^[2-9]{1}[0-9]{11}$/;
-
-  if (!aadhaarRegex.test(formattedAadhaar)) {
-    throw new Error(INSTANTPAY_ERRORS.INVALID_AADHAAR_FORMAT);
-  }
-
-  // Call InstantPay external Aadhaar verification service
-  const result = await instantpayClient.verifyAadhaar({
-    aadhaarNumber: formattedAadhaar,
-    name,
-    externalRef,
-    latitude,
-    longitude,
-  });
-
-  // Store verification record in Prisma DB for audit trail
-  let dbRecord = null;
-  try {
-    if (prisma.aadhaarVerificationRecord) {
-      dbRecord = await prisma.aadhaarVerificationRecord.create({
-        data: {
-          sellerId: sellerId || null,
-          userId: userId || null,
-          aadhaarNumber: formattedAadhaar.replace(/(\d{4})\d{4}(\d{4})/, "$1XXXX$2"),
-          aadhaarHolderName: result.aadhaarHolderName || name || null,
-          state: result.state || null,
-          ageBand: result.ageBand || null,
-          gender: result.gender || null,
-          maskedMobile: result.maskedMobile || null,
-          status: result.status || (result.valid ? "VALID" : "INVALID"),
-          valid: result.valid,
-          rawResponse: result.rawResponse || null,
-        },
-      });
-    }
-  } catch (err: any) {
-    console.warn(`[InstantPay Service Warning] DB Aadhaar logging skipped: ${err.message}`);
-  }
-
-  return {
-    verificationId: dbRecord?.id || `v_aadhaar_${Date.now()}`,
-    valid: result.valid,
-    aadhaarNumber: result.aadhaarNumber,
-    aadhaarHolderName: result.aadhaarHolderName || name || null,
-    state: result.state || null,
-    ageBand: result.ageBand || null,
-    gender: result.gender || null,
-    maskedMobile: result.maskedMobile || null,
-    status: result.status || (result.valid ? "VALID" : "INVALID"),
-    error: result.error,
-    rawResponse: result.rawResponse,
-  };
-}
-
 export interface VerifyVpaDTO {
   vpa: string;
   name?: string;
@@ -452,4 +380,8 @@ export async function verifyBankAccountService(dto: VerifyBankAccountDTO) {
     isPennyDrop: true,
     status: result.status || "VALID",
   };
+}
+
+function maskPan(p: string): string {
+  return p.length >= 4 ? `${p.slice(0, 2)}******${p.slice(-2)}` : "****";
 }

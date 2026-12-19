@@ -141,3 +141,25 @@ One engine (`referral.service.ts`), one table (`ReferralReward`), one cron. Pure
 - Cikka Mall: a checkout may span several orders (`order_X`, `order_X-2`). They are judged together: VOID only when every order is cancelled / RTO / fully returned (a partial return counts only if every unit was returned); WAIT while any remaining order is undelivered, has an open return request, or is inside its return window (longest window wins); RELEASE when all remaining orders are delivered and past the window. Exchange-only and non-returnable items have a 0-day window (release at delivery). Return windows use the one app parser (`parseReturnPolicy`).
 - A hold voided before release lets the friend qualify again; a released reward that is reversed stays dead.
 - No AWAITING_PROFILE state: the reward is created only once the friend's profile is complete; the sweep and profile-completion hook find a qualifying payment made earlier.
+
+## C-Cart seller payout flow
+
+The buyer pays only the Rs11.79 platform fee via Razorpay. The product is paid with CI Points (6 CI Points = Rs1).
+The seller payout, Shipway cost and Razorpay fees are funded from Cikka's own Razorpay balance, never from the Rs11.79.
+
+1. Redemption: points burned, Order + Settlement created. With `CCART_PAYOUT_MODE=DIRECT_TRANSFER` a direct
+   `POST /v1/transfers` (not tied to the customer payment) is sent to the seller's linked account, on hold with no date,
+   idempotent via `notes.referenceKey = ccart:<orderNumber>`. Default `MANUAL` records `PENDING_TRANSFER` and logs an alert.
+2. `settlement.transferStatus` is honest: `ON_HOLD` (transfer held), `SETTLED` (transfer, no hold), `PENDING_TRANSFER`
+   (not attempted / manual), `FAILED` (error in `ledgerBreakdown.payout.lastError`). The Mall path never says `SETTLED` without a transfer id.
+3. Retry cron (`ccart-payout.cron.ts`, every 10 min) retries `PENDING_TRANSFER`/`FAILED` rows without `razorpayTransferId`
+   with exponential backoff, max attempts, then alerts (log + seller notification). Existing transfers are looked up by reference key first.
+4. Delivery: `startDeliveryHold` sets hold to delivery + T+N on the Razorpay transfer; `processDueT7Settlements` releases it.
+   A row paid by retry after its hold date has elapsed is created un-held (`SETTLED`/`PAID`).
+5. Cost ledger: `ledgerBreakdown.costLedger` per redemption (sellerPayout, shippingCostEstimate, razorpayFee/Tax of the
+   Rs11.79 payment, estimated route fee, customerFeePaid, couponOutflow = points/6, netCostToCikka, netCostExGst).
+   Admin report: `GET /api/admin/ccart/cost-report?from=&to=`.
+
+Env: `CCART_PAYOUT_MODE` (MANUAL | DIRECT_TRANSFER, default MANUAL), `CCART_PAYOUT_MAX_ATTEMPTS` (6),
+`CCART_PAYOUT_BACKOFF_MINUTES` (15), `CCART_ROUTE_FEE_PERCENT` (0.25, estimate only).
+Razorpay must have Route direct transfers enabled and a funded balance.

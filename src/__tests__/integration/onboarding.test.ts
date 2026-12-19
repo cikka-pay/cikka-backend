@@ -3,8 +3,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { cleanTestData, createTestSeller } from "../helpers";
+import { dbAvailable } from "../dbAvailable";
 
-describe("Onboarding Integration Tests", () => {
+describe.skipIf(!dbAvailable)("Onboarding Integration Tests", () => {
   const phone = "+919000000123";
   let token = "";
 
@@ -87,29 +88,9 @@ describe("Onboarding Integration Tests", () => {
     });
   });
 
-  describe("Aadhaar eKYC & Step 3", () => {
+  describe("Step 3", () => {
     beforeEach(async () => {
       await request(app).patch("/api/onboarding/step/1").set("Authorization", `Bearer ${token}`).send({ businessName: "Test Shop" });
-    });
-
-    it("Should send Aadhaar OTP", async () => {
-      const res = await request(app)
-        .post("/api/onboarding/kyb/send-aadhaar-otp")
-        .set("Authorization", `Bearer ${token}`)
-        .send({ aadhaar: "123456789012", mobile: "9999999999" });
-      
-      expect(res.status).toBe(200);
-      expect(res.body.referenceId).toBeDefined();
-    });
-
-    it("Should verify Aadhaar OTP with bypass code", async () => {
-      const res = await request(app)
-        .post("/api/onboarding/kyb/verify-aadhaar-otp")
-        .set("Authorization", `Bearer ${token}`)
-        .send({ referenceId: "STUB", otp: "111111" });
-      
-      expect(res.status).toBe(200);
-      expect(res.body.valid).toBe(true);
     });
 
     it("Should save Step 3 data", async () => {
@@ -120,7 +101,7 @@ describe("Onboarding Integration Tests", () => {
           signatoryName: "John Doe",
           signatoryTitle: "Director",
           signatoryPersonalPan: "ABCDE1234F",
-          signatoryAadhaar: "123456789012",
+          signatoryDob: "1990-05-15",
           signatoryMobile: "9999999999",
           signatoryEmail: "john@test.com",
         });
