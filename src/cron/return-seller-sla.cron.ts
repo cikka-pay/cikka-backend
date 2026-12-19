@@ -120,6 +120,8 @@ export async function checkReturnSellerSla(now = new Date()) {
           await createUserNotificationSafely({
             userId: ret.order.userId,
             category: "orders",
+            templateKey: "RETURN_ESCALATED",
+            vars: { orderNumber: ret.order.orderNumber, hours: RETURN_ESCALATION_HOURS },
             title: `Your return is with support · #${ret.order.orderNumber}`,
             body: `The seller hasn't responded to your return request within ${escHrs} hours, so we escalated it to Cikka support. We'll update you soon.`,
             screen: "orders",

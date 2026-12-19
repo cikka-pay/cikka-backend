@@ -330,6 +330,12 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
       await createUserNotificationSafely({
         userId: updatedReturn.order.userId,
         category: "orders",
+        templateKey: `RETURN_${String(status).toUpperCase()}`,
+        vars: {
+          orderNumber: updatedReturn.order.orderNumber,
+          product: updatedReturn.product?.name || "your item",
+          amount: Number(updatedReturn.refundAmount).toLocaleString("en-IN"),
+        },
         title: msg.title,
         body: msg.body,
         screen: "orders",
@@ -609,6 +615,8 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
   await createUserNotificationSafely({
     userId: authUserId,
     category: "orders",
+    templateKey: "RETURN_REQUESTED",
+    vars: { orderNumber: order.orderNumber, product: ret.product?.name || "your item", hours: SELLER_RETURN_SLA_HOURS },
     title: `Return Requested · #${order.orderNumber}`,
     body: `We received your return request for ${ret.product?.name || "your item"}. The seller will respond within ${SELLER_RETURN_SLA_HOURS} hours.`,
     screen: "orders",
@@ -1227,6 +1235,8 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     await createUserNotificationSafely({
       userId: order.userId,
       category: "orders",
+      templateKey: "EXCHANGE_CONFIRMED",
+      vars: { orderNumber: order.orderNumber, newProduct: newProduct.name },
       title: `Exchange Confirmed · #${order.orderNumber}`,
       body: `Your exchange to ${newProduct.name} is approved and scheduled.`,
       screen: "orders",

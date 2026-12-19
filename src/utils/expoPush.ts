@@ -1,5 +1,6 @@
 import { prisma } from "../config/prisma";
 import type { LiveUserNotificationPayload } from "./notificationBus";
+import { getNotificationSettings, isInQuietHours } from "../services/notificationSettings.service";
 
 const EXPO_PUSH_ENDPOINT = "https://exp.host/--/api/v2/push/send";
 
@@ -31,6 +32,14 @@ export async function dispatchExpoPushForNotification(
   if (!userId) return;
 
   try {
+    // Admin settings (cikka-notification): global push switch + quiet hours. In-app notifications are unaffected.
+    const settings = await getNotificationSettings();
+    if (!settings.pushEnabled) return;
+    // Quiet hours only hold back promotional pushes — payment / order / bill alerts must still get through.
+    const m = (notification.metadata || {}) as Record<string, unknown>;
+    const promo = m.isCampaign === true || m.priority === "P2" || m.priority === "P3" || notification.category === "deals";
+    if (promo && isInQuietHours(settings)) return;
+
     const rows = await prisma.userPushToken.findMany({
       where: { userId },
       select: { token: true },

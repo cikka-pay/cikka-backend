@@ -10,6 +10,8 @@
  */
 import { prisma } from "../config/prisma";
 import { emitUserNotification } from "../utils/notificationBus";
+import { getNotificationSettings } from "./notificationSettings.service";
+import { resolveTemplate } from "./notificationTemplates.service";
 import { dispatchExpoPushForNotification } from "../utils/expoPush";
 import {
   applyQuietHours, evaluateCaps, FATIGUE_THRESHOLD, PROMO_IGNORED_AFTER_MS, WEEK_MS,
@@ -142,6 +144,17 @@ async function processRow(id: string, now: Date): Promise<NotifyResult> {
     const category = categoryForType(row.type, priority);
     if (!(await prefsAllow(row.userId, category, priority))) return await skip(id, "USER_PREFS");
 
+    // Admin dashboard controls (cikka-notification): category kill-switch + template override / disable.
+    const adminSettings = await getNotificationSettings();
+    if ((adminSettings.categories as Record<string, boolean>)[category] === false) return await skip(id, "ADMIN_CATEGORY_OFF");
+    const rowData = (row.data && typeof row.data === "object" ? row.data : {}) as Record<string, unknown>;
+    const tplVars: Record<string, string | number> = {};
+    for (const [k, val] of Object.entries(rowData)) if (typeof val === "string" || typeof val === "number") tplVars[k] = val;
+    const tpl = await resolveTemplate(row.type, tplVars);
+    if (tpl.disabled) return await skip(id, "ADMIN_TEMPLATE_OFF");
+    const finalTitle = tpl.title ?? row.title;
+    const finalBody = tpl.body ?? row.body;
+
     if (priority === "P2" || priority === "P3") {
       const since = new Date(now.getTime() - WEEK_MS);
       const [sameTier, promos, state] = await Promise.all([
@@ -158,15 +171,15 @@ async function processRow(id: string, now: Date): Promise<NotifyResult> {
     const target = legacyTargetFromUrl(row.url ?? undefined);
     const extra = (row.data && typeof row.data === "object" ? row.data : {}) as Record<string, unknown>;
     const metadata = {
-      ...extra, type: row.type, priority, url: row.url ?? undefined,
+      ...extra, type: row.type, templateKey: row.type, priority, url: row.url ?? undefined,
       screen: target.screen, ...(target.params ? { params: target.params } : {}),
       ...(pushOnly ? { pushOnly: true } : {}), scheduledId: row.id,
     };
     const created = await prisma.userNotification.create({
-      data: { userId: row.userId, category, title: row.title, body: row.body, priority, url: row.url, metadata: metadata as any },
+      data: { userId: row.userId, category, title: finalTitle, body: finalBody, priority, url: row.url, metadata: metadata as any },
     });
     const payload = {
-      id: created.id, category, type: row.type, title: row.title, desc: row.body, time: "Just now", read: false,
+      id: created.id, category, type: row.type, title: finalTitle, desc: finalBody, time: "Just now", read: false,
       metadata: metadata as Record<string, unknown>, created_at: created.createdAt.toISOString(), createdAt: created.createdAt.toISOString(),
       url: row.url ?? null, priority,
     };

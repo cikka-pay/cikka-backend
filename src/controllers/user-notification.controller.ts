@@ -144,7 +144,7 @@ export const markUserNotificationAsRead = asyncHandler(async (req: Request, res:
 
   const updated = await prisma.userNotification.update({
     where: { id },
-    data: { read: true },
+    data: { read: true, readAt: new Date() },
   });
 
   res.status(200).json({
@@ -162,7 +162,7 @@ export const markAllUserNotificationsAsRead = asyncHandler(async (req: Request, 
 
   const result = await prisma.userNotification.updateMany({
     where: { userId, read: false, category: { not: PREFS_SENTINEL_CATEGORY } },
-    data: { read: true },
+    data: { read: true, readAt: new Date() },
   });
 
   res.status(200).json({
@@ -287,6 +287,8 @@ export const syncCardDueRemindersHandler = asyncHandler(
       const created = await createUserNotificationSafely({
         userId,
         category: "bills",
+        templateKey: "BILL_DUE",
+        vars: { cardLabel: title, amount: formattedAmount, duePhrase, dueSuffix },
         title,
         body: `${formattedAmount} ${duePhrase}${dueSuffix}. Tap to settle on time.`,
         screen: "pay" as NotificationTargetScreen,

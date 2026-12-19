@@ -6,7 +6,7 @@
 import { prisma } from "../config/prisma";
 import { notify, cancelByKey } from "./notificationEngine.service";
 import {
-  computeDueSchedule, copy, DUE_TITLES, dueReminderCopy, fmtRupees, goldenHourEndCopy, goldenHourStartCopy,
+  computeDueSchedule, copy, DUE_TITLES, dueReminderCopy, fmtDay, fmtMultiplier, fmtRupees, goldenHourEndCopy, goldenHourStartCopy,
   goldenHourStartAt, GOLDEN_END_AFTER_MS, istDayKey, istParts, links, STAGE_TYPE,
 } from "./notificationRules";
 
@@ -46,7 +46,7 @@ export async function scheduleBillNotifications(userId: string, now = new Date()
         await notify({
           userId, type: STAGE_TYPE[s.stage], priority: "P1", title: DUE_TITLES[s.stage],
           body: dueReminderCopy(s.stage, { bank, amount, dueDate: row.dueDate }), url: links.bill(row.cardKey),
-          data: { cardKey: row.cardKey, billId: row.id, stage: s.stage, dueDate: dueDay },
+          data: { cardKey: row.cardKey, billId: row.id, stage: s.stage, dueDate: dueDay, bank, amount: fmtRupees(amount), dueDay: fmtDay(row.dueDate) },
           sendAt: s.sendAt, cancelKey, dedupeKey: `due:${row.cardKey}:${dueDay}:${s.stage}`, reschedule: true,
         }, now);
         n++;
@@ -57,7 +57,7 @@ export async function scheduleBillNotifications(userId: string, now = new Date()
         const entry = new Date(row.dueDate.getTime() - 6 * DAY);
         const startAt = goldenHourStartAt(new Date(Math.max(entry.getTime(), now.getTime())));
         const base = { userId, priority: "P1" as const, url: links.billGolden(row.cardKey), cancelKey, reschedule: true,
-          data: { cardKey: row.cardKey, billId: row.id, multiplier: mult, dueDate: dueDay } };
+          data: { cardKey: row.cardKey, billId: row.id, multiplier: fmtMultiplier(mult), dueDate: dueDay, bank, amount: fmtRupees(amount) } };
         await notify({ ...base, type: "GOLDEN_HOUR_START", title: "Golden Hour is LIVE", body: goldenHourStartCopy({ bank, amount, multiplier: mult }),
           sendAt: startAt, dedupeKey: `golden:${row.cardKey}:${dueDay}:start` }, now);
         await notify({ ...base, type: "GOLDEN_HOUR_END", title: "Golden Hour ending soon", body: goldenHourEndCopy({ bank, amount, multiplier: mult }),
@@ -86,7 +86,9 @@ export async function notifyBillPaid(p: { userId: string; txnId: string; amount:
     await notify({
       userId: p.userId, type: "BILL_PAID", priority: "P0", title: "Payment successful",
       body: copy.billPaid({ amount: p.amount, biller: p.biller, cashback: p.cashback, points: p.points }),
-      url: links.walletRewards(), data: { txnId: p.txnId, amount: p.amount }, dedupeKey: `billpaid:${p.txnId}`,
+      url: links.walletRewards(), dedupeKey: `billpaid:${p.txnId}`,
+      data: { txnId: p.txnId, amount: fmtRupees(p.amount), biller: p.biller,
+        rewardsLine: copy.billPaid({ amount: p.amount, biller: p.biller, cashback: p.cashback, points: p.points }).slice(`✅ Paid ₹${fmtRupees(p.amount)} to ${p.biller}!`.length) },
     });
     await notify({
       userId: p.userId, type: "BRIDGE_PAY_TO_MALL", priority: "P2", title: "Rewards Wallet boosted", body: copy.bridge(),
@@ -99,6 +101,7 @@ export const notifyMallOrderPlaced = (p: { userId: string; razorpayOrderId: stri
   safe("notifyMallOrderPlaced", () => notify({
     userId: p.userId, type: "ORDER_PLACED", priority: "P0", title: "Order placed",
     body: copy.mallOrder({ orderNo: p.orderNo, cashback: p.cashback, points: p.points }), url: links.walletRewards(),
+    data: { orderNumber: p.orderNo, rewardsLine: copy.mallOrder({ orderNo: p.orderNo, cashback: p.cashback, points: p.points }).slice(`🛍️ Order #${p.orderNo} placed! `.length) },
     dedupeKey: `order-placed:${p.razorpayOrderId}`,
   }));
 
@@ -106,6 +109,7 @@ export const notifyCcartOrder = (p: { userId: string; orderId: string; orderNo: 
   safe("notifyCcartOrder", () => notify({
     userId: p.userId, type: "ORDER_CCART_CONFIRMED", priority: "P0", title: "Order confirmed",
     body: copy.ccartOrder(p.orderNo, p.points), url: links.order(p.orderId), dedupeKey: `order-ccart:${p.orderId}`,
+    data: { orderNumber: p.orderNo, points: fmtRupees(p.points) },
   }));
 
 export const notifyProfileBonus = (userId: string) =>
@@ -119,12 +123,14 @@ export const notifyReferral = (p: { userId: string; kind: "held" | "unlocked" | 
     userId: p.userId, type: `WALLET_REFERRAL_${p.kind.toUpperCase()}`, priority: "P0", title: "Referral update",
     body: p.kind === "held" ? copy.referralHeld(p.friend || "Your friend", p.points) : p.kind === "unlocked" ? copy.referralUnlocked(p.points) : copy.referralReversed(p.points),
     url: links.walletRewards(), dedupeKey: `referral:${p.kind}:${p.refId}`,
+    data: { friend: p.friend || "Your friend", points: fmtRupees(p.points) },
   }));
 
 export const notifyVoucherRedeemed = (p: { userId: string; voucherId: string; value: number; brand: string }) =>
   safe("notifyVoucherRedeemed", () => notify({
     userId: p.userId, type: "WALLET_VOUCHER_UNLOCKED", priority: "P0", title: "Voucher unlocked",
     body: copy.voucherRedeemed(p.value, p.brand), url: links.voucher(p.voucherId), dedupeKey: `voucher:${p.voucherId}`,
+    data: { value: fmtRupees(p.value), brand: p.brand },
   }));
 
 export type OrderKind = "SHIPPED" | "OFD" | "DELIVERED" | "CANCELLED" | "RETURN_APPROVED" | "RETURN_DECLINED";
@@ -142,13 +148,14 @@ export async function notifyOrderMilestone(p: { userId?: string | null; orderId:
   return safe("notifyOrderMilestone", async () => {
     const r = await notify({
       userId: p.userId!, type: `ORDER_${p.kind}`, priority: "P0", title: map[p.kind].title, body: map[p.kind].body,
-      url: links.order(p.orderId), data: { orderId: p.orderId, orderNumber: p.orderNo },
+      url: links.order(p.orderId), data: { orderId: p.orderId, orderNumber: p.orderNo, product, reason: p.reason || "see order for details" },
       dedupeKey: `order:${p.orderId}:${p.kind}${p.dedupeSuffix ? ":" + p.dedupeSuffix : ""}`,
     });
     if (p.kind === "DELIVERED") {
       await notify({
         userId: p.userId!, type: "ORDER_RATING_ASK", priority: "P0", title: "Rate your order", body: copy.rate(product),
         url: links.order(p.orderId), sendAt: new Date(Date.now() + 24 * 3600_000), dedupeKey: `order:${p.orderId}:RATING`,
+        data: { orderNumber: p.orderNo, product },
       });
     }
     return r;
@@ -185,7 +192,7 @@ export async function runNudges(now = new Date()): Promise<{ zeroFetch: number; 
       if (shouldZeroFetchNudge({ lastRechargeAt: lastRecharge?.createdAt ?? null, fetches14d: fetches, payments14d: paid.filter((t) => t.createdAt >= since14).length }, now)) {
         const r = await notify({
           userId, type: "NUDGE_ZERO_FETCH", priority: "P3", title: "Quick recharge", body: copy.zeroFetchNudge(lastRecharge?.billerName || "Mobile"),
-          url: links.pay(), dedupeKey: `nudge:zf:${userId}:${week}`,
+          url: links.pay(), dedupeKey: `nudge:zf:${userId}:${week}`, data: { biller: lastRecharge?.billerName || "Mobile" },
         }, now);
         if (r.status === "SENT" || r.status === "PENDING") zeroFetch++;
       }
@@ -200,7 +207,7 @@ export async function runNudges(now = new Date()): Promise<{ zeroFetch: number; 
       if (!(istParts(now).d === 28 || left === 4)) continue;
       const r = await notify({
         userId: row.userId, type: "NUDGE_STREAK", priority: "P3", title: "Protect your streak", body: copy.streak(await bankLabel(row.billerId)),
-        url: links.bill(row.cardKey), dedupeKey: `nudge:streak:${row.cardKey}:${month}`,
+        url: links.bill(row.cardKey), dedupeKey: `nudge:streak:${row.cardKey}:${month}`, data: { bank: await bankLabel(row.billerId) },
       }, now);
       if (r.status === "SENT" || r.status === "PENDING") streak++;
     }
@@ -219,6 +226,7 @@ export async function runVoucherExpiryReminders(now = new Date()): Promise<numbe
         userId: v.userId, type: "WALLET_VOUCHER_EXPIRING", priority: "P0", title: "Voucher expiring",
         body: copy.voucherExpiring(Number(v.denomination ?? v.amount ?? 0), v.brandTitle || v.brandName || "gift"),
         url: links.voucher(v.id), dedupeKey: `voucher-exp:${v.id}`,
+        data: { value: fmtRupees(Number(v.denomination ?? v.amount ?? 0)), brand: v.brandTitle || v.brandName || "gift" },
       }, now);
     }
     return vs.length;
@@ -238,7 +246,7 @@ export async function broadcastDrop(p: { brand: string; product: string; product
   for (const userId of ids) {
     const r = await notify({
       userId, type: "PROMO_DROP", priority: "P3", title: "Just dropped", body: copy.drop(p.brand, p.product),
-      url: links.product(p.productId), dedupeKey: `drop:${p.productId}:${userId}`,
+      url: links.product(p.productId), dedupeKey: `drop:${p.productId}:${userId}`, data: { brand: p.brand, product: p.product },
     });
     if (r.status === "SENT" || r.status === "PENDING") queued++;
   }
@@ -250,7 +258,7 @@ export async function broadcastEvent(p: { name: string; eventId: string; userIds
   for (const userId of ids) {
     const r = await notify({
       userId, type: "PROMO_EVENT", priority: "P3", title: p.name, body: copy.event(p.name),
-      url: links.event(p.eventId), dedupeKey: `event:${p.eventId}:${userId}`,
+      url: links.event(p.eventId), dedupeKey: `event:${p.eventId}:${userId}`, data: { name: p.name },
     });
     if (r.status === "SENT" || r.status === "PENDING") queued++;
   }

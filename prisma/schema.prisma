@@ -1897,6 +1897,84 @@ model RefundClaim {
 }
 
 // ============================================================
+// NOTIFICATION ADMIN — template overrides, global settings, broadcast campaigns
+// (managed from the cikka-notification dashboard; defaults live in code)
+// ============================================================
+
+/// Admin override of a system notification template. A row exists only once an admin customises or disables a template.
+model NotificationTemplate {
+  key         String   @id
+  title       String
+  body        String
+  screen      String?
+  actionLabel String?
+  enabled     Boolean  @default(true)
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("notification_templates")
+}
+
+/// Singleton (id = 1) holding global notification settings as JSON.
+model NotificationConfig {
+  id        Int      @id @default(1)
+  data      Json
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+
+  @@map("notification_config")
+}
+
+model NotificationCampaign {
+  id             String    @id @default(uuid())
+  seq            Int       @unique @default(autoincrement())
+  segmentId      String
+  segmentName    String
+  title          String
+  body           String
+  screen         String?
+  imageUrl       String?
+  /// % of the segment actually targeted (random sample when < 100)
+  reachPercent   Int       @default(100)
+  /// Scheduled | Sending | Sent | Failed | Cancelled
+  status         String    @default("Scheduled")
+  targetUsers    Int       @default(0)
+  targetPercent  Float     @default(0)
+  deliveredCount Int       @default(0)
+  scheduledFor   DateTime?
+  sentAt         DateTime?
+  error          String?
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+
+  @@index([status, scheduledFor])
+  @@index([createdAt])
+  @@map("notification_campaigns")
+}
+
+// ============================================================
+// PRODUCT INTEREST EVENTS — what shoppers browse (feeds the notification dashboard's category interest %)
+// Sent by the mobile app: product viewed, category opened, wishlist add.
+// ============================================================
+
+model ProductInterestEvent {
+  id        String   @id @default(uuid())
+  userId    String
+  /// VIEW_PRODUCT | VIEW_CATEGORY | WISHLIST_ADD
+  type      String
+  /// Canonical product category (resolved server-side from productId when present)
+  category  String
+  productId String?
+  createdAt DateTime @default(now())
+
+  @@index([category, createdAt])
+  @@index([userId, createdAt])
+  @@index([userId, type, category, createdAt])
+  @@map("product_interest_events")
+}
+
+// ============================================================
 // CARD BILL CACHE — last fetched Setu bill per (user, card) + fetch ladder / streak state.
 // cardKey = `${billerId}:${last4}`. Amounts are rupees Decimal(12,2).
 // ============================================================

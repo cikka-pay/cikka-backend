@@ -437,14 +437,21 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
         body: "This order was cancelled. Tap to review order & refund details.",
       },
     };
-    const msg = statusLabelMap[String(status).toUpperCase()];
-    const engineKind = ({ SHIPPED: "SHIPPED", OUT_FOR_DELIVERY: "OFD", DELIVERED: "DELIVERED", CANCELLED: "CANCELLED" } as Record<string, any>)[String(status).toUpperCase()];
+    const statusKey = String(status).toUpperCase();
+    const msg = statusLabelMap[statusKey];
+    const engineKind = ({ SHIPPED: "SHIPPED", OUT_FOR_DELIVERY: "OFD", DELIVERED: "DELIVERED", CANCELLED: "CANCELLED" } as Record<string, any>)[statusKey];
     if (engineKind) {
       await notifyOrderMilestone({ userId: updatedOrder.userId, orderId: updatedOrder.id, orderNo: updatedOrder.orderNumber, kind: engineKind, product: productLabel });
     } else if (msg) {
       await createUserNotificationSafely({
         userId: updatedOrder.userId,
         category: "orders",
+        templateKey: statusKey === "CANCELLED" ? "ORDER_CANCELLED_STATUS" : `ORDER_${statusKey}`,
+        vars: {
+          product: productLabel,
+          courierPhrase: assignedCourier ? ` and assigned to ${assignedCourier}` : "",
+          trackingPhrase: assignedAwb ? `Tracking AWB ${assignedAwb} via ${assignedCourier || "Courier"}. ` : "",
+        },
         title: msg.title,
         body: msg.body,
         screen: "orders",
@@ -1063,6 +1070,8 @@ export const updateUserOrderAddress = asyncHandler(async (req: Request, res: Res
   await createUserNotificationSafely({
     userId,
     category: "orders",
+    templateKey: "ORDER_ADDRESS_CHANGED",
+    vars: { plural: orders.length > 1 ? "s" : "", city: a.city, pincode: a.pincode },
     title: "Delivery address updated",
     body: `Your order${orders.length > 1 ? "s" : ""} will be delivered to ${a.city} - ${a.pincode}.`,
     screen: "orders",
