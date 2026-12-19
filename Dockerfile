@@ -9,7 +9,7 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --legacy-peer-deps
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 2: builder
@@ -21,7 +21,7 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 
-RUN npm ci
+RUN npm ci --legacy-peer-deps
 
 # Copy source + config
 COPY tsconfig.json prisma.config.ts ./
