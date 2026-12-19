@@ -514,6 +514,28 @@ export const getSellerProducts = asyncHandler(async (req: Request, res: Response
   }
 });
 
+/** Cross-seller approval queue: new/changed products awaiting review and live products with a price request. */
+export const getProductApprovalQueue = asyncHandler(async (_req: Request, res: Response) => {
+  const include = {
+    seller: { select: { id: true, businessName: true, onboardingStatus: true, isSuspended: true } },
+  };
+  const [pending, priceRequests] = await Promise.all([
+    prisma.product.findMany({
+      where: { status: "PENDING_APPROVAL" },
+      include,
+      orderBy: { updatedAt: "asc" },
+      take: 500,
+    }),
+    prisma.product.findMany({
+      where: { pendingPrice: { not: null }, status: { not: "PENDING_APPROVAL" } },
+      include,
+      orderBy: { priceRequestedAt: "asc" },
+      take: 500,
+    }),
+  ]);
+  res.json({ pending, priceRequests });
+});
+
 export const updateProductApproval = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const { status, rejectionReason } = req.body; // ACTIVE or REJECTED

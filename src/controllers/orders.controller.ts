@@ -90,7 +90,7 @@ export const listOrders = asyncHandler(async (req: Request, res: Response) => {
       ...order,
       status: order.status,
       trackingNumber: order.trackingNumber || null,
-      courier: order.courier || "Bluedart / Delhivery (0.5kg)",
+      courier: order.courier || null,
       customerName: "Cikka Customer",
       customerPhone: "••••••••••",
       customerEmail: "••••••••••",
@@ -124,7 +124,7 @@ export const getOrder = asyncHandler(async (req: Request, res: Response) => {
     ...order,
     status: order.status,
     trackingNumber: order.trackingNumber || null,
-    courier: order.courier || "Bluedart / Delhivery (0.5kg)",
+    courier: order.courier || null,
     customerName: "Cikka Customer",
     customerPhone: "••••••••••",
     customerEmail: "••••••••••",
@@ -330,7 +330,7 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
     const fromPincode = sellerWh?.pickupPincode || (order.seller?.onboarding?.pickupAddress as any)?.pincode || "";
     const toPincode = order.pincode || "";
     const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
-    const toEmail = order.customerEmail || "customer@cikka.club";
+    const toEmail = order.customerEmail || "";
     const toPhone = order.customerPhone || "";
 
     // Don't pass generic UI labels ("Standard Delivery") as a courier hint.

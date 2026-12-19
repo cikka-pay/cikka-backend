@@ -440,13 +440,28 @@ export const deleteProduct = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
-  // Soft-delete: mark product INACTIVE rather than deleting order items and breaking historical order tracking
+  // Hard-delete when there are no linked orders/returns; otherwise archive as INACTIVE
+  // so historical order & return records remain intact.
+  const [orderCount, returnCount] = await Promise.all([
+    prisma.orderItem.count({ where: { productId: id } }),
+    prisma.return.count({ where: { productId: id } }),
+  ]);
+
+  if (orderCount === 0 && returnCount === 0) {
+    await prisma.$transaction([
+      prisma.productVariant.deleteMany({ where: { productId: id } }),
+      prisma.product.delete({ where: { id } }),
+    ]);
+    res.json({ message: "Product deleted successfully", deleted: true });
+    return;
+  }
+
   await prisma.product.update({
     where: { id },
     data: { status: "INACTIVE" },
   });
 
-  res.json({ message: "Product archived successfully" });
+  res.json({ message: "Product archived (has existing order/return history)", archived: true });
 });
 
 export const updateVariant = asyncHandler(async (req: Request, res: Response) => {

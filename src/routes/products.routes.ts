@@ -52,6 +52,10 @@ const createProductSchema = z.object({
   dispatchDays: z.string().optional(),
   imageUrls: z.array(z.string()).optional(),
   videoUrl: z.string().optional(),
+  // Listing terms: validated in pickSellerProductFields. Without these zod strips them and the form 400s.
+  brandName: z.string().optional().nullable(),
+  returnPolicy: z.string().optional(),
+  pickupAddress: z.any().optional(),
   status: statusEnum,
   variants: z.array(variantSchema).optional(),
 });
@@ -65,6 +69,24 @@ const updateVariantSchema = z.object({
 
 import { requireRole, requireSellerAuth, optionalAnyAuth } from "../middleware/auth.middleware";
 import reviewsRoutes from "./reviews.routes";
+import { bulkTemplate, bulkValidate, bulkCommit } from "../controllers/productsBulk.controller";
+import { createRateLimiter } from "../middleware/rateLimit.middleware";
+
+// Bulk CSV import (seller dashboard). MUST stay above "/:id". Body limit is the global 50mb json parser;
+// the 2 MB / 500-row caps are enforced in productBulkImport.service.
+const bulkValidateLimiter = createRateLimiter({
+  windowMs: 10 * 60_000, max: 30,
+  key: (req) => (req.seller?.id ? `bulkval:${req.seller.id}` : null),
+  body: { error: "Too many import attempts. Please try again in a few minutes." },
+});
+const bulkCommitLimiter = createRateLimiter({
+  windowMs: 10 * 60_000, max: 10,
+  key: (req) => (req.seller?.id ? `bulkcommit:${req.seller.id}` : null),
+  body: { error: "Too many import attempts. Please try again in a few minutes." },
+});
+router.get("/bulk/template", requireSellerAuth, requireRole(["ADMIN", "EXECUTIVE"]), bulkTemplate);
+router.post("/bulk/validate", requireSellerAuth, requireRole(["ADMIN", "EXECUTIVE"]), bulkValidateLimiter, bulkValidate);
+router.post("/bulk/commit", requireSellerAuth, requireRole(["ADMIN", "EXECUTIVE"]), bulkCommitLimiter, bulkCommit);
 
 // Public for active Mall browsing; seller/admin tokens scope or unlock all statuses
 router.get("/", optionalAnyAuth, validate({ query: productQuerySchema }), listProducts);

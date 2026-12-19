@@ -325,7 +325,11 @@ export const razorpayRouteService = {
 
       const transfers = response.data?.items || response.data?.transfers || [];
       const firstTransfer = transfers[0] || response.data;
-      const transferId = firstTransfer?.id || `trf_${Date.now()}`;
+      const transferId = firstTransfer?.id;
+      if (!transferId) {
+        // Never invent a transfer id: the settlement would be stored as ON_HOLD with nothing behind it.
+        return { success: false, error: "Razorpay did not return a transfer id" } as any;
+      }
 
       return {
         success: true,

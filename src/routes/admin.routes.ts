@@ -51,6 +51,7 @@ router.put("/sellers/:sellerId/agreement", adminCommissionAgreement.updateSeller
 
 // Approved Sellers & Product Approvals
 router.get("/sellers/:id/products", adminOnboarding.getSellerProducts);
+router.get("/products/approval-queue", adminOnboarding.getProductApprovalQueue);
 router.patch("/products/:id/approval", adminOnboarding.updateProductApproval);
 router.patch("/products/:id/price-approval", adminOnboarding.updateProductPriceApproval);
 
