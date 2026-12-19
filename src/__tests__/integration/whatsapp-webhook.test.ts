@@ -4,6 +4,7 @@ import app from "../../app";
 import { prisma } from "../../config/prisma";
 import { config } from "../../config/env";
 import { OrderStatus } from "../../generated/prisma/client";
+import * as returnsController from "../../controllers/returns.controller";
 import { shipwayService } from "../../services/shipway.service";
 import * as warehouseModule from "../../services/shipwayWarehouse.service";
 import * as ordersController from "../../controllers/orders.controller";
@@ -224,5 +225,101 @@ describe("Meta WhatsApp Cloud API Webhook Integration Tests", () => {
     expect(updateSpy).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ whatsappActionTaken: "CANCEL" }) })
     );
+  });
+
+  it("should process [Accept Exchange] button click via Meta payload and approve exchange", async () => {
+    const returnId = "ret-exch-accept-1";
+    vi.spyOn(prisma.return, "findFirst").mockResolvedValue({
+      id: returnId,
+      isExchange: true,
+      status: "REQUESTED",
+      order: {
+        id: "ord-exch-1",
+        orderNumber: "ORD-EXCH-001",
+        seller: { id: "sel-1", phone: "+919876543210" },
+      },
+    } as any);
+    const approveSpy = vi.spyOn(returnsController, "approveExchangeRequest").mockResolvedValue({
+      ok: true,
+      noop: false,
+      data: { id: returnId, status: "APPROVED" },
+    });
+
+    const res = await request(app)
+      .post("/api/whatsapp/webhook")
+      .send({
+        object: "whatsapp_business_account",
+        entry: [
+          {
+            changes: [
+              {
+                field: "messages",
+                value: {
+                  messages: [
+                    {
+                      from: "919876543210",
+                      type: "button",
+                      button: { text: "Accept Exchange", payload: `ACTION_EXCHANGE_ACCEPT_${returnId}` },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.status).toBe("APPROVED");
+    expect(approveSpy).toHaveBeenCalledWith(returnId);
+  });
+
+  it("should process [Decline Exchange] button click via Meta payload and decline exchange", async () => {
+    const returnId = "ret-exch-decline-2";
+    vi.spyOn(prisma.return, "findFirst").mockResolvedValue({
+      id: returnId,
+      isExchange: true,
+      status: "REQUESTED",
+      order: {
+        id: "ord-exch-2",
+        orderNumber: "ORD-EXCH-002",
+        seller: { id: "sel-2", phone: "+919876543211" },
+      },
+    } as any);
+    const declineSpy = vi.spyOn(returnsController, "declineExchangeRequest").mockResolvedValue({
+      ok: true,
+      noop: false,
+      data: { id: returnId, status: "REJECTED" },
+    });
+
+    const res = await request(app)
+      .post("/api/whatsapp/webhook")
+      .send({
+        object: "whatsapp_business_account",
+        entry: [
+          {
+            changes: [
+              {
+                field: "messages",
+                value: {
+                  messages: [
+                    {
+                      from: "919876543211",
+                      type: "button",
+                      button: { text: "Decline Exchange", payload: `ACTION_EXCHANGE_DECLINE_${returnId}` },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.status).toBe("REJECTED");
+    expect(declineSpy).toHaveBeenCalledWith(returnId);
   });
 });

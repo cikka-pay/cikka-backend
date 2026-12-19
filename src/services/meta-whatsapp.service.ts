@@ -37,6 +37,19 @@ export interface SendReturnRequestParams {
   isReminder?: boolean;
 }
 
+export interface SendExchangeRequestParams {
+  sellerPhone: string;
+  sellerName?: string;
+  orderNumber: string;
+  returnId: string;
+  originalProductName: string;
+  originalSku: string;
+  replacementProductName: string;
+  replacementSku: string;
+  reason: string;
+  slaHours: number;
+}
+
 const GRAPH_API_VERSION = "v21.0";
 
 /**
@@ -268,6 +281,67 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
     } catch (err: any) {
       const errMsg = err.response?.data?.error?.message || err.message;
       console.error(`[Meta WhatsApp Error] Return request alert to +${to} failed:`, errMsg);
+      return { success: false, error: errMsg };
+    }
+  },
+
+  /**
+   * Sends the interactive Exchange Request template to the seller with [Accept Exchange] and [Decline Exchange] buttons.
+   * Never throws: callers treat a failure as soft and log it.
+   */
+  async sendExchangeRequestAlert(params: SendExchangeRequestParams): Promise<{ success: boolean; messageId?: string; mock?: boolean; error?: string }> {
+    const to = normalizePhone(params.sellerPhone);
+    const orderId = params.orderNumber.replace(/^#/, "");
+    if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      console.log(`[Meta WhatsApp Mock] Exchange request to +${to}: Order #${orderId} (${params.returnId}), ${params.originalProductName} (${params.originalSku}) -> ${params.replacementProductName} (${params.replacementSku}), reason "${params.reason}" [Accept Exchange / Decline Exchange]`);
+      return { success: true, messageId: `mock_meta_${Date.now()}`, mock: true };
+    }
+    const payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to,
+      type: "template",
+      template: {
+        name: config.metaWhatsappTemplateExchange,
+        language: { code: "en" },
+        components: [
+          {
+            type: "body",
+            parameters: [
+              { type: "text", text: params.sellerName || "Seller Partner" },
+              { type: "text", text: orderId },
+              { type: "text", text: params.originalProductName || "Product" },
+              { type: "text", text: params.originalSku || "SKU" },
+              { type: "text", text: params.replacementProductName || "Replacement Product" },
+              { type: "text", text: params.replacementSku || "SKU" },
+              { type: "text", text: (params.reason || "Not specified").slice(0, 200) },
+              { type: "text", text: String(params.slaHours) },
+            ],
+          },
+          {
+            type: "button",
+            sub_type: "quick_reply",
+            index: "0",
+            parameters: [{ type: "payload", payload: `ACTION_EXCHANGE_ACCEPT_${params.returnId}` }],
+          },
+          {
+            type: "button",
+            sub_type: "quick_reply",
+            index: "1",
+            parameters: [{ type: "payload", payload: `ACTION_EXCHANGE_DECLINE_${params.returnId}` }],
+          },
+        ],
+      },
+    };
+    try {
+      const response = await axios.post(this.getMessagesEndpoint(), payload, {
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.metaWhatsappToken}` },
+        timeout: 10000,
+      });
+      return { success: true, messageId: response.data?.messages?.[0]?.id || "sent" };
+    } catch (err: any) {
+      const errMsg = err.response?.data?.error?.message || err.message;
+      console.error(`[Meta WhatsApp Error] Exchange request alert to +${to} failed:`, errMsg);
       return { success: false, error: errMsg };
     }
   },

@@ -69,6 +69,7 @@ export const config = {
   metaWhatsappAppSecret: process.env.META_WHATSAPP_APP_SECRET || process.env.WHATSAPP_APP_SECRET || "",
   metaWhatsappTemplateOrder: process.env.META_WHATSAPP_TEMPLATE_ORDER || "cikka_seller_new_order_alert",
   metaWhatsappTemplateReturn: process.env.META_WHATSAPP_TEMPLATE_RETURN || "cikka_seller_return_request",
+  metaWhatsappTemplateExchange: process.env.META_WHATSAPP_TEMPLATE_EXCHANGE || "cikka_seller_exchange_request",
 
   // Razorpay Gateway & Route Config
   razorpayKeyId: process.env.RAZORPAY_KEY_ID,

@@ -220,7 +220,31 @@ export const updateReturnStatus = asyncHandler(async (req: Request, res: Respons
     return;
   }
   if (ret.isExchange) {
-    res.status(400).json({ error: "Exchanges are processed automatically and have no approval step.", code: "IS_EXCHANGE" });
+    if (status === "APPROVED") {
+      const result = await approveExchangeRequest(id, sellerId);
+      if (!result.ok) {
+        res.status(result.statusCode || 409).json({ error: result.error, code: result.code });
+        return;
+      }
+      res.json({
+        ...result.data,
+        reverseDetails: result.reverseDetails ?? null,
+        settlement: null,
+        routingSummary: result.routing?.routingSummary ?? null,
+        noop: result.noop ?? false,
+      });
+      return;
+    }
+    if (status === "REJECTED") {
+      const result = await declineExchangeRequest(id, sellerId);
+      if (!result.ok) {
+        res.status(result.statusCode || 409).json({ error: result.error, code: result.code });
+        return;
+      }
+      res.json({ ...result.data, reverseDetails: null, settlement: null, noop: result.noop ?? false });
+      return;
+    }
+    res.status(400).json({ error: "Exchanges can only be APPROVED or REJECTED.", code: "INVALID_EXCHANGE_TRANSITION" });
     return;
   }
   if (!(RETURN_TRANSITIONS[ret.status] || []).includes(status)) {
@@ -1097,132 +1121,266 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     verifiedPaymentId = String(razorpayPaymentId);
   }
 
-  // ---- 1. Claim an exchange slot atomically (cap 2 per order) --------------------------------------------------
-  let ret: any = pending;
-  let slot = order.exchangeCount;
-  if (!ret) {
-    try {
-      const claimed = await prisma.$transaction(async (tx) => {
-        const upd = await tx.order.updateMany({
-          where: { id: order.id, status: OrderStatus.DELIVERED, exchangeCount: { lt: MAX_EXCHANGES_PER_ORDER } },
-          data: { exchangeCount: { increment: 1 } },
-        });
-        if (upd.count === 0) return null;
-        const after = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { exchangeCount: true } });
-        const row = await tx.return.create({
-          data: {
-            orderId: order.id,
-            productId: origItem.productId,
-            orderItemId: origItem.id,
-            variantId: origItem.variantId ?? null,
-            quantity: origItem.quantity,
-            lineTotal: oldPrice,
-            newProductId: newProduct.id,
-            exchangeDelta: delta,
-            deltaPaymentId: verifiedPaymentId,
-            reason: `EXCHANGE: ${reason || "Exchange request"} (Exchanged for: ${newProduct.name})`,
-            refundAmount: delta < 0 ? Math.abs(delta) : 0,
-            status: ReturnStatus.REQUESTED, // becomes APPROVED only after the money side succeeded
-            isExchange: true,
-          },
-          include: { order: true, product: true },
-        });
-        return { row, slot: after.exchangeCount };
-      });
-      if (!claimed) {
-        if (verifiedPaymentId) {
-          // Paid but no slot left: give the money back (idempotent, keyed on the payment).
-          const undo = await issueRefundOnce({ paymentId: verifiedPaymentId, amountPaise: deltaPaise, reversalKey: `EXCHANGE_DELTA_UNDO:${verifiedPaymentId}`, notes: { orderNumber: order.orderNumber }, reason: "Exchange not possible" }).catch((e: any) => ({ success: false, error: e.message }));
-          if (!undo.success) console.error(`[Exchange][ALERT] #${order.orderNumber}: payment ${verifiedPaymentId} taken but exchange refused AND undo-refund failed: ${(undo as any).error}`);
-        }
-        res.status(409).json({
-          success: false,
-          code: "EXCHANGE_LIMIT_REACHED",
-          error: `This order can't be exchanged again (maximum ${MAX_EXCHANGES_PER_ORDER}, or its status just changed).${verifiedPaymentId ? " Your payment is being refunded." : ""}`,
-        });
-        return;
-      }
-      ret = claimed.row;
-      slot = claimed.slot;
-    } catch (e: any) {
-      if (e?.code === "P2002") {
-        res.status(409).json({ success: false, code: "EXCHANGE_PAYMENT_ALREADY_USED", error: "This payment was already used for an exchange." });
-        return;
-      }
-      throw e;
-    }
+  // If an existing pending REQUESTED exchange already exists for this item, return it cleanly (idempotent)
+  if (pending) {
+    res.status(200).json({
+      success: true,
+      autoApproved: false,
+      status: "REQUESTED",
+      duplicate: true,
+      message: "Exchange request already submitted and awaiting seller approval.",
+      data: pending,
+      exchangesUsed: order.exchangeCount,
+      exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - order.exchangeCount),
+    });
+    return;
   }
 
-  // ---- 2. Downgrade: refund the difference (idempotent), approval only after success ---------------------------
+  // ---- 1. Claim an exchange slot atomically (cap 2 per order) in REQUESTED state ------------------------------
+  let ret: any = null;
+  let slot = order.exchangeCount;
+  try {
+    const claimed = await prisma.$transaction(async (tx) => {
+      const upd = await tx.order.updateMany({
+        where: { id: order.id, status: OrderStatus.DELIVERED, exchangeCount: { lt: MAX_EXCHANGES_PER_ORDER } },
+        data: { exchangeCount: { increment: 1 } },
+      });
+      if (upd.count === 0) return null;
+      const after = await tx.order.findUniqueOrThrow({ where: { id: order.id }, select: { exchangeCount: true } });
+      const row = await tx.return.create({
+        data: {
+          orderId: order.id,
+          productId: origItem.productId,
+          orderItemId: origItem.id,
+          variantId: origItem.variantId ?? null,
+          quantity: origItem.quantity,
+          lineTotal: oldPrice,
+          newProductId: newProduct.id,
+          exchangeDelta: delta,
+          deltaPaymentId: verifiedPaymentId,
+          reason: `EXCHANGE: ${reason || "Exchange request"} (Exchanged for: ${newProduct.name})`,
+          refundAmount: delta < 0 ? Math.abs(delta) : 0,
+          status: ReturnStatus.REQUESTED,
+          isExchange: true,
+        },
+        include: { order: true, product: true },
+      });
+      return { row, slot: after.exchangeCount };
+    });
+    if (!claimed) {
+      if (verifiedPaymentId) {
+        // Paid but no slot left: give the money back (idempotent, keyed on the payment).
+        const undo = await issueRefundOnce({ paymentId: verifiedPaymentId, amountPaise: deltaPaise, reversalKey: `EXCHANGE_DELTA_UNDO:${verifiedPaymentId}`, notes: { orderNumber: order.orderNumber }, reason: "Exchange not possible" }).catch((e: any) => ({ success: false, error: e.message }));
+        if (!undo.success) console.error(`[Exchange][ALERT] #${order.orderNumber}: payment ${verifiedPaymentId} taken but exchange refused AND undo-refund failed: ${(undo as any).error}`);
+      }
+      res.status(409).json({
+        success: false,
+        code: "EXCHANGE_LIMIT_REACHED",
+        error: `This order can't be exchanged again (maximum ${MAX_EXCHANGES_PER_ORDER}, or its status just changed).${verifiedPaymentId ? " Your payment is being refunded." : ""}`,
+      });
+      return;
+    }
+    ret = claimed.row;
+    slot = claimed.slot;
+  } catch (e: any) {
+    if (e?.code === "P2002") {
+      res.status(409).json({ success: false, code: "EXCHANGE_PAYMENT_ALREADY_USED", error: "This payment was already used for an exchange." });
+      return;
+    }
+    throw e;
+  }
+
+  // ---- 2. Notify Seller Dashboard & WhatsApp (Accept / Decline buttons) ---------------------------------------
+  await prisma.notification.create({
+    data: {
+      sellerId: order.sellerId,
+      type: NotificationType.ORDER,
+      title: `Exchange Requested (Approval Required): #${order.orderNumber}`,
+      body: `Customer requested exchange of ${origItem.product?.name || "item"} (SKU: ${origItem.product?.sku || "SKU"}) for ${newProduct.name} (SKU: ${newProduct.sku || "SKU"}). Tap Accept or Decline via WhatsApp or Seller Dashboard within ${SELLER_RETURN_SLA_HOURS} hours.`,
+      metadata: {
+        returnId: ret.id,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        isExchange: true,
+        originalSku: origItem.product?.sku || "SKU",
+        replacementSku: newProduct.sku || "SKU",
+      },
+    },
+  }).catch(() => {});
+
+  try {
+    const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
+    if (sellerPhone && typeof (metaWhatsAppService as any).sendExchangeRequestAlert === "function") {
+      const wa = await metaWhatsAppService.sendExchangeRequestAlert({
+        sellerPhone,
+        sellerName: order.seller?.businessName || undefined,
+        orderNumber: order.orderNumber,
+        returnId: ret.id,
+        originalProductName: origItem.product?.name || "Product",
+        originalSku: origItem.product?.sku || "SKU",
+        replacementProductName: newProduct.name || "Replacement Product",
+        replacementSku: newProduct.sku || "SKU",
+        reason: String(reason || "Exchange request"),
+        slaHours: SELLER_RETURN_SLA_HOURS,
+      });
+      if (wa.success && wa.messageId) {
+        await prisma.return.update({ where: { id: ret.id }, data: { sellerWhatsappMessageId: wa.messageId } }).catch(() => {});
+      } else if (!wa.success) {
+        console.warn(`[Exchange] WhatsApp to seller failed for exchange ${ret.id}: ${wa.error}`);
+      }
+    }
+  } catch (waErr: any) {
+    console.warn(`[Exchange] WhatsApp to seller errored for exchange ${ret.id}: ${waErr?.message}`);
+  }
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      templateKey: "EXCHANGE_REQUESTED",
+      vars: { orderNumber: order.orderNumber, newProduct: newProduct.name, hours: SELLER_RETURN_SLA_HOURS },
+      title: `Exchange Requested · #${order.orderNumber}`,
+      body: `We received your exchange request for ${newProduct.name}. The seller will respond within ${SELLER_RETURN_SLA_HOURS} hours.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "Track Order",
+      metadata: {
+        type: "EXCHANGE_REQUESTED",
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        returnId: ret.id,
+      },
+    });
+  }
+
+  res.status(201).json({
+    success: true,
+    autoApproved: false,
+    status: "REQUESTED",
+    message: "Exchange request submitted. Waiting for seller approval.",
+    data: ret,
+    exchangesUsed: slot,
+    exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - slot),
+  });
+});
+
+/**
+ * Approves a pending (REQUESTED) exchange from either Seller Dashboard or WhatsApp [Accept Exchange] button.
+ * Idempotent: if already APPROVED, returns noop=true without re-booking or re-refunding.
+ */
+export async function approveExchangeRequest(
+  returnId: string,
+  sellerId?: string
+): Promise<{ ok: boolean; statusCode?: number; code?: string; error?: string; noop?: boolean; data?: any; reverseDetails?: any; routing?: any; customerRefundResult?: any }> {
+  const existing = await prisma.return.findFirst({
+    where: { id: returnId, isExchange: true, ...(sellerId ? { order: { sellerId } } : {}) },
+    include: {
+      order: { include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } } },
+      product: true,
+    },
+  });
+
+  if (!existing) {
+    return { ok: false, statusCode: 404, code: "EXCHANGE_NOT_FOUND", error: "Exchange request not found" };
+  }
+  if (existing.status === ReturnStatus.APPROVED) {
+    return { ok: true, noop: true, data: existing, reverseDetails: null, routing: { routingSummary: null, clawbackResult: null } };
+  }
+  if (existing.status !== ReturnStatus.REQUESTED) {
+    return { ok: false, statusCode: 409, code: "INVALID_EXCHANGE_TRANSITION", error: `Exchange is already ${existing.status}.` };
+  }
+
+  const order =
+    existing.order ||
+    (await prisma.order.findUnique({
+      where: { id: existing.orderId },
+      include: { items: { include: { product: true } }, seller: { include: { onboarding: true } } },
+    }));
+  if (!order) {
+    return { ok: false, statusCode: 404, code: "ORDER_NOT_FOUND", error: "Order not found for exchange" };
+  }
+  const newProduct = await prisma.product.findUnique({ where: { id: String(existing.newProductId || existing.productId) } });
+  if (!newProduct) {
+    return { ok: false, statusCode: 404, code: "NEW_PRODUCT_NOT_FOUND", error: "Replacement product not found in catalog" };
+  }
+
+  const oldPrice = Number(existing.lineTotal ?? 0);
+  const deltaPaise = toPaise(existing.exchangeDelta);
+  const delta = deltaPaise / 100;
+  const newPrice = Number((oldPrice + delta).toFixed(2));
+  const isSameSeller = order.sellerId === newProduct.sellerId;
+
   let customerRefundResult: any = null;
-  if (deltaPaise < 0) {
+  if (deltaPaise < 0 && !existing.deltaRefundId) {
     const refundPaise = Math.abs(deltaPaise);
-    const key = `EXCHANGE_DELTA:${order.id}:${origItem.id}:${slot || 1}`;
+    const settlement0 = await prisma.settlement.findFirst({
+      where: { OR: [{ orderId: order.id }, { orderNumber: order.orderNumber }] },
+      orderBy: { createdAt: "desc" },
+    });
+    const key = `EXCHANGE_DELTA:${order.id}:${existing.orderItemId || existing.productId}:${order.exchangeCount || 1}`;
     try {
       if (!settlement0?.razorpayPaymentId) throw new SettlementMissingError(`No Razorpay payment found for order #${order.orderNumber}.`);
       customerRefundResult = await issueRefundOnce({
-        paymentId: settlement0.razorpayPaymentId, amountPaise: refundPaise, reversalKey: key, orderId: order.id,
+        paymentId: settlement0.razorpayPaymentId,
+        amountPaise: refundPaise,
+        reversalKey: key,
+        orderId: order.id,
         orderCapPaise: Math.max(0, toPaise(order.totalAmount)),
-        notes: { orderNumber: order.orderNumber, returnId: ret.id }, reason: "Exchange downgrade refund",
+        notes: { orderNumber: order.orderNumber, returnId: existing.id },
+        reason: "Exchange downgrade refund",
       });
     } catch (e: any) {
       customerRefundResult = { success: false, error: e?.message || String(e), inProgress: e?.code === "REFUND_IN_PROGRESS" };
     }
     if (!customerRefundResult.success) {
       console.error(`[Exchange][ALERT] #${order.orderNumber}: downgrade refund of ₹${refundPaise / 100} failed: ${customerRefundResult.error}`);
-      if (!customerRefundResult.inProgress) {
-        // Definite failure: free the slot and drop the pending exchange so the buyer can retry cleanly.
-        await prisma.$transaction(async (tx) => {
-          await tx.return.updateMany({ where: { id: ret.id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.REJECTED, reason: `${ret.reason} [refund failed: ${String(customerRefundResult.error).slice(0, 120)}]` } });
-          await tx.order.updateMany({ where: { id: order.id, exchangeCount: { gt: 0 } }, data: { exchangeCount: { decrement: 1 } } });
-        }).catch((er: any) => console.error(`[Exchange][ALERT] #${order.orderNumber}: slot release failed: ${er.message}`));
-      }
-      res.status(502).json({
-        success: false,
+      return {
+        ok: false,
+        statusCode: 502,
         code: customerRefundResult.inProgress ? "EXCHANGE_REFUND_PENDING" : "EXCHANGE_REFUND_FAILED",
         error: customerRefundResult.inProgress
           ? "The refund of the price difference is still being processed. Retry in a minute."
-          : "We could not refund the price difference, so the exchange was not recorded. Please try again.",
-      });
-      return;
+          : "We could not refund the price difference, so the exchange was not approved yet. Please try again.",
+      };
     }
-    await prisma.return.update({ where: { id: ret.id }, data: { deltaRefundId: customerRefundResult.providerId ?? null, cashRefunded: refundPaise / 100 } });
+    await prisma.return.update({
+      where: { id: existing.id },
+      data: { deltaRefundId: customerRefundResult.providerId ?? null, cashRefunded: refundPaise / 100 },
+    });
   }
 
-  // ---- 3. Approve (only the winner continues: pickup, routing, notifications run once) -------------------------
-  const won = await prisma.return.updateMany({ where: { id: ret.id, status: ReturnStatus.REQUESTED }, data: { status: ReturnStatus.APPROVED } });
-  ret = await prisma.return.findUniqueOrThrow({ where: { id: ret.id }, include: { order: true, product: true } });
+  const won = await prisma.return.updateMany({
+    where: { id: existing.id, status: ReturnStatus.REQUESTED },
+    data: { status: ReturnStatus.APPROVED },
+  });
+  const ret = await prisma.return.findUniqueOrThrow({ where: { id: existing.id }, include: { order: true, product: true } });
   if (won.count === 0) {
-    res.status(200).json({ success: true, autoApproved: true, duplicate: true, data: ret, message: "Exchange already processed." });
-    return;
+    return { ok: true, noop: true, data: ret, reverseDetails: null, routing: { routingSummary: null, clawbackResult: null } };
   }
 
-  // Book the reverse pickup for the old parcel (real buyer + seller warehouse data)
   let reverseDetails: any = null;
   try {
     reverseDetails = await bookReturnPickup(ret, order, { refundAmount: delta < 0 ? Math.abs(delta) : 0 });
   } catch (shipErr: any) {
-    // The exchange is already recorded; flag it loudly so ops can rebook the pickup.
     console.error(`[Exchange] Return pickup NOT booked for #${order.orderNumber}: ${shipErr.message}`);
     await prisma.notification.create({
       data: {
         sellerId: order.sellerId,
         type: NotificationType.ORDER,
         title: `Action needed: return pickup not booked #${order.orderNumber}`,
-        body: `Exchange recorded, but the pickup of the old item could not be booked: ${shipErr.message}`,
+        body: `Exchange approved, but the pickup of the old item could not be booked: ${shipErr.message}`,
         metadata: { returnId: ret.id, orderId: order.id },
       },
     }).catch(() => {});
   }
 
-  // Seller-side routing, exactly once.
   let routing: { routingSummary: any; clawbackResult: any } = { routingSummary: null, clawbackResult: null };
   const routeClaim = await prisma.return.updateMany({ where: { id: ret.id, exchangeRoutedAt: null }, data: { exchangeRoutedAt: new Date() } });
   if (routeClaim.count === 1) {
     try {
       routing = await routeExchange({
         order, ret, newProduct, oldPrice, newPrice, delta, isSameSeller, reverseDetails,
-        itemsSubtotalPaise: order.items.reduce((s, i) => s + toPaise(i.unitPrice) * i.quantity, 0),
+        itemsSubtotalPaise: order.items.reduce((s: number, i: any) => s + toPaise(i.unitPrice) * i.quantity, 0),
         lineValuePaise: toPaise(oldPrice),
       });
     } catch (e: any) {
@@ -1230,6 +1388,16 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
       await prisma.return.updateMany({ where: { id: ret.id }, data: { exchangeRoutedAt: null } }).catch(() => {});
     }
   }
+
+  await prisma.notification.create({
+    data: {
+      sellerId: order.sellerId,
+      type: NotificationType.ORDER,
+      title: `Exchange Approved: #${order.orderNumber}`,
+      body: `Exchange request for ${ret.product?.name || "item"} -> ${newProduct.name} was approved and reverse pickup scheduled.`,
+      metadata: { returnId: ret.id, orderId: order.id, orderNumber: order.orderNumber, isExchange: true },
+    },
+  }).catch(() => {});
 
   if (order.userId) {
     await createUserNotificationSafely({
@@ -1251,16 +1419,98 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
     });
   }
 
-  res.status(201).json({
-    success: true,
-    autoApproved: true,
-    message: "Exchange request approved and processed automatically without seller approval delay.",
-    data: ret,
-    reverseDetails,
-    routingSummary: routing.routingSummary,
-    clawbackResult: routing.clawbackResult,
-    customerRefundResult,
-    exchangesUsed: slot,
-    exchangesLeft: Math.max(0, MAX_EXCHANGES_PER_ORDER - slot),
+  return { ok: true, noop: false, data: ret, reverseDetails, routing, customerRefundResult };
+}
+
+/**
+ * Declines a pending (REQUESTED) exchange from either Seller Dashboard or WhatsApp [Decline Exchange] button.
+ * Releases the order's exchangeCount slot and refunds any upgrade delta payment if collected.
+ */
+export async function declineExchangeRequest(
+  returnId: string,
+  sellerId?: string
+): Promise<{ ok: boolean; statusCode?: number; code?: string; error?: string; noop?: boolean; data?: any }> {
+  const existing = await prisma.return.findFirst({
+    where: { id: returnId, isExchange: true, ...(sellerId ? { order: { sellerId } } : {}) },
+    include: { order: true, product: true },
   });
-});
+
+  if (!existing) {
+    return { ok: false, statusCode: 404, code: "EXCHANGE_NOT_FOUND", error: "Exchange request not found" };
+  }
+  if (existing.status === ReturnStatus.REJECTED) {
+    return { ok: true, noop: true, data: existing };
+  }
+  if (existing.status !== ReturnStatus.REQUESTED) {
+    return { ok: false, statusCode: 409, code: "INVALID_EXCHANGE_TRANSITION", error: `Exchange is already ${existing.status}.` };
+  }
+
+  const order =
+    existing.order ||
+    (await prisma.order.findUnique({
+      where: { id: existing.orderId },
+    }));
+  if (!order) {
+    return { ok: false, statusCode: 404, code: "ORDER_NOT_FOUND", error: "Order not found for exchange" };
+  }
+  const deltaPaise = toPaise(existing.exchangeDelta);
+
+  if (existing.deltaPaymentId && deltaPaise > 0) {
+    const undo = await issueRefundOnce({
+      paymentId: existing.deltaPaymentId,
+      amountPaise: deltaPaise,
+      reversalKey: `EXCHANGE_DECLINE_UNDO:${existing.deltaPaymentId}`,
+      notes: { orderNumber: order.orderNumber, returnId: existing.id },
+      reason: "Exchange declined by seller",
+    }).catch((e: any) => ({ success: false, error: e?.message || String(e) }));
+    if (!undo.success) {
+      console.error(`[Exchange][ALERT] #${order.orderNumber}: decline refund for payment ${existing.deltaPaymentId} failed: ${(undo as any).error}`);
+    }
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const upd = await tx.return.updateMany({
+      where: { id: existing.id, status: ReturnStatus.REQUESTED },
+      data: { status: ReturnStatus.REJECTED },
+    });
+    if (upd.count > 0) {
+      await tx.order.updateMany({
+        where: { id: order.id, exchangeCount: { gt: 0 } },
+        data: { exchangeCount: { decrement: 1 } },
+      });
+    }
+    return tx.return.findUniqueOrThrow({ where: { id: existing.id }, include: { order: true, product: true } });
+  });
+
+  await prisma.notification.create({
+    data: {
+      sellerId: order.sellerId,
+      type: NotificationType.ORDER,
+      title: `Exchange Declined: #${order.orderNumber}`,
+      body: `Exchange request for ${existing.product?.name || "item"} was declined.`,
+      metadata: { returnId: existing.id, orderId: order.id, orderNumber: order.orderNumber, isExchange: true },
+    },
+  }).catch(() => {});
+
+  if (order.userId) {
+    await createUserNotificationSafely({
+      userId: order.userId,
+      category: "orders",
+      templateKey: "EXCHANGE_DECLINED",
+      vars: { orderNumber: order.orderNumber, product: existing.product?.name || "your item" },
+      title: `Exchange Declined · #${order.orderNumber}`,
+      body: `The seller declined your exchange request for ${existing.product?.name || "your item"}.`,
+      screen: "orders",
+      params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
+      actionLabel: "View Order",
+      metadata: {
+        type: "EXCHANGE_DECLINED",
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        returnId: existing.id,
+      },
+    });
+  }
+
+  return { ok: true, noop: false, data: updated };
+}

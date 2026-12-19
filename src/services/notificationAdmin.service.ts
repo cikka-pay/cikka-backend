@@ -272,6 +272,8 @@ export interface CampaignDto {
   deliveredPercent: number | null;
   /** % of delivered notifications that were opened. */
   openRate: number | null;
+  /** Failure reason, when status is Failed. */
+  error: string | null;
   scheduledFor: string | null;
   sentAt: string | null;
   createdAt: string;
@@ -303,8 +305,9 @@ function toDto(c: CampaignRow, reads: number): CampaignDto {
     imageUrl: c.imageUrl,
     reachPercent: c.reachPercent,
     targetPercent: c.targetPercent,
-    deliveredPercent: sent && c.targetUsers > 0 ? Math.min(100, pct(c.deliveredCount, c.targetUsers)) : null,
+    deliveredPercent: (sent || c.status === "Failed") && c.targetUsers > 0 ? Math.min(100, pct(c.deliveredCount, c.targetUsers)) : null,
     openRate: sent && c.deliveredCount > 0 ? pct(reads, c.deliveredCount) : null,
+    error: c.status === "Failed" ? c.error ?? null : null,
     scheduledFor: c.scheduledFor?.toISOString() ?? null,
     sentAt: c.sentAt?.toISOString() ?? null,
     createdAt: c.createdAt.toISOString(),
