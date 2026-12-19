@@ -21,7 +21,6 @@ const server = app.listen(port, "0.0.0.0", () => {
   console.log(`\n==================================================`);
   console.log(`🚀 Cikka Backend API listening on port ${port}`);
   console.log(`   Local URL:    http://localhost:${port}`);
-  console.log(`   Network URL:  http://192.168.31.141:${port}`);
   console.log(`   Health Check: http://localhost:${port}/health`);
   console.log(
     `   Shipway Mode: ${config.shipwayMockMode ? "MOCK" : "LIVE"} (creds=${config.shipwayUsername && config.shipwayLicenseKey ? "configured" : "MISSING"

@@ -350,12 +350,8 @@ export const razorpayService = {
     } catch (err: any) {
       const errorMsg = err.error?.description || err.message || "Failed to process Razorpay refund";
       console.warn(`[Razorpay Refund Notice]: ${errorMsg}`);
-      if (
-        paymentId.startsWith("pay_dev_") ||
-        paymentId.startsWith("pay_s2s_") ||
-        paymentId.startsWith("pay_test") ||
-        !config.isProduction
-      ) {
+      // Simulated success is a sandbox convenience only: never in production, whatever the payment id looks like.
+      if (!config.isProduction) {
         return {
           success: true,
           refundId: `rfnd_sim_${Date.now()}`,

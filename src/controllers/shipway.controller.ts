@@ -79,7 +79,7 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
   const toPincode = order.pincode || "";
   const toAddress = order.shippingAddress || (order.customerCity ? `${order.customerCity} ${toPincode}`.trim() : "");
   const toPhone = order.customerPhone || "";
-  const toEmail = order.customerEmail || "customer@cikka.club";
+  const toEmail = order.customerEmail || "";
 
   const toState = inferIndianStateFromPincode(toPincode, order.customerCity || "");
 
