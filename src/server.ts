@@ -6,6 +6,7 @@ import { initReturnSellerSlaCron } from "./cron/return-seller-sla.cron";
 import { initReferralCron } from "./cron/referral.cron";
 import { initPaymentHardeningCron } from "./cron/paymentHardening.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
+import { initNotificationCampaignCron } from "./cron/notification-campaign.cron";
 import { startJobs, stopJobs } from "./jobs";
 import { HubbleRestClient } from "./services/hubble-rest.service";
 import { RewardsConfigService } from "./services/rewardsConfig.service";
@@ -32,6 +33,7 @@ const server = app.listen(port, "0.0.0.0", () => {
   initReturnSellerSlaCron();
   initOrderSLACron();
   initReferralCron();
+  initNotificationCampaignCron();
   initPaymentHardeningCron();
 
   // Start async job queue + workers (pg-boss)

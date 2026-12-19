@@ -303,6 +303,12 @@ async function emitBbpsStatusNotification(params: {
     await createUserNotificationSafely({
       userId,
       category: "bills",
+      templateKey: "BILL_FAILED",
+      vars: {
+        biller: billerName,
+        failureReason:
+          errorMessage || `Payment of ₹${amount.toLocaleString("en-IN")} could not be completed. Tap to inspect.`,
+      },
       title: `${billerName} Payment Failed`,
       body:
         errorMessage ||
@@ -325,6 +331,8 @@ async function emitBbpsStatusNotification(params: {
     await createUserNotificationSafely({
       userId,
       category: "bills",
+      templateKey: "BILL_PAID",
+      vars: { biller: billerName, amount: amount.toLocaleString("en-IN") },
       title: `Bill Paid: ${billerName}`,
       body: `₹${amount.toLocaleString("en-IN")} payment settled successfully via BBPS.`,
       screen: "payment-history",
@@ -361,6 +369,8 @@ async function emitBbpsStatusNotification(params: {
     await createUserNotificationSafely({
       userId,
       category: "bills",
+      templateKey: "BILL_REFUNDED",
+      vars: { biller: billerName, amount: amount.toLocaleString("en-IN") },
       title: `Bill Refunded: ${billerName}`,
       body: `₹${amount.toLocaleString("en-IN")} for ${billerName} has been refunded.`,
       screen: "payment-history",

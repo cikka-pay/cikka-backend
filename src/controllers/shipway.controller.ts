@@ -159,6 +159,8 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
     await createUserNotificationSafely({
       userId: order.userId,
       category: "orders",
+      templateKey: "ORDER_IN_TRANSIT",
+      vars: { product: firstItemName, courier: courierTitle, awb: realAwb },
       title: `Order In Transit · ${firstItemName}`,
       body: `Dispatched via ${courierTitle}. Tracking AWB: ${realAwb}.`,
       screen: "orders",
@@ -872,6 +874,8 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
                 await createUserNotificationSafely({
                   userId: buyer.userId,
                   category: "orders",
+                  templateKey: "REFUND_RECEIVED_ITEM",
+                  vars: { orderNumber: buyer.orderNumber, amount: out.cashRefunded.toLocaleString("en-IN") },
                   title: `Refund Processed · #${buyer.orderNumber}`,
                   body: `We received your returned item. ₹${out.cashRefunded.toLocaleString("en-IN")} is on its way to your original payment method.`,
                   screen: "orders",
@@ -904,6 +908,8 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
           await createUserNotificationSafely({
             userId: dbOrder.userId,
             category: "orders",
+            templateKey: "ORDER_MISSED_DELIVERY",
+            vars: { orderNumber: dbOrder.orderNumber, reason: reasonText },
             title: "We missed you",
             body: `The courier couldn't deliver order #${dbOrder.orderNumber} (${reasonText}). They'll try again.`,
             screen: "orders",

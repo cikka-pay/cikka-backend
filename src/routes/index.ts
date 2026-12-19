@@ -29,6 +29,7 @@ import shipwayRoutes from "./shipway.routes";
 import whatsappRoutes from "./whatsapp.routes";
 import userAddressRoutes from "./user-address.routes";
 import userNotificationRoutes from "./user-notification.routes";
+import userInterestRoutes from "./user-interest.routes";
 import userOrdersRoutes from "./user-orders.routes";
 import supportRoutes from "./support.routes";
 import supportAdminRoutes from "./supportAdmin.routes";
@@ -94,6 +95,7 @@ router.use("/user-vouchers", userVoucherRoutes);
 router.use("/vouchers", userVoucherRoutes);
 router.use("/user-notifications", userNotificationRoutes);
 router.use("/user/notifications", userNotificationRoutes);
+router.use("/user/interest-events", userInterestRoutes);
 
 // Razorpay Route Split & Settlement Routes (/api/razorpay-route/*)
 router.use("/razorpay-route", razorpayRouteRoutes);

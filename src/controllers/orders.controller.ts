@@ -420,11 +420,18 @@ export const updateOrderStatus = asyncHandler(async (req: Request, res: Response
         body: "This order was cancelled. Tap to review order & refund details.",
       },
     };
-    const msg = statusLabelMap[String(status).toUpperCase()];
+    const statusKey = String(status).toUpperCase();
+    const msg = statusLabelMap[statusKey];
     if (msg) {
       await createUserNotificationSafely({
         userId: updatedOrder.userId,
         category: "orders",
+        templateKey: statusKey === "CANCELLED" ? "ORDER_CANCELLED_STATUS" : `ORDER_${statusKey}`,
+        vars: {
+          product: productLabel,
+          courierPhrase: assignedCourier ? ` and assigned to ${assignedCourier}` : "",
+          trackingPhrase: assignedAwb ? `Tracking AWB ${assignedAwb} via ${assignedCourier || "Courier"}. ` : "",
+        },
         title: msg.title,
         body: msg.body,
         screen: "orders",
@@ -724,6 +731,8 @@ export async function cancelOrderBySeller(
     await createUserNotificationSafely({
       userId: order.userId,
       category: "orders",
+      templateKey: "ORDER_CANCELLED_BY_SELLER",
+      vars: { orderNumber: order.orderNumber },
       title: "Order cancelled by seller",
       body: `Order #${order.orderNumber} was cancelled by the seller. Your full refund is on its way.`,
       screen: "orders",
@@ -849,18 +858,20 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
       })
       .catch(() => {});
 
+    const refundSummary = [
+      result.pointsRestored > 0 ? `${result.pointsRestored.toLocaleString("en-IN")} CI Points are back in your Rewards Wallet.` : "",
+      result.cashbackRestored > 0 ? `₹${result.cashbackRestored} cashback is back in your Rewards Wallet.` : "",
+      result.cashRefunded > 0 ? `₹${result.cashRefunded} will reach your original payment method in 2 to 4 business days.` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     await createUserNotificationSafely({
       userId,
       category: "orders",
+      templateKey: "ORDER_CANCELLED_BY_BUYER",
+      vars: { orderNumber: order.orderNumber, refundSummary },
       title: "Order cancelled",
-      body: [
-        `Order #${order.orderNumber} is cancelled.`,
-        result.pointsRestored > 0 ? `${result.pointsRestored.toLocaleString("en-IN")} CI Points are back in your Rewards Wallet.` : "",
-        result.cashbackRestored > 0 ? `₹${result.cashbackRestored} cashback is back in your Rewards Wallet.` : "",
-        result.cashRefunded > 0 ? `₹${result.cashRefunded} will reach your original payment method in 2 to 4 business days.` : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
+      body: [`Order #${order.orderNumber} is cancelled.`, refundSummary].filter(Boolean).join(" "),
       screen: "orders",
       params: { highlightOrderId: order.id, orderNumber: order.orderNumber },
       actionLabel: "View Orders",
@@ -1046,6 +1057,8 @@ export const updateUserOrderAddress = asyncHandler(async (req: Request, res: Res
   await createUserNotificationSafely({
     userId,
     category: "orders",
+    templateKey: "ORDER_ADDRESS_CHANGED",
+    vars: { plural: orders.length > 1 ? "s" : "", city: a.city, pincode: a.pincode },
     title: "Delivery address updated",
     body: `Your order${orders.length > 1 ? "s" : ""} will be delivered to ${a.city} - ${a.pincode}.`,
     screen: "orders",

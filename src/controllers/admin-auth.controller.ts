@@ -30,7 +30,10 @@ export const adminLogin = asyncHandler(async (req: Request, res: Response) => {
     });
   }
 
-  const passwordOk = !config.isProduction
+  // Dev convenience: only the bootstrapped stub admin (invalid placeholder hash) skips the password check.
+  // Any admin with a real bcrypt hash (e.g. created via scripts/create-notification-admin) is always verified.
+  const hasRealHash = !!admin && /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(admin.passwordHash);
+  const passwordOk = (!config.isProduction && !hasRealHash)
     || (admin ? await bcrypt.compare(password, admin.passwordHash).catch(() => false) : false);
   if (!admin || !admin.isActive || !passwordOk) {
     res.status(401).json({ error: "Invalid admin credentials" });

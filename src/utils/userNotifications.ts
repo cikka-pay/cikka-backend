@@ -1,6 +1,8 @@
 import { prisma } from "../config/prisma";
 import { emitUserNotification, type LiveUserNotificationPayload } from "./notificationBus";
 import { dispatchExpoPushForNotification } from "./expoPush";
+import { resolveTemplate } from "../services/notificationTemplates.service";
+import { getNotificationSettings } from "../services/notificationSettings.service";
 
 export const PREFS_SENTINEL_CATEGORY = "__prefs__";
 
@@ -50,6 +52,10 @@ export interface CreateUserNotificationInput {
   params?: Record<string, string | number | boolean | undefined>;
   actionLabel?: string;
   metadata?: Record<string, unknown>;
+  /** Admin-editable template key (see notificationTemplates.service). Enables override / disable from the dashboard. */
+  templateKey?: string;
+  /** Values for {{placeholders}} in the admin template. */
+  vars?: Record<string, string | number | undefined | null>;
 }
 
 type PrismaLikeClient = {
@@ -334,22 +340,41 @@ export async function createUserNotificationSafely(
       return null;
     }
 
+    // Admin controls (cikka-notification dashboard): per-category kill switch + template override.
+    const settings = await getNotificationSettings();
+    const catKey = input.category as keyof typeof settings.categories;
+    if (catKey in settings.categories && settings.categories[catKey] === false) {
+      return null;
+    }
+    let title = input.title;
+    let body = input.body;
+    let screen = input.screen;
+    let actionLabel = input.actionLabel;
+    if (input.templateKey) {
+      const tpl = await resolveTemplate(input.templateKey, input.vars ?? {});
+      if (tpl.disabled) return null;
+      if (tpl.title) title = tpl.title;
+      if (tpl.body) body = tpl.body;
+      if (tpl.screen) screen = tpl.screen as NotificationTargetScreen;
+      if (tpl.actionLabel) actionLabel = tpl.actionLabel;
+    }
+
     const db = client ?? prisma;
     const metadata = buildNotificationMetadata(
       {
-        screen: input.screen,
+        screen,
         params: input.params,
-        actionLabel: input.actionLabel,
+        actionLabel,
       },
-      input.metadata,
+      input.templateKey ? { ...input.metadata, templateKey: input.templateKey } : input.metadata,
     );
 
     const created = await db.userNotification.create({
       data: {
         userId: input.userId,
         category: input.category,
-        title: input.title,
-        body: input.body,
+        title,
+        body,
         metadata: metadata as any,
       },
     });

@@ -249,6 +249,8 @@ export async function creditJoinerBonus(userId: string): Promise<boolean> {
     await createUserNotificationSafely({
       userId,
       category: "rewards",
+      templateKey: "JOINER_BONUS",
+      vars: { cashback: JOINER_BONUS_PAISE / 100, points: JOINER_BONUS_POINTS, multiplier: formatMultiplier() },
       title: "Your welcome bonus is here 🎉",
       body: `Your profile is complete. ₹${JOINER_BONUS_PAISE / 100} cashback and ${JOINER_BONUS_POINTS} CI Points have been credited, plus a ${formatMultiplier()} boost on your next Cikka Pay or Cikka Mall transaction.`,
       screen: "wallet",

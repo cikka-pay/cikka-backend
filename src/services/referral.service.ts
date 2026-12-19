@@ -425,6 +425,8 @@ export async function releaseReferralReward(rewardId: string): Promise<boolean> 
   await createUserNotificationSafely({
     userId: done.referrerId,
     category: "rewards",
+    templateKey: "REFERRAL_BONUS",
+    vars: { points: done.points },
     title: `You earned ${done.points} CI Points`,
     body: "Your friend completed their first qualifying payment on Cikka. Thanks for spreading the word!",
     screen: "wallet",

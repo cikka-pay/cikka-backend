@@ -1,0 +1,3 @@
+ALTER TABLE "notification_campaigns"
+  ADD COLUMN IF NOT EXISTS "imageUrl" TEXT,
+  ADD COLUMN IF NOT EXISTS "reachPercent" INTEGER NOT NULL DEFAULT 100;

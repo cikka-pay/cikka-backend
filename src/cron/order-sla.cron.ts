@@ -81,6 +81,8 @@ export async function checkAndEnforceOrderSLA() {
         await createUserNotificationSafely({
           userId: order.userId,
           category: "orders",
+          templateKey: "ORDER_SLA_CANCELLED",
+          vars: { orderNumber: order.orderNumber },
           title: "Order cancelled: seller didn't ship in time",
           body: `Order #${order.orderNumber} was cancelled because the seller didn't dispatch it in time. Your full refund is on its way.`,
           screen: "orders",

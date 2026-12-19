@@ -3,6 +3,7 @@ import * as adminAuth from "../controllers/admin-auth.controller";
 import * as adminOnboarding from "../controllers/admin-onboarding.controller";
 import * as adminCommissionAgreement from "../controllers/admin-commission-agreement.controller";
 import { requireAdminAuth } from "../middleware/auth.middleware";
+import adminNotificationsRoutes from "./adminNotifications.routes";
 
 const router = Router();
 
@@ -14,6 +15,9 @@ router.post("/auth/verify-access-code", adminAuth.verifyAccessCode);
 router.use(requireAdminAuth);
 
 router.get("/auth/me", adminAuth.getAdminProfile);
+
+// Notification Management Dashboard (cikka-notification)
+router.use("/notifications", adminNotificationsRoutes);
 
 // Seller Verification & Onboarding Feed Routes
 router.get("/onboarding/applications", adminOnboarding.getApplications);

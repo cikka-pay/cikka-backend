@@ -604,6 +604,8 @@ export class HubbleController {
               await createUserNotificationSafely({
                 userId: authUserId,
                 category: "rewards",
+                templateKey: "VOUCHER_READY",
+                vars: { brand: brandTitle, amount: (Number(v.amount) || denomNum).toLocaleString("en-IN") },
                 title: `${brandTitle} Coupon Ready`,
                 body: `₹${(Number(v.amount) || denomNum).toLocaleString("en-IN")} ${brandTitle} voucher added to My Coupons (Never Expires).`,
                 screen: "my-coupons",
