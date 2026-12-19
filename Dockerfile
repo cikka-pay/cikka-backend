@@ -58,9 +58,10 @@ COPY --from=builder --chown=cikka:cikka /app/prisma       ./prisma
 # Copy the generated Prisma client (now lives in src/generated/prisma, compiled to dist/generated/prisma)
 COPY --from=builder --chown=cikka:cikka /app/dist/generated ./dist/generated
 
-# Copy the prisma CLI + adapter packages from builder for migrate deploy
-COPY --from=builder --chown=cikka:cikka /app/node_modules/prisma ./node_modules/prisma
-COPY --from=builder --chown=cikka:cikka /app/node_modules/@prisma ./node_modules/@prisma
+# NOTE: the prisma CLI (used by `migrate deploy` below) is a production dependency, so the deps stage already
+# installed it together with ALL of its own dependencies (effect, c12, deepmerge-ts, ...). Do NOT copy only
+# node_modules/prisma from the builder: that drops those dependencies and the CLI crashes with
+# "Cannot find module 'effect'" before the server can start.
 
 # Copy prisma.config.ts (needed by prisma migrate deploy)
 COPY --chown=cikka:cikka prisma.config.ts ./
