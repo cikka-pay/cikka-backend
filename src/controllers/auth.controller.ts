@@ -1,3 +1,4 @@
+import { maskPhoneForLog, redactPii } from "../utils/logSafe";
 import { Request, Response } from "express";
 import { OnboardingStatus } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
@@ -52,7 +53,7 @@ export const signupSendPhoneOtp = asyncHandler(async (req: Request, res: Respons
   try {
     await otpService.sendSms(phone, otp, "seller_signup");
   } catch (smsErr: any) {
-    console.error(`[Auth Signup OTP Error] Gateway delivery failed for ${phone}: ${smsErr.message}`);
+    console.error(`[Auth Signup OTP Error] Gateway delivery failed for ${maskPhoneForLog(phone)}: ${redactPii(smsErr.message)}`);
     res.status(502).json({
       success: false,
       error: `Failed to deliver OTP SMS: ${smsErr.message || "SMS gateway error"}`,
@@ -157,6 +158,14 @@ export const signupSetPassword = asyncHandler(async (req: Request, res: Response
   const seller = await prisma.seller.findUnique({ where: { id: sellerId } });
   if (!seller) {
     res.status(404).json({ success: false, error: AUTH_ERRORS.USER_NOT_FOUND });
+    return;
+  }
+
+  if (!seller.phoneVerified || !seller.emailVerified) {
+    res.status(403).json({
+      success: false,
+      error: "Both phone and email OTP verification must be completed before setting a password.",
+    });
     return;
   }
 
@@ -304,7 +313,7 @@ export const signinSendOtp = asyncHandler(async (req: Request, res: Response) =>
   try {
     await otpService.sendSms(phone, otp, "seller_login");
   } catch (smsErr: any) {
-    console.error(`[Auth Signin OTP Error] Gateway delivery failed for ${phone}: ${smsErr.message}`);
+    console.error(`[Auth Signin OTP Error] Gateway delivery failed for ${maskPhoneForLog(phone)}: ${redactPii(smsErr.message)}`);
     res.status(502).json({
       success: false,
       error: `Failed to deliver OTP SMS: ${smsErr.message || "SMS gateway error"}`,
@@ -776,7 +785,7 @@ export const forgotPasswordSendOtp = asyncHandler(async (req: Request, res: Resp
   try {
     await otpService.sendSms(phone, otp, "seller_login");
   } catch (smsErr: any) {
-    console.error(`[Auth Forgot Password OTP Error] Gateway delivery failed for ${phone}: ${smsErr.message}`);
+    console.error(`[Auth Forgot Password OTP Error] Gateway delivery failed for ${maskPhoneForLog(phone)}: ${redactPii(smsErr.message)}`);
     res.status(502).json({
       success: false,
       error: `Failed to deliver OTP SMS: ${smsErr.message || "SMS gateway error"}`,
@@ -821,6 +830,14 @@ export const forgotPasswordReset = asyncHandler(async (req: Request, res: Respon
   const seller = await prisma.seller.findUnique({ where: { id: sellerId } });
   if (!seller) {
     res.status(404).json({ success: false, error: AUTH_ERRORS.USER_NOT_FOUND });
+    return;
+  }
+
+  if (!seller.phoneVerified || !seller.emailVerified) {
+    res.status(403).json({
+      success: false,
+      error: "Both phone and email OTP verification must be completed before setting a password.",
+    });
     return;
   }
 

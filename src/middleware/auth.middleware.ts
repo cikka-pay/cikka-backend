@@ -1,3 +1,4 @@
+import { isAccountLocked, ACCOUNT_LOCKED_MESSAGE } from "../services/accountDeletion.service";
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { verifySellerToken, verifyUserToken, verifyAdminToken } from "../utils/jwt";
@@ -24,8 +25,10 @@ export async function requireSellerAuth(req: Request, res: Response, next: NextF
       : (payload.sub as string);
 
     // Auto-heal missing Seller record to prevent foreign key constraint violations
+    let suspended = false;
     try {
-      const existing = await prisma.seller.findUnique({ where: { id: sellerId } });
+      const existing = await prisma.seller.findUnique({ where: { id: sellerId }, select: { id: true, isSuspended: true } });
+      suspended = Boolean(existing?.isSuspended);
       if (!existing) {
         await prisma.seller.create({
           data: {
@@ -37,6 +40,13 @@ export async function requireSellerAuth(req: Request, res: Response, next: NextF
         });
       }
     } catch (_e) {}
+
+    // Suspended sellers can still read their dashboard (to see why) but cannot change anything:
+    // no fulfilment, product edits, withdrawals or settings.
+    if (suspended && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+      res.status(403).json({ error: "Your seller account is suspended. Contact Cikka support.", code: "SELLER_SUSPENDED" });
+      return;
+    }
 
     if (payload.teamMemberId) {
       const teamMember = await prisma.teamMember.findUnique({
@@ -89,7 +99,7 @@ export function requireRole(allowedRoles: string[]) {
 export const requireAuth = requireSellerAuth;
 
 // Verifies the user JWT on protected mobile app routes and attaches `req.user = { id }`.
-export function requireUserAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireUserAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization || "";
   const [scheme, token] = header.split(" ");
 
@@ -98,13 +108,22 @@ export function requireUserAuth(req: Request, res: Response, next: NextFunction)
     return;
   }
 
+  let userId: string;
   try {
     const payload = verifyUserToken(token);
-    req.user = { id: payload.sub as string };
-    next();
+    userId = payload.sub as string;
   } catch (err: any) {
     res.status(401).json({ error: err.message || AUTH_ERRORS.INVALID_USER_TOKEN });
+    return;
   }
+
+  // Accounts in their deletion grace period (or already deleted) are locked out of the API.
+  if (await isAccountLocked(userId)) {
+    res.status(401).json({ error: ACCOUNT_LOCKED_MESSAGE, code: "ACCOUNT_PENDING_DELETION" });
+    return;
+  }
+  req.user = { id: userId };
+  next();
 }
 
 // Alias for backward compatibility
@@ -213,7 +232,7 @@ export function requireAnyAuth(req: Request, res: Response, next: NextFunction):
 
 
 // Verifies the admin-panel JWT (issued by /api/admin/auth/*) and attaches `req.admin`.
-export function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAdminAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization || "";
   const [scheme, token] = header.split(" ");
 
@@ -224,11 +243,61 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
 
   try {
     const payload = verifyAdminToken(token);
-    req.admin = { id: payload.id, email: payload.email, role: payload.role };
+    let role = payload.role;
+    // Access-code sessions (sel_admin_root / super_admin_root) have no admin row. Real admin accounts are
+    // re-read on every request so a deactivated or demoted admin loses access immediately, not at token expiry.
+    if (!/_root$/.test(payload.id)) {
+      const row = await prisma.adminUser.findUnique({ where: { id: payload.id }, select: { role: true, isActive: true } });
+      if (!row || !row.isActive) {
+        res.status(401).json({ error: "Admin account is inactive" });
+        return;
+      }
+      role = row.role;
+    }
+    req.admin = { id: payload.id, email: payload.email, role };
     next();
   } catch {
     res.status(401).json({ error: "Invalid or expired admin token" });
   }
+}
+
+// Admin JWT that is NOT a customer-support role. Support agents/leads/viewers receive the same token type
+// as back-office admins, so routes that change money, rewards, notifications or settlements must use this.
+export function requireBackOfficeAdmin(req: Request, res: Response, next: NextFunction): void {
+  requireAdminAuth(req, res, () => {
+    const role = String(req.admin?.role || "").toUpperCase();
+    if (!role || role.startsWith("SUPPORT_")) {
+      res.status(403).json({ error: "Insufficient permissions" });
+      return;
+    }
+    next();
+  });
+}
+
+// Seller-admin panel (onboarding verification, agreements, commission, product approvals): the seller-admin
+// access-code token (ONBOARDING_VERIFIER) or a super admin. Never customer-support roles.
+export function requireSellerAdmin(req: Request, res: Response, next: NextFunction): void {
+  requireAdminAuth(req, res, () => {
+    const role = String(req.admin?.role || "").toUpperCase();
+    if (role !== "SUPER_ADMIN" && role !== "ONBOARDING_VERIFIER") {
+      res.status(403).json({ error: "Seller admin permissions required" });
+      return;
+    }
+    next();
+  });
+}
+
+// Strict SUPER_ADMIN guard for money, commission, agreement, Hubble, and reward-config routes.
+// Prevents non-support roles like ONBOARDING_VERIFIER or NOTIFICATION_ADMIN from reaching financial endpoints.
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  requireAdminAuth(req, res, () => {
+    const role = String(req.admin?.role || "").toUpperCase();
+    if (role !== "SUPER_ADMIN") {
+      res.status(403).json({ error: "Super admin permissions required" });
+      return;
+    }
+    next();
+  });
 }
 
 // Verifies either seller JWT or admin JWT for seller operations

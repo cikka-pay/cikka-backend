@@ -2,8 +2,18 @@ import { Router, Request, Response } from "express";
 import { rewardsRulesStore } from "../services/rewardsRulesStore.service";
 import { prisma } from "../config/prisma";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
+import { config } from "../config/env";
 
 const router = Router();
+
+// Test-only endpoints: they create fake orders / return hard-coded numbers, so they do not exist in production.
+const devOnly = (_req: Request, res: Response, next: () => void) => {
+  if (config.isProduction) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
+  next();
+};
 
 router.get("/rules", (_req: Request, res: Response) => {
   res.json({ rules: rewardsRulesStore.getAll() });
@@ -57,7 +67,7 @@ router.post("/simulate", (req: Request, res: Response) => {
   res.json({ simulation: result });
 });
 
-router.get("/analytics", (_req: Request, res: Response) => {
+router.get("/analytics", devOnly, (_req: Request, res: Response) => {
   res.json({
     analytics: {
       totalRewardsRupees: 23902,
@@ -145,7 +155,7 @@ router.get("/mall-orders", async (_req: Request, res: Response) => {
   }
 });
 
-router.post("/bypass-mall-order", async (req: Request, res: Response) => {
+router.post("/bypass-mall-order", devOnly, async (req: Request, res: Response) => {
   try {
     const {
       customerName = "Test Customer",

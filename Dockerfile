@@ -48,6 +48,8 @@ RUN addgroup --system --gid 1001 cikka && \
 
 WORKDIR /app
 
+ENV NODE_ENV=production
+
 # Copy prod deps from deps stage (owned by cikka)
 COPY --from=deps    --chown=cikka:cikka /app/node_modules ./node_modules
 
@@ -55,8 +57,8 @@ COPY --from=deps    --chown=cikka:cikka /app/node_modules ./node_modules
 COPY --from=builder --chown=cikka:cikka /app/dist         ./dist
 COPY --from=builder --chown=cikka:cikka /app/prisma       ./prisma
 
-# Copy the generated Prisma client (now lives in src/generated/prisma, compiled to dist/generated/prisma)
-COPY --from=builder --chown=cikka:cikka /app/dist/generated ./dist/generated
+# NOTE: the generated Prisma client (src/generated/prisma) is compiled into dist/generated/prisma, so the
+# dist copy above already contains it.
 
 # NOTE: the prisma CLI (used by `migrate deploy` below) is a production dependency, so the deps stage already
 # installed it together with ALL of its own dependencies (effect, c12, deepmerge-ts, ...). Do NOT copy only
@@ -69,11 +71,17 @@ COPY --chown=cikka:cikka prisma.config.ts ./
 # Copy package.json (needed for some runtime checks)
 COPY --chown=cikka:cikka package.json ./
 
+# Start script: migrations, then the server (see the header of docker-entrypoint.sh for its env switches)
+COPY --chown=cikka:cikka docker-entrypoint.sh ./
+
 USER cikka
 
 EXPOSE 4000
 
-# Ensure migrations are applied before starting (safe to run repeatedly)
-# Self-heal: these migrations are idempotent (IF NOT EXISTS), so if one is left marked failed by an
-# interrupted start (P3009) mark it rolled back and let migrate deploy re-apply it. No-op when not failed.
-CMD ["sh", "-c", "P=node_modules/prisma/build/index.js; for m in 20261229100000_notification_engine 20261230100000_damage_claims; do node $P migrate resolve --rolled-back $m >/dev/null 2>&1 || true; done; node $P migrate deploy && node dist/server.js"]
+# Liveness probe: /health/live does not touch the database, so a database outage does not restart the container.
+# Use /health (readiness, checks the database) for the load balancer / platform healthcheck instead.
+# start-period leaves room for migrations at boot.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||4000)+'/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+CMD ["sh", "docker-entrypoint.sh"]

@@ -2,25 +2,29 @@ import { Router } from "express";
 import * as adminAuth from "../controllers/admin-auth.controller";
 import * as adminOnboarding from "../controllers/admin-onboarding.controller";
 import * as adminCommissionAgreement from "../controllers/admin-commission-agreement.controller";
-import { requireAdminAuth } from "../middleware/auth.middleware";
+import { staffLoginIpLimit, staffLoginIdentLimit } from "../middleware/apiLimits";
+import { requireAdminAuth, requireBackOfficeAdmin, requireSellerAdmin, requireSuperAdmin } from "../middleware/auth.middleware";
 import adminNotificationsRoutes from "./adminNotifications.routes";
 
 const router = Router();
 
 // Auth Routes
-router.post("/auth/login", adminAuth.adminLogin);
-router.post("/auth/verify-access-code", adminAuth.verifyAccessCode);
+router.post("/auth/login", staffLoginIpLimit, staffLoginIdentLimit, adminAuth.adminLogin);
+router.post("/auth/verify-access-code", staffLoginIpLimit, adminAuth.verifyAccessCode);
 
 // Everything below requires an admin token from one of the routes above.
 router.use(requireAdminAuth);
 
 router.get("/auth/me", adminAuth.getAdminProfile);
 
+// Everything below is back-office only: customer-support roles (SUPPORT_*) stop here.
+router.use(requireBackOfficeAdmin);
+
 // Notification Management Dashboard (cikka-notification)
 router.use("/notifications", adminNotificationsRoutes);
 
 // BBPS Fetches:Payments (5:1) monitor — rolling 30 days.
-router.get("/bbps/ratio", async (_req, res, next) => {
+router.get("/bbps/ratio", requireSuperAdmin, async (_req, res, next) => {
   try {
     const { computeBbpsRatio } = await import("../services/cardBillCache.service");
     res.json({ success: true, ...(await computeBbpsRatio()) });
@@ -41,13 +45,13 @@ router.delete("/sellers/:sellerId", adminOnboarding.deleteApplication);
 // Approved Sellers
 router.get("/sellers/approved", adminOnboarding.getApprovedSellers);
 
-// Company Commission Structure Routes
-router.get("/sellers/:sellerId/commission", adminCommissionAgreement.getSellerCommissionConfig);
-router.put("/sellers/:sellerId/commission", adminCommissionAgreement.updateSellerCommissionConfig);
+// Company Commission Structure Routes (seller-admin panel + super admin)
+router.get("/sellers/:sellerId/commission", requireSellerAdmin, adminCommissionAgreement.getSellerCommissionConfig);
+router.put("/sellers/:sellerId/commission", requireSellerAdmin, adminCommissionAgreement.updateSellerCommissionConfig);
 
-// Customized Merchant Agreement Routes
-router.get("/sellers/:sellerId/agreement", adminCommissionAgreement.getSellerAgreementConfig);
-router.put("/sellers/:sellerId/agreement", adminCommissionAgreement.updateSellerAgreementConfig);
+// Customized Merchant Agreement Routes (seller-admin panel + super admin)
+router.get("/sellers/:sellerId/agreement", requireSellerAdmin, adminCommissionAgreement.getSellerAgreementConfig);
+router.put("/sellers/:sellerId/agreement", requireSellerAdmin, adminCommissionAgreement.updateSellerAgreementConfig);
 
 // Approved Sellers & Product Approvals
 router.get("/sellers/:id/products", adminOnboarding.getSellerProducts);
@@ -55,8 +59,8 @@ router.get("/products/approval-queue", adminOnboarding.getProductApprovalQueue);
 router.patch("/products/:id/approval", adminOnboarding.updateProductApproval);
 router.patch("/products/:id/price-approval", adminOnboarding.updateProductPriceApproval);
 
-// Hubble Money Rewards Net for Website Admin
-router.get("/hubble", async (_req, res) => {
+// Hubble Money Rewards Net for Website Admin (SUPER_ADMIN only)
+router.get("/hubble", requireSuperAdmin, async (_req, res) => {
   try {
     const { HubbleRestClient } = await import("../services/hubble-rest.service");
     const summary = await HubbleRestClient.getHubbleAdminSummary();
@@ -81,19 +85,19 @@ router.post("/user-notifications/broadcast", broadcastUserNotificationHandler);
 router.post("/user-notifications/drop", adminBroadcastDropHandler);
 router.post("/user-notifications/event", adminBroadcastEventHandler);
 
-// Reward Control Plane — Founder Note dashboard (Cikka Mall + Cikka Pay reward logic)
+// Reward Control Plane — Founder Note dashboard (SUPER_ADMIN only)
 import * as rewardsCfg from "../controllers/admin-rewards-config.controller";
-router.get("/rewards/config/live", rewardsCfg.getLive);
-router.get("/rewards/config/versions", rewardsCfg.listVersions);
-router.get("/rewards/config/versions/:id", rewardsCfg.getVersion);
-router.post("/rewards/config/drafts", rewardsCfg.createDraft);
-router.put("/rewards/config/drafts/:id", rewardsCfg.updateDraft);
-router.delete("/rewards/config/drafts/:id", rewardsCfg.discardDraft);
-router.post("/rewards/config/versions/:id/publish", rewardsCfg.publishVersion);
-router.post("/rewards/config/versions/:id/rollback", rewardsCfg.rollbackVersion);
-router.post("/rewards/config/kill-switch", rewardsCfg.setKillSwitch);
-router.post("/rewards/config/simulate", rewardsCfg.simulate);
-router.post("/rewards/calculate", rewardsCfg.calculate);
+router.get("/rewards/config/live", requireSuperAdmin, rewardsCfg.getLive);
+router.get("/rewards/config/versions", requireSuperAdmin, rewardsCfg.listVersions);
+router.get("/rewards/config/versions/:id", requireSuperAdmin, rewardsCfg.getVersion);
+router.post("/rewards/config/drafts", requireSuperAdmin, rewardsCfg.createDraft);
+router.put("/rewards/config/drafts/:id", requireSuperAdmin, rewardsCfg.updateDraft);
+router.delete("/rewards/config/drafts/:id", requireSuperAdmin, rewardsCfg.discardDraft);
+router.post("/rewards/config/versions/:id/publish", requireSuperAdmin, rewardsCfg.publishVersion);
+router.post("/rewards/config/versions/:id/rollback", requireSuperAdmin, rewardsCfg.rollbackVersion);
+router.post("/rewards/config/kill-switch", requireSuperAdmin, rewardsCfg.setKillSwitch);
+router.post("/rewards/config/simulate", requireSuperAdmin, rewardsCfg.simulate);
+router.post("/rewards/calculate", requireSuperAdmin, rewardsCfg.calculate);
 router.get("/rewards/audit", rewardsCfg.listAudit);
 router.get("/rewards/sellers", rewardsCfg.listSellers);
 router.put("/rewards/sellers/:id/special", rewardsCfg.setSpecialSeller);

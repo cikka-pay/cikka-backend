@@ -192,42 +192,14 @@ export const razorpayRouteService = {
       const errorMsg = errData?.error?.description || err.message || "Failed to create Razorpay Route linked account";
       console.warn(`[Razorpay Route Warning] Account creation API notice: ${errorMsg}`);
 
-      // 1. Detect if Razorpay indicated an existing linked account for this merchant email
-      // Example: "Merchant email already exists for account - SgpZQu8q5qVsrI"
-      const existingAccountMatch = errorMsg.match(/account\s*-\s*([A-Za-z0-9_-]+)/i);
-      if (existingAccountMatch && existingAccountMatch[1]) {
-        const rawId = existingAccountMatch[1];
-        const realAccountId = rawId.startsWith("acc_") ? rawId : `acc_${rawId}`;
-        console.log(`[Razorpay Route - Live Mode] Existing live account detected from Razorpay: ${realAccountId}. Linking to seller.`);
-
-        try {
-          await prisma.seller.update({
-            where: { id: data.sellerId },
-            data: {
-              razorpayAccountId: realAccountId,
-              razorpayAccountStatus: "ACTIVATED",
-            } as any,
-          });
-
-          await prisma.sellerOnboarding.updateMany({
-            where: { sellerId: data.sellerId },
-            data: {
-              razorpayAccountId: realAccountId,
-              razorpayAccountStatus: "ACTIVATED",
-            } as any,
-          });
-        } catch (dbErr: any) {
-          console.warn(`[DB Notice] Linked account save notice: ${dbErr.message}`);
-        }
-
-        return {
-          success: true,
-          accountId: realAccountId,
-          status: "ACTIVATED",
-          message: `Linked to existing Razorpay Route Account (${realAccountId}).`,
-          rawResponse: errData,
-        };
-      }
+      // Do not hijack/link another seller's Razorpay account by regex-parsing error messages.
+      // Return failure so the onboarding/payout team or seller resolves the conflict explicitly.
+      return {
+        success: false,
+        status: "FAILED",
+        message: errorMsg,
+        rawResponse: errData,
+      };
 
       // 2. Check if Real/Live Mode is active
       const keyId = (process.env.RAZORPAY_KEY_ID || config.razorpayKeyId || "").trim();
@@ -444,6 +416,18 @@ export const razorpayRouteService = {
         };
       }
       return { success: false, error: errorMsg, rawResponse: errData };
+    }
+  },
+
+  /** Existing transfer on a payment for this order (double-pay guard for Mall payout retries). Null if none / lookup failed. */
+  async findPaymentTransferByOrder(paymentId: string, orderNumber: string): Promise<{ transferId: string; onHold: boolean } | null> {
+    try {
+      const response = await axios.get(`${RAZORPAY_BASE_URL}/payments/${paymentId}/transfers`, { headers: getRazorpayAuthHeaders(), timeout: 15000 });
+      const hit = (response.data?.items || []).find((t: any) => t?.notes?.orderNumber === orderNumber);
+      return hit ? { transferId: String(hit.id), onHold: Boolean(hit.on_hold) } : null;
+    } catch (err: any) {
+      console.warn(`[Razorpay Route] payment transfer lookup failed for ${orderNumber}: ${err.response?.data?.error?.description || err.message}`);
+      return null;
     }
   },
 

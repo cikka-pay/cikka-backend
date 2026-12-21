@@ -3,6 +3,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { storageService } from "../external";
 import { isSafeKey } from "../external/storage/storage.utils";
 import { uploadFile } from "../services/upload.service";
+import { sniffImageMime } from "../utils/imageSniff";
 
 // Folders a client may upload into via POST /uploads/image.
 const IMAGE_FOLDERS = ["images", "products", "logos", "avatars", "reviews"] as const;
@@ -16,17 +17,6 @@ export const PUBLIC_FOLDERS: readonly string[] = [...IMAGE_FOLDERS, "returns"];
 export function isPublicKey(key: string): boolean {
   const first = String(key || "").replace(/^\/+/, "").split("/")[0];
   return PUBLIC_FOLDERS.includes(first);
-}
-
-/** Verify the real file type from magic bytes instead of trusting the client MIME. */
-function sniffImageMime(buf: Buffer): string | null {
-  if (!buf || buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
-  if (buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (buf.slice(0, 4).toString("ascii") === "RIFF" && buf.slice(8, 12).toString("ascii") === "WEBP") return "image/webp";
-  const gif = buf.slice(0, 6).toString("ascii");
-  if (gif === "GIF87a" || gif === "GIF89a") return "image/gif";
-  return null;
 }
 
 // GET /files/<key> — public, streams a stored file (product images, logos).
@@ -89,12 +79,36 @@ export const uploadImageHandler = asyncHandler(async (req: Request, res: Respons
   res.status(201).json({ url: result.url, key: result.key });
 });
 
+/** Real type of a review/return media file from its magic bytes (never the client-supplied MIME). */
+function sniffMediaMime(buf: Buffer): string | null {
+  const img = sniffImageMime(buf);
+  if (img) return img;
+  if (!buf || buf.length < 12) return null;
+  if (buf.slice(4, 8).toString("ascii") === "ftyp") {
+    const brand = buf.slice(8, 12).toString("ascii");
+    return brand === "qt  " ? "video/quicktime" : "video/mp4"; // mp4 / m4v / mov family
+  }
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return "video/webm";
+  return null;
+}
+const MEDIA_FOLDERS = ["reviews", "returns"] as const;
+
 export const uploadMediaHandler = asyncHandler(async (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: 'No media file uploaded (expected field "file")' });
     return;
   }
+  const sniffed = sniffMediaMime(req.file.buffer);
+  if (!sniffed) {
+    res.status(400).json({ error: "Unsupported file. Allowed: JPEG, PNG, WebP, GIF, MP4, MOV, WebM" });
+    return;
+  }
+  req.file.mimetype = sniffed;
   const requested = typeof req.query.folder === "string" ? req.query.folder : "reviews";
+  if (!(MEDIA_FOLDERS as readonly string[]).includes(requested)) {
+    res.status(400).json({ error: `Invalid folder. Allowed: ${MEDIA_FOLDERS.join(", ")}` });
+    return;
+  }
   const entityId = req.seller ? `seller-${req.seller.id}` : req.user ? `user-${req.user.id}` : "guest";
   const result = await uploadFile({ file: req.file, folder: requested, entityId });
   res.status(201).json({ url: result.url, key: result.key });

@@ -88,7 +88,7 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
       const res = await request(app)
         .post("/api/returns/request")
         .set("Authorization", `Bearer ${userAToken}`)
-        .send({ reason: "Damaged" });
+        .send({ reason: "Changed my mind" }); // not a damage claim, so the photo rule does not apply
 
       expect(res.status).toBe(400);
       expect(res.body.error).toContain("orderId or orderNumber is required");
@@ -204,6 +204,9 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
         status: "INACTIVE",
       } as any);
 
+      // The product has order history, so it must be archived (a product with no history is hard-deleted).
+      vi.spyOn(prisma.orderItem, "count").mockResolvedValue(3 as any);
+      vi.spyOn(prisma.return, "count").mockResolvedValue(0 as any);
       const orderItemDeleteSpy = vi.spyOn(prisma.orderItem, "deleteMany");
 
       const res = await request(app)
@@ -211,7 +214,7 @@ describe("Cikka Mall Security Hardening & Vulnerability Remediation", () => {
         .set("Authorization", `Bearer ${sellerAToken}`);
 
       expect(res.status).toBe(200);
-      expect(res.body.message).toContain("archived successfully");
+      expect(res.body.message).toContain("archived");
       expect(updateSpy).toHaveBeenCalledWith({
         where: { id: "prod-seller-a" },
         data: { status: "INACTIVE" },

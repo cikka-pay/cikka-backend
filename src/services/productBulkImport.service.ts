@@ -17,6 +17,7 @@
  */
 import { isIP } from "net";
 import { RETURN_POLICIES, isReturnPolicy, needsReReview, pickSellerProductFields } from "./productListing.service";
+import { deriveVariants, sanitizeVariants, type RawVariant, type VariantInput } from "./productVariantsImport";
 
 // ── Limits ───────────────────────────────────────────────────────────────────
 export const BULK_MAX_BYTES = 2 * 1024 * 1024;
@@ -102,7 +103,7 @@ export function csvToRecords(text: string): { headers: string[]; records: RawRec
 }
 
 // ── Format detection + normalisation ─────────────────────────────────────────
-export type BulkFormat = "cikka" | "shopify" | "woocommerce";
+export type BulkFormat = "cikka" | "shopify" | "woocommerce" | "shopify-api";
 
 export function detectFormat(headers: string[]): BulkFormat {
   const h = new Set(headers);
@@ -111,7 +112,7 @@ export function detectFormat(headers: string[]): BulkFormat {
   return "cikka";
 }
 
-export interface NormalizedRow { rowNumber: number; fields: Partial<Record<Col, string>>; warnings: string[] }
+export interface NormalizedRow { rowNumber: number; fields: Partial<Record<Col, string>>; warnings: string[]; variants?: VariantInput[] }
 
 export function stripHtml(html: string): string {
   return (html || "")
@@ -125,9 +126,19 @@ export function stripHtml(html: string): string {
 const firstCategory = (v: string) => (v || "").split(",")[0].split(">")[0].trim();
 const DEFAULTS_WARNING = "GST slab defaulted to 18% and return policy to 7_DAY_RETURN (not in this export) - review before approval";
 
+/** Option names ("Size", "Color"...) of a Shopify CSV row. */
+const shopifyOptionNames = (c: Record<string, string>) => [c.option1_name, c.option2_name, c.option3_name].map((x) => x || "");
+const shopifyRawVariant = (c: Record<string, string>): RawVariant => ({
+  options: [c.option1_value, c.option2_value, c.option3_value].map((x) => x || ""),
+  price: Number((c.variant_price || "").replace(/,/g, "")),
+  compareAt: c.variant_compare_at_price ? Number(c.variant_compare_at_price.replace(/,/g, "")) : undefined,
+  qty: Number(c.variant_inventory_qty || 0),
+});
+
 function normalizeShopify(records: RawRecord[]): NormalizedRow[] {
   const out: NormalizedRow[] = [];
-  const byHandle = new Map<string, { row: NormalizedRow; variants: number; images: string[] }>();
+  type Entry = { row: NormalizedRow; images: string[]; options: string[]; raws: RawVariant[] };
+  const byHandle = new Map<string, Entry>();
   let lastHandle = "";
   for (const r of records) {
     const c = r.cells;
@@ -136,8 +147,8 @@ function normalizeShopify(records: RawRecord[]): NormalizedRow[] {
     const existing = handle ? byHandle.get(handle) : undefined;
     if (existing) {
       const isVariant = !!(c.variant_sku || c.variant_price);
-      if (isVariant) existing.variants++;
-      else if (c.image_src && !existing.images.includes(c.image_src)) existing.images.push(c.image_src);
+      if (isVariant) existing.raws.push(shopifyRawVariant(c));
+      if (c.image_src && !existing.images.includes(c.image_src)) existing.images.push(c.image_src);
       continue;
     }
     const grams = Number(c.variant_grams);
@@ -160,25 +171,56 @@ function normalizeShopify(records: RawRecord[]): NormalizedRow[] {
         image_urls: c.image_src, status: "DRAFT",
       },
     };
-    const entry = { row, variants: 0, images: c.image_src ? [c.image_src] : [] };
+    const entry: Entry = { row, images: c.image_src ? [c.image_src] : [], options: shopifyOptionNames(c), raws: c.variant_price ? [shopifyRawVariant(c)] : [] };
     if (handle) byHandle.set(handle, entry);
     out.push(row);
     (row as any)._entry = entry;
   }
   for (const row of out) {
-    const e = (row as any)._entry as { variants: number; images: string[] } | undefined;
+    const e = (row as any)._entry as Entry | undefined;
     delete (row as any)._entry;
     if (!e) continue;
     row.fields.image_urls = e.images.join("|");
-    if (e.variants > 0) row.warnings.push(`${e.variants} variants skipped (only the first variant row was imported)`);
+    applyDerivedVariants(row, e.options, e.raws);
   }
   return out;
 }
 
+/** Shared by every importer: variants -> rows, base price (lowest), total stock, warnings. */
+export function applyDerivedVariants(row: NormalizedRow, optionNames: string[], raws: RawVariant[]) {
+  if (raws.length <= 1) return;
+  const d = deriveVariants(optionNames, raws);
+  if (d.basePrice !== undefined) {
+    row.fields.price = String(d.basePrice);
+    if (d.baseMrp !== undefined) row.fields.mrp = String(d.baseMrp); else if (row.fields.mrp && Number(row.fields.mrp) < d.basePrice) row.fields.mrp = "";
+    row.fields.stock_qty = String(d.totalQty);
+  }
+  if (d.variants.length > 0) row.variants = d.variants;
+  row.warnings.push(...d.warnings);
+}
+
+const wooOptionNames = (c: Record<string, string>) => [c.attribute_1_name, c.attribute_2_name, c.attribute_3_name].map((x) => x || "");
+const wooRawVariant = (c: Record<string, string>, parentName = ""): RawVariant => {
+  const regular = Number((c.regular_price || "").replace(/,/g, ""));
+  const sale = c.sale_price ? Number(c.sale_price.replace(/,/g, "")) : NaN;
+  const price = Number.isFinite(sale) && sale > 0 ? sale : regular;
+  let options = [c.attribute_1_value_s, c.attribute_2_value_s, c.attribute_3_value_s].map((x) => x || "");
+  if (!options.some(Boolean) && parentName && c.name && c.name.startsWith(parentName)) {
+    // export without attribute columns: variation names look like "<Product> - <choice>"
+    options = [c.name.slice(parentName.length).replace(/^\s*[-–:]\s*/, "").trim(), "", ""];
+  }
+  return {
+    options,
+    price, compareAt: Number.isFinite(regular) && regular > price ? regular : undefined,
+    qty: Number(c.stock || 0),
+  };
+};
+
 function normalizeWoo(records: RawRecord[]): NormalizedRow[] {
   const isVariation = (c: Record<string, string>) => /variation/i.test(c.type || "");
   const out: NormalizedRow[] = [];
-  const index = new Map<string, { row: NormalizedRow; variants: number; priced: boolean }>();
+  type Entry = { row: NormalizedRow; options: string[]; raws: RawVariant[] };
+  const index = new Map<string, Entry>();
   const toRow = (r: RawRecord): NormalizedRow => {
     const c = r.cells;
     const kg = Number(c.weight_kg);
@@ -202,7 +244,7 @@ function normalizeWoo(records: RawRecord[]): NormalizedRow[] {
   for (const r of records) {
     if (isVariation(r.cells)) continue;
     const row = toRow(r);
-    const entry = { row, variants: 0, priced: !!row.fields.price };
+    const entry: Entry = { row, options: wooOptionNames(r.cells), raws: [] };
     out.push(row);
     if (r.cells.sku) index.set(r.cells.sku, entry);
     if (r.cells.id) index.set("id:" + r.cells.id, entry);
@@ -211,13 +253,16 @@ function normalizeWoo(records: RawRecord[]): NormalizedRow[] {
     if (!isVariation(r.cells)) continue;
     const entry = index.get(r.cells.parent);
     if (!entry) { out.push(toRow(r)); continue; } // orphan variation: import as its own product
-    entry.variants++;
-    const f = entry.row.fields, v = toRow(r).fields;
-    if (!entry.priced && v.price) { f.price = v.price; f.mrp = v.mrp; entry.priced = true; }
-    if (!f.weight_grams && v.weight_grams) f.weight_grams = v.weight_grams;
+    entry.raws.push(wooRawVariant(r.cells, entry.row.fields.name || ""));
+    const v = toRow(r).fields;
+    if (!entry.row.fields.weight_grams && v.weight_grams) entry.row.fields.weight_grams = v.weight_grams;
   }
   for (const e of new Set(index.values())) {
-    if (e.variants > 0) e.row.warnings.push(`${e.variants} variants skipped (price taken from the first variation if the parent had none)`);
+    if (e.raws.length === 1) {
+      // a single variation: use its price as the product price (and its stock) when the parent had none
+      const only = e.raws[0];
+      if (!e.row.fields.price && Number.isFinite(only.price) && only.price > 0) e.row.fields.price = String(only.price);
+    } else applyDerivedVariants(e.row, e.options.some(Boolean) ? e.options : ["Variant"], e.raws);
   }
   return out.sort((a, b) => a.rowNumber - b.rowNumber);
 }
@@ -265,6 +310,7 @@ export interface ParsedRow {
   mrp?: number; price: number; gstSlab?: number; stockQty?: number; lowStockThreshold?: number;
   weightGrams: number; dimLengthCm?: number; dimWidthCm?: number; dimHeightCm?: number;
   returnPolicy: string; dispatchDays?: string; imageUrls?: string[]; requestedStatus: "DRAFT" | "INACTIVE" | "SUBMIT";
+  variants?: VariantInput[];
 }
 
 export function parseRowFields(f: Partial<Record<Col, string>>): { value?: ParsedRow; errors: RowIssue[]; warnings: string[] } {
@@ -390,6 +436,8 @@ export interface RowPlan {
   kind: "create" | "update";
   id?: string;
   data: Record<string, any>;
+  /** Variant choices to create / sync after the product row (update path). */
+  variants?: VariantInput[];
   priceRequest?: { name: string; sku: string; currentPrice: number; pendingPrice: number; pendingMrp?: number };
 }
 export interface RowResult {
@@ -436,6 +484,7 @@ export function planRow(v: ParsedRow, existing: ExistingProduct | undefined, ctx
     // Same as createProduct: a seller either keeps a draft or submits for review. Never ACTIVE.
     data.status = v.requestedStatus === "SUBMIT" ? "PENDING_APPROVAL" : "DRAFT";
     if (v.requestedStatus === "INACTIVE") warnings.push("New products cannot start INACTIVE - saved as DRAFT");
+    if (v.variants?.length) data.variants = { create: v.variants.map((x) => ({ typeName: x.typeName, value: x.value, stockQty: x.stockQty, ...(x.price !== undefined ? { price: x.price } : {}) })) };
     return { plan: { kind: "create", data }, errors, warnings };
   }
 
@@ -478,14 +527,17 @@ export function planRow(v: ParsedRow, existing: ExistingProduct | undefined, ctx
     warnings.push("Price/MRP change sent for admin approval - the live price stays unchanged until approved");
   }
 
-  const material = needsReReview(existing, updateData);
+  const keyOf = (x: { typeName: string; value: string }) => `${String(x.typeName).toLowerCase()}\u0000${String(x.value).toLowerCase()}`;
+  const oldKeys = new Set(((existing.variants as any[]) || []).map(keyOf));
+  const variantsChanged = !!v.variants?.length && (v.variants.length !== oldKeys.size || v.variants.some((x) => !oldKeys.has(keyOf(x))));
+  const material = needsReReview(existing, updateData) || variantsChanged;
   const st = resolveUpdateStatus(existing.status, v.requestedStatus, material);
   updateData.status = st.status;
   if (st.clearRejection) updateData.rejectionReason = null;
   if (LIVE.includes(existing.status) && material) warnings.push("Reviewed fields changed - the product goes back to PENDING_APPROVAL until re-approved");
   if (v.requestedStatus === "INACTIVE" && !LIVE.includes(existing.status)) warnings.push("INACTIVE only applies to live products - this one stays DRAFT/in review");
   delete updateData.sku;
-  return { plan: { kind: "update", id: existing.id, data: updateData, priceRequest }, errors, warnings };
+  return { plan: { kind: "update", id: existing.id, data: updateData, variants: v.variants, priceRequest }, errors, warnings };
 }
 
 /** Pure: validate every row and decide create/update. `existingBySku` keys are UPPERCASE SKUs. */
@@ -500,6 +552,11 @@ export function planRows(rows: NormalizedRow[], existingBySku: Map<string, Exist
     if (display.sku && seen.has(display.sku)) {
       errors = [...errors, { column: "sku", message: `Duplicate SKU in this file (first used on row ${seen.get(display.sku)})` }];
     } else if (display.sku) seen.set(display.sku, r.rowNumber);
+    if (errors.length === 0 && parsed.value) {
+      const sv = sanitizeVariants(r.variants);
+      if (sv.errors.length) errors = [...errors, ...sv.errors.map((m) => ({ column: "variants", message: m }))];
+      else if (sv.variants?.length) parsed.value.variants = sv.variants;
+    }
     if (errors.length === 0 && parsed.value) {
       const p = planRow(parsed.value, existingBySku.get(parsed.value.sku), ctx);
       errors = p.errors; plan = p.plan; warnings.push(...p.warnings);
@@ -529,9 +586,13 @@ export async function validateBulk(db: Pick<BulkDb, "product">, ctx: PlanContext
   if (Buffer.byteLength(csv, "utf8") > BULK_MAX_BYTES) throw new BulkImportError(413, "File is larger than 2 MB");
   const { headers, records } = csvToRecords(csv);
   const format = detectFormat(headers);
-  const rows = normalizeRows(format, records);
+  return validateRows(db, ctx, format, normalizeRows(format, records));
+}
+
+/** Validates already-normalized rows (CSV or Shopify API) against the same rules. */
+export async function validateRows(db: Pick<BulkDb, "product">, ctx: PlanContext, format: BulkFormat, rows: NormalizedRow[]): Promise<ValidationSummary> {
   const skus = [...new Set(rows.map((r) => (r.fields.sku ?? "").trim().toUpperCase()).filter(Boolean))];
-  const found = skus.length ? await db.product.findMany({ where: { sku: { in: skus } } }) : [];
+  const found = skus.length ? await db.product.findMany({ where: { sku: { in: skus } }, include: { variants: true } }) : [];
   const existingBySku = new Map<string, ExistingProduct>(found.map((p: any) => [String(p.sku).toUpperCase(), p]));
   const results = planRows(rows, existingBySku, ctx);
   const errorRows = results.filter((r) => r.action === "error").length;
@@ -545,6 +606,21 @@ export async function validateBulk(db: Pick<BulkDb, "product">, ctx: PlanContext
 
 export interface CommitRowResult { row: number; sku: string; result: "created" | "updated" | "skipped" | "failed"; id?: string; message?: string; warnings: string[] }
 export interface CommitSummary { created: number; updated: number; skipped: number; failed: number; rows: CommitRowResult[] }
+
+/** Upserts the given choices; choices the file no longer lists are set to stock 0 (never deleted, orders may point at them). */
+async function syncVariants(tx: any, productId: string, variants: VariantInput[]) {
+  const existing: any[] = await tx.productVariant.findMany({ where: { productId } });
+  const keyOf = (x: { typeName: string; value: string }) => `${String(x.typeName).toLowerCase()}\u0000${String(x.value).toLowerCase()}`;
+  const byKey = new Map(existing.map((e) => [keyOf(e), e]));
+  const keep = new Set<string>();
+  for (const v of variants) {
+    keep.add(keyOf(v));
+    const cur = byKey.get(keyOf(v));
+    if (cur) await tx.productVariant.update({ where: { id: cur.id }, data: { stockQty: v.stockQty, price: v.price ?? null } });
+    else await tx.productVariant.create({ data: { productId, typeName: v.typeName, value: v.value, stockQty: v.stockQty, ...(v.price !== undefined ? { price: v.price } : {}) } });
+  }
+  for (const e of existing) if (!keep.has(keyOf(e)) && Number(e.stockQty) !== 0) await tx.productVariant.update({ where: { id: e.id }, data: { stockQty: 0 } });
+}
 
 export async function commitRows(db: BulkDb, sellerId: string, rows: RowResult[]): Promise<CommitSummary> {
   const out: CommitRowResult[] = [];
@@ -560,6 +636,7 @@ export async function commitRows(db: BulkDb, sellerId: string, rows: RowResult[]
       return { row: r.row, sku: r.sku, result: "created", id: p?.id, warnings: r.warnings };
     }
     const p = await tx.product.update({ where: { id: plan.id }, data: plan.data });
+    if (plan.variants?.length) await syncVariants(tx, plan.id!, plan.variants);
     return { row: r.row, sku: r.sku, result: "updated", id: p?.id ?? plan.id, warnings: r.warnings };
   };
   const notify = async (r: RowResult) => {

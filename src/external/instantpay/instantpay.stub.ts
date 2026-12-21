@@ -1,52 +1,7 @@
-import { InstantPayBankAccountRequestOptions, InstantPayBankAccountResult, InstantPayCinRequestOptions, InstantPayCinResult, InstantPayClient, InstantPayGstinRequestOptions, InstantPayGstinResult, InstantPayPanRequestOptions, InstantPayPanResult, InstantPayVpaRequestOptions, InstantPayVpaResult } from "./instantpay.interface";
+import { InstantPayBankAccountRequestOptions, InstantPayBankAccountResult, InstantPayCinRequestOptions, InstantPayCinResult, InstantPayClient, InstantPayGstinRequestOptions, InstantPayGstinResult, InstantPayVpaRequestOptions, InstantPayVpaResult } from "./instantpay.interface";
 
 export const instantpayStub: InstantPayClient = {
-  async verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult> {
-    const pan = typeof panOrOptions === "string" ? panOrOptions : panOrOptions.pan;
-    const formattedPan = pan.toUpperCase();
-    console.log(`[INSTANTPAY STUB] Verification requested for PAN: ${formattedPan.slice(0, 2)}******${formattedPan.slice(-2)}`);
 
-    if (formattedPan.endsWith("X")) {
-      return {
-        valid: false,
-        pan: formattedPan,
-        status: "INVALID",
-        rawResponse: {
-          statuscode: "ERR",
-          status: "FAILED",
-          message: "PAN not found in NSDL database",
-        },
-      };
-    }
-
-    const registeredName =
-      typeof panOrOptions !== "string" && panOrOptions.nameOnCard
-        ? panOrOptions.nameOnCard.toUpperCase()
-        : formattedPan.startsWith("AAAAA")
-        ? "DEV BYPASS USER"
-        : undefined;
-
-    return {
-      valid: true,
-      pan: formattedPan,
-      registeredName,
-      category: "INDIVIDUAL",
-      userGender: "M",
-      userDob: "XX7",
-      address: "123, Civil Lines, Jaipur, Rajasthan - 302001",
-      status: "VALID",
-      rawResponse: {
-        statuscode: "TXN",
-        status: "SUCCESS",
-        data: {
-          pan: formattedPan,
-          name: registeredName,
-          category: "INDIVIDUAL",
-          status: "ACTIVE",
-        },
-      },
-    };
-  },
 
   async verifyGstin(gstOrOptions: string | InstantPayGstinRequestOptions): Promise<InstantPayGstinResult> {
     const gstin = typeof gstOrOptions === "string" ? gstOrOptions : gstOrOptions.gstNumber;

@@ -161,15 +161,16 @@ model Seller {
   updatedAt DateTime @updatedAt
 
   // Relations
-  onboarding       SellerOnboarding?
-  products         Product[]
-  orders           Order[]
-  settlements      Settlement[]
-  notifications    Notification[]
-  settings         SellerSettings?
-  commissionConfig SellerCommissionConfig?
-  agreementConfig  SellerAgreementConfig?
-  teamMembers      TeamMember[]
+  onboarding        SellerOnboarding?
+  products          Product[]
+  shopifyConnection ShopifyConnection?
+  orders            Order[]
+  settlements       Settlement[]
+  notifications     Notification[]
+  settings          SellerSettings?
+  commissionConfig  SellerCommissionConfig?
+  agreementConfig   SellerAgreementConfig?
+  teamMembers       TeamMember[]
 
   @@map("sellers")
 }
@@ -217,7 +218,7 @@ model SellerOnboarding {
   signatoryPersonalPan     String?
   signatoryDob             DateTime? @db.Date // Signatory date of birth (>= 18y), collected next to PAN
   signatoryAadhaar         String? // DEPRECATED: Aadhaar no longer collected
-  signatoryAadhaarVerified Boolean @default(false) // DEPRECATED: Aadhaar no longer collected
+  signatoryAadhaarVerified Boolean   @default(false) // DEPRECATED: Aadhaar no longer collected
   signatoryMobile          String?
   signatoryEmail           String?
 
@@ -342,9 +343,9 @@ model Product {
   status ProductStatus @default(DRAFT)
 
   // Per-SKU listing terms (set by the seller, reviewed by admin)
-  returnPolicy   String   @default("7_DAY_RETURN") // 7_DAY_RETURN | 15_DAY_RETURN | 30_DAY_RETURN | 7_DAY_EXCHANGE | NON_RETURNABLE
-  sellerTier     String   @default("NORMAL") // NORMAL (22% commission) | SPECIAL (42% commission)
-  commissionRate Decimal  @default(22.00) @db.Decimal(5, 2)
+  returnPolicy   String  @default("7_DAY_RETURN") // 7_DAY_RETURN | 15_DAY_RETURN | 30_DAY_RETURN | 7_DAY_EXCHANGE | NON_RETURNABLE
+  sellerTier     String  @default("NORMAL") // NORMAL (22% commission) | SPECIAL (42% commission)
+  commissionRate Decimal @default(22.00) @db.Decimal(5, 2)
   pickupAddress  Json? // null = seller's registered pickup address; else { line1, city, state, pincode, shipwayWarehouseId? }
 
   // Moderation
@@ -471,11 +472,11 @@ model OrderItem {
   productId String
   product   Product @relation(fields: [productId], references: [id])
 
-  quantity  Int
-  unitPrice Decimal @db.Decimal(10, 2)
-  variantId String? // Optional — points to the chosen variant
+  quantity    Int
+  unitPrice   Decimal @db.Decimal(10, 2)
+  variantId   String? // Optional — points to the chosen variant
   /// Units already returned (approved partial / full returns). returnedQty <= quantity.
-  returnedQty Int @default(0)
+  returnedQty Int     @default(0)
 
   @@index([orderId])
   @@index([productId])
@@ -593,42 +594,42 @@ model Return {
   reverseShipwayOrderId String? @unique // Shipway order_id of the return shipment (RET-...)
 
   /// Exchange rows are stored as auto-approved Returns; this separates them from real returns.
-  isExchange       Boolean   @default(false)
+  isExchange              Boolean   @default(false)
   /// Seller SLA: reminder at ~24h, escalation to admin/support at 48h without a decision.
-  sellerReminderAt DateTime?
-  escalatedAt      DateTime?
+  sellerReminderAt        DateTime?
+  escalatedAt             DateTime?
   sellerWhatsappMessageId String?
 
   // Per-item returns (flag 67): which order line / how many units / money split of THIS return.
-  orderItemId       String?
-  variantId         String?
-  quantity          Int       @default(1)
-  lineTotal         Decimal?  @db.Decimal(10, 2)
-  cashRefunded      Decimal   @default(0) @db.Decimal(10, 2)
-  cashbackRestored  Decimal   @default(0) @db.Decimal(10, 2)
-  refundId          String?
+  orderItemId        String?
+  variantId          String?
+  quantity           Int       @default(1)
+  lineTotal          Decimal?  @db.Decimal(10, 2)
+  cashRefunded       Decimal   @default(0) @db.Decimal(10, 2)
+  cashbackRestored   Decimal   @default(0) @db.Decimal(10, 2)
+  refundId           String?
   transferReversalId String?
   /// Set once cash refund + cashback + reward clawback + transfer reversal all completed (idempotent no-op afterwards).
-  settledAt         DateTime?
-  rewardsReversedAt DateTime?
+  settledAt          DateTime?
+  rewardsReversedAt  DateTime?
   /// Frozen money plan (paise) computed once under the order row lock: cashback share, cash refund, transfer share, reward fraction.
-  settlementPlan    Json?
+  settlementPlan     Json?
 
   // Exchange (flag 73): signed price delta (+ paid by buyer, - refunded to buyer), its payment/refund ids.
-  newProductId      String?
-  exchangeDelta     Decimal?  @db.Decimal(10, 2)
-  deltaPaymentId    String?   @unique
-  deltaRefundId     String?
-  exchangeRoutedAt  DateTime?
+  newProductId     String?
+  exchangeDelta    Decimal?  @db.Decimal(10, 2)
+  deltaPaymentId   String?   @unique
+  deltaRefundId    String?
+  exchangeRoutedAt DateTime?
 
   // Damaged / defective claim (4h promise): 1-2 photos, buyer picks free replacement or full refund.
-  evidencePhotos    String[]  @default([])
-  resolution        String? // 'REPLACEMENT' | 'REFUND'
-  isDamageClaim     Boolean   @default(false)
+  evidencePhotos     String[]  @default([])
+  resolution         String? // 'REPLACEMENT' | 'REFUND'
+  isDamageClaim      Boolean   @default(false)
   /// Seller/ops decision deadline. Damage claims: createdAt + 4h. Null = legacy 24h/48h SLA.
-  slaDueAt          DateTime?
-  replacementOrderId String?  @unique
-  replacementOrder  Order?    @relation("ReplacementOrder", fields: [replacementOrderId], references: [id])
+  slaDueAt           DateTime?
+  replacementOrderId String?   @unique
+  replacementOrder   Order?    @relation("ReplacementOrder", fields: [replacementOrderId], references: [id])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -691,11 +692,11 @@ model User {
   // PAN onboarding (local 0ms validation gate — see PAN_VERIFICATION_AND_REWARDS_FLOW.md)
   firstName             String?
   lastName              String?
-  dateOfBirth           DateTime?       @db.Date
+  dateOfBirth           DateTime? @db.Date
   /// HMAC-SHA256(normalized PAN, pepper) — used to block the same PAN on two accounts.
-  panHash               String?         @unique
+  panHash               String?   @unique
   /// Soft-flagged by local heuristics (suspicious prefix/digits) for ops review. Never blocks entry.
-  panRiskFlag           Boolean         @default(false)
+  panRiskFlag           Boolean   @default(false)
   panRiskReasons        Json?
   /// pending | verified | action_required — set by the KYC portal from TRACES results
   kycStatus             String?
@@ -706,30 +707,30 @@ model User {
 
   // Complete-profile (gates the joiner bonus together with TRACES verification)
   /// Second login number. Logging in with it sends the OTP to `phone` (the main number).
-  alternatePhone           String?   @unique
+  alternatePhone           String?         @unique
   alternatePhoneVerifiedAt DateTime?
   /// Encrypted at rest (field encryption extension). Never returned unmasked.
   aadhaarNumber            String? // DEPRECATED: Aadhaar no longer collected
   /// HMAC of the normalized Aadhaar — blocks the same Aadhaar on two accounts.
-  aadhaarHash              String?   @unique // DEPRECATED: Aadhaar no longer collected
+  aadhaarHash              String?         @unique // DEPRECATED: Aadhaar no longer collected
   /// Set when every required profile item is filled in.
   profileCompletedAt       DateTime?
   /// One-time reward boost on the next Cikka Pay / Cikka Mall earn (granted on profile completion).
   rewardBoostGrantedAt     DateTime?
   rewardBoostUsedAt        DateTime?
   rewardBoostUsedRef       String?
-  panSubmissions        PanSubmission[]
+  panSubmissions           PanSubmission[]
 
   // Cikka Vault & Wallet Balances
-  ciPoints         Int     @default(0) // LEGACY: authoritative balance is UserWallet.ciPoints
-  cashbackBalance  Decimal @default(0.00) @db.Decimal(10, 2)
-  referralCode     String? @unique
-  referredById     String?
+  ciPoints                Int              @default(0) // LEGACY: authoritative balance is UserWallet.ciPoints
+  cashbackBalance         Decimal          @default(0.00) @db.Decimal(10, 2)
+  referralCode            String?          @unique
+  referredById            String?
   /// LEGACY mirror only; ReferralReward.refereeId (unique) is the idempotency record.
-  referralRewarded Boolean @default(false)
+  referralRewarded        Boolean          @default(false)
   /// Abuse checks (referrer vs referee), captured at OTP verify.
-  signupDeviceId   String?
-  signupIp         String?
+  signupDeviceId          String?
+  signupIp                String?
   referralRewardsGiven    ReferralReward[] @relation("ReferrerRewards")
   referralRewardsReceived ReferralReward[] @relation("RefereeReward")
 
@@ -745,10 +746,16 @@ model User {
   notifications    UserNotification[]
   pushTokens       UserPushToken[]
 
+  /// Account deletion (public web flow). Requested -> 14-day grace -> purged (PII anonymized).
+  deletionRequestedAt  DateTime?
+  deletionScheduledFor DateTime?
+  deletedAt            DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([referredById, profileCompletedAt])
+  @@index([deletionScheduledFor])
   @@map("users")
 }
 
@@ -833,32 +840,32 @@ model PaymentTransaction {
 // ============================================================
 
 model BbpsTransaction {
-  id            String        @id @default(uuid())
-  setuOrderId   String?       @unique // Setu `orderId` — null until a payment event names it
-  bbpsTxnId     String? // BBPS txn id (`txnId`); disputes reference it
-  refId         String? // Setu `refId` (bill fetch / payment request ref) — fallback key, not unique
-  sessionId     String? // Setu link session (`sessionId`)
-  userId        String? // Our User.id, from `customerId` (= custID); null if unknown
-  user          User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
-  mobileNumber  String?
-  billerId      String?
-  billerName    String?
-  category      String? // Setu `billerCategory`
-  billAmount    Decimal?      @db.Decimal(10, 2)
-  amountPaid    Decimal?      @db.Decimal(10, 2)
-  status        BbpsTxnStatus @default(PENDING)
-  paidOn        DateTime? // Setu `paidOn` (DD-MM-YYYY HH:mm:ss, IST) stored as an instant
-  errorCode     String?
-  errorMessage  String?
-  disputeRefId  String? // Setu dispute `referenceId`
-  disputeStatus String?
-  rawPayload    Json? // Last event payload that changed this row
+  id                  String        @id @default(uuid())
+  setuOrderId         String?       @unique // Setu `orderId` — null until a payment event names it
+  bbpsTxnId           String? // BBPS txn id (`txnId`); disputes reference it
+  refId               String? // Setu `refId` (bill fetch / payment request ref) — fallback key, not unique
+  sessionId           String? // Setu link session (`sessionId`)
+  userId              String? // Our User.id, from `customerId` (= custID); null if unknown
+  user                User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  mobileNumber        String?
+  billerId            String?
+  billerName          String?
+  category            String? // Setu `billerCategory`
+  billAmount          Decimal?      @db.Decimal(10, 2)
+  amountPaid          Decimal?      @db.Decimal(10, 2)
+  status              BbpsTxnStatus @default(PENDING)
+  paidOn              DateTime? // Setu `paidOn` (DD-MM-YYYY HH:mm:ss, IST) stored as an instant
+  errorCode           String?
+  errorMessage        String?
+  disputeRefId        String? // Setu dispute `referenceId`
+  disputeStatus       String?
+  rawPayload          Json? // Last event payload that changed this row
   /// Cikka Pay reward decision (set once, on the success webhook).
   /// rewardSeq = this payment's position among rewarded-decided payments on the same bill/card in the same cycle (1 = first).
-  rewardSeq          Int?
+  rewardSeq           Int?
   /// FULL | TIER1 | NONE (4th+ payment) | MICRO_CAP (over the ≤ ₹50 limit)
-  rewardTier         String?
-  rewardPoints       Int?
+  rewardTier          String?
+  rewardPoints        Int?
   rewardCashbackPaise Int?
 
   createdAt DateTime @default(now())
@@ -1413,24 +1420,24 @@ model UserVoucher {
 }
 
 model UserNotification {
-  id        String    @id @default(uuid())
-  userId    String
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  category  String
-  title     String
-  body      String
-  metadata  Json?
-  read      Boolean   @default(false)
-  readAt    DateTime?
-  createdAt DateTime  @default(now())
+  id            String    @id @default(uuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category      String
+  title         String
+  body          String
+  metadata      Json?
+  read          Boolean   @default(false)
+  readAt        DateTime?
+  createdAt     DateTime  @default(now())
   /// Notification engine tier: P0 transactional | P1 due-date/Golden Hour | P2 bridge | P3 retention
-  priority  String?
+  priority      String?
   /// cikka:// deep link
-  url       String?
+  url           String?
   /// Set by POST /api/user-notifications/:id/opened (first tap wins)
-  openedAt  DateTime?
+  openedAt      DateTime?
   /// True once an unopened P2/P3 promo was counted by the fatigue sweep
-  ignoreCounted Boolean @default(false)
+  ignoreCounted Boolean   @default(false)
 
   @@index([userId, read, createdAt])
   @@index([userId, priority, createdAt])
@@ -1625,17 +1632,17 @@ model KycAuditLog {
 // ============================================================
 
 model RewardConfigVersion {
-  id            String    @id @default(uuid())
-  version       Int       @unique
-  status        String // DRAFT | PENDING_APPROVAL | SCHEDULED | PUBLISHED | ARCHIVED
-  config        Json
-  checksum      String
-  changeNote    String    @default("")
-  effectiveFrom DateTime?
-  createdById   String
+  id             String    @id @default(uuid())
+  version        Int       @unique
+  status         String // DRAFT | PENDING_APPROVAL | SCHEDULED | PUBLISHED | ARCHIVED
+  config         Json
+  checksum       String
+  changeNote     String    @default("")
+  effectiveFrom  DateTime?
+  createdById    String
   createdByEmail String?
-  approvedById  String?
-  publishedAt   DateTime?
+  approvedById   String?
+  publishedAt    DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1688,15 +1695,15 @@ model RewardHold {
   billerName  String?
   tier        String?
 
-  expiresAt  DateTime
-  resolvedAt DateTime?
+  expiresAt   DateTime
+  resolvedAt  DateTime?
   /// Setu orderId of the pending BbpsTransaction this hold was derived from (release/void key).
   setuOrderId String?
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
-  @@index([setuOrderId])
   @@unique([userId, sessionId])
+  @@index([setuOrderId])
   @@index([userId, status])
   @@map("reward_holds")
 }
@@ -1704,20 +1711,19 @@ model RewardHold {
 /// History of customer delivery-address changes (made before the seller packs the order).
 /// One row per order per change; `checkoutRef` groups the orders changed together from one checkout.
 model OrderAddressChange {
-  id              String   @id @default(uuid())
-  orderId         String
-  orderNumber     String
-  checkoutRef     String
-  userId          String
-  oldAddress      Json
-  newAddress      Json
-  createdAt       DateTime @default(now())
+  id          String   @id @default(uuid())
+  orderId     String
+  orderNumber String
+  checkoutRef String
+  userId      String
+  oldAddress  Json
+  newAddress  Json
+  createdAt   DateTime @default(now())
 
   @@index([orderId])
   @@index([userId, createdAt])
   @@map("order_address_changes")
 }
-
 
 // ============================================================
 // ORDER REWARD GRANT — per-order Mall rewards (Reward Sovereignty Lock)
@@ -1736,10 +1742,10 @@ model OrderRewardGrant {
   orderId String @unique
   order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
-  ptsGranted          Int @default(0)
-  cashPaiseGranted    Int @default(0)
-  ptsConsumed         Int @default(0)
-  cashPaiseConsumed   Int @default(0)
+  ptsGranted        Int @default(0)
+  cashPaiseGranted  Int @default(0)
+  ptsConsumed       Int @default(0)
+  cashPaiseConsumed Int @default(0)
 
   /// Flag 58: reward value that could not be clawed back on reversal (wallet too low). Recorded, never forgiven.
   ptsUnrecovered       Int @default(0)
@@ -1753,7 +1759,6 @@ model OrderRewardGrant {
   @@index([userId, status, createdAt])
   @@map("order_reward_grants")
 }
-
 
 // ============================================================
 // REFERRAL REWARD — one row per referee (refereeId UNIQUE = idempotency). See REWARDS_WALLET_CONTRACT.md.
@@ -1772,25 +1777,25 @@ enum ReferralTriggerType {
 }
 
 model ReferralReward {
-  id          String               @id @default(uuid())
-  referrerId  String
-  referrer    User                 @relation("ReferrerRewards", fields: [referrerId], references: [id], onDelete: Cascade)
-  refereeId   String
-  referee     User                 @relation("RefereeReward", fields: [refereeId], references: [id], onDelete: Cascade)
-  slotNo      Int
-  points      Int
-  status      ReferralRewardStatus @default(PENDING_HOLD)
-  triggerType ReferralTriggerType
+  id              String               @id @default(uuid())
+  referrerId      String
+  referrer        User                 @relation("ReferrerRewards", fields: [referrerId], references: [id], onDelete: Cascade)
+  refereeId       String
+  referee         User                 @relation("RefereeReward", fields: [refereeId], references: [id], onDelete: Cascade)
+  slotNo          Int
+  points          Int
+  status          ReferralRewardStatus @default(PENDING_HOLD)
+  triggerType     ReferralTriggerType
   /// BBPS: sessionId (or setuOrderId); MALL: Order.id
-  triggerRef  String
+  triggerRef      String
   /// Points that could not be clawed back when reversing an already RELEASED reward.
-  shortfallPoints Int              @default(0)
-  createdAt   DateTime             @default(now())
-  releasedAt  DateTime?
-  reversedAt  DateTime?
+  shortfallPoints Int                  @default(0)
+  createdAt       DateTime             @default(now())
+  releasedAt      DateTime?
+  reversedAt      DateTime?
   /// Stuck-hold handler: set when a PENDING_HOLD needs a human look (BBPS pending > 24h, Mall SHIPPED > 30d).
-  needsReviewAt DateTime?
-  reviewReason  String?
+  needsReviewAt   DateTime?
+  reviewReason    String?
 
   // At most one non-VOID row per referee: partial unique index `referral_rewards_referee_active_key`
   // (WHERE status IN ('PENDING_HOLD','RELEASED','REVERSED')) lives in the migration SQL only.
@@ -1863,14 +1868,13 @@ model ReversalShortfall {
 
 /// BBPS reward computed at SUCCESS while the user could not be resolved; applied once userId is known.
 model PendingBbpsReward {
-  id          String    @id @default(uuid())
-  bbpsTxnId   String    @unique
-  createdAt   DateTime  @default(now())
-  appliedAt   DateTime?
+  id        String    @id @default(uuid())
+  bbpsTxnId String    @unique
+  createdAt DateTime  @default(now())
+  appliedAt DateTime?
 
   @@map("pending_bbps_rewards")
 }
-
 
 /// Claim row that makes a Razorpay refund / Route transfer reversal idempotent (flag 66).
 /// One row per reversalKey; the lease serialises concurrent attempts; the provider id is persisted immediately.
@@ -2022,16 +2026,16 @@ model BillFetchLog {
 
 /// Razorpay IIN (BIN) lookup cache. Card Art only. Holds the 6-8 digit IIN, never a full PAN.
 model CardIinCache {
-  iin          String   @id
-  network      String   @default("UNKNOWN")
-  type         String   @default("unknown")
-  subType      String   @default("unknown")
-  issuerCode   String?
-  issuerName   String?
+  iin           String   @id
+  network       String   @default("UNKNOWN")
+  type          String   @default("unknown")
+  subType       String   @default("unknown")
+  issuerCode    String?
+  issuerName    String?
   international Boolean  @default(false)
-  raw          Json?
-  fetchedAt    DateTime @default(now())
-  notFound     Boolean  @default(false)
+  raw           Json?
+  fetchedAt     DateTime @default(now())
+  notFound      Boolean  @default(false)
 
   @@map("card_iin_cache")
 }
@@ -2059,15 +2063,15 @@ model CardVariantChoiceUser {
 
 /// Rs 1 card-verification charge: one row per captured payment so a failed refund is retried by a cron, never lost.
 model TokenizeRefund {
-  paymentId     String    @id
+  paymentId     String   @id
   userId        String
-  status        String    @default("PENDING") // PENDING | REFUNDED | FAILED
-  attempts      Int       @default(0)
+  status        String   @default("PENDING") // PENDING | REFUNDED | FAILED
+  attempts      Int      @default(0)
   lastError     String?
   refundId      String?
-  nextAttemptAt DateTime  @default(now())
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
+  nextAttemptAt DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
   @@index([status, nextAttemptAt])
   @@map("tokenize_refunds")
@@ -2110,4 +2114,78 @@ model NotificationUserState {
   updatedAt                DateTime  @updatedAt
 
   @@map("NotificationUserState")
+}
+
+/// One-time codes for the public account-deletion page. Hashed; never reuse the login OTP flow.
+model AccountDeletionOtp {
+  id        String    @id @default(uuid())
+  phone     String
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([phone, createdAt])
+  @@map("account_deletion_otps")
+}
+
+/// Login OTP (mobile app). Replaces the old in-memory Map so it survives restarts and works with >1 instance.
+model LoginOtp {
+  id        String    @id @default(uuid())
+  phone     String
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([phone, createdAt])
+  @@map("login_otps")
+}
+
+/// Cross-instance lock for cron jobs: only the instance that wins the row runs the job.
+model CronLock {
+  name        String   @id
+  lockedUntil DateTime
+  lockedBy    String
+  updatedAt   DateTime @default(now()) @updatedAt
+
+  @@map("cron_locks")
+}
+
+// ============================================================
+// SHOPIFY CONNECTION — a seller's linked Shopify store (OAuth). The access token is stored encrypted.
+// ============================================================
+model ShopifyConnection {
+  id          String    @id @default(uuid())
+  sellerId    String    @unique
+  seller      Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  shop        String    @unique // e.g. my-store.myshopify.com
+  accessToken String // encrypted (utils/fieldEncryption)
+  scope       String    @default("")
+  lastSyncAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@map("shopify_connections")
+}
+
+/// One row per Razorpay order we create for a Mall checkout or a C-Cart fee. The reconcile sweep uses it to refund
+/// a captured payment that never produced an order (app crash / network loss after paying).
+model PaymentIntent {
+  id              String    @id @default(uuid())
+  razorpayOrderId String    @unique
+  userId          String?
+  kind            String // MALL | CCART
+  amountPaise     Int
+  status          String    @default("CREATED") // CREATED | FULFILLED | REFUNDED | FAILED
+  razorpayPaymentId String?
+  meta            Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  resolvedAt      DateTime?
+
+  @@index([status, createdAt])
+  @@map("payment_intents")
 }

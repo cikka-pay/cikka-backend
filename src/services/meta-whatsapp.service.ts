@@ -56,6 +56,13 @@ function normalizePhone(rawPhone: string): string {
   return digits;
 }
 
+/** In production a missing WhatsApp token must be loud: the send is skipped but reported as a mock success. */
+function warnIfProdMock(to: string): void {
+  if (config.isProduction && !isBypassPhone(to) && !config.metaWhatsappToken) {
+    console.error("[WhatsApp][ALERT] META_WHATSAPP_TOKEN is not set in production: message to +" + String(to).slice(-4).padStart(String(to).length, "*") + " was NOT sent.");
+  }
+}
+
 function isBypassPhone(phone: string): boolean {
   const rawNumber = phone.replace(/^\+91/, "").replace(/\D/g, "");
   return (
@@ -85,6 +92,7 @@ export const metaWhatsAppService = {
 
     // Mock / dev bypass
     if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      warnIfProdMock(to);
       console.log(`[Meta WhatsApp Mock] Dispatched New Order Alert to +${to}:
 ----------------------------------------------------------------------
 [URGENT]
@@ -177,6 +185,7 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
 
     // Mock / dev bypass
     if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      warnIfProdMock(to);
       console.log(`[Meta WhatsApp Mock] Sent Shipping Label Document to +${to}:
 ----------------------------------------------------------------------
 📄 File: Shipping_Label_${orderId}.pdf
@@ -234,6 +243,7 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
     const to = normalizePhone(params.sellerPhone);
     const orderId = params.orderNumber.replace(/^#/, "");
     if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      warnIfProdMock(to);
       console.log(`[Meta WhatsApp Mock] Return request${params.isReminder ? " REMINDER" : ""} to +${to}: Order #${orderId}, ${params.productName}, reason "${params.reason}", ${params.slaHours}h to respond`);
       return { success: true, messageId: `mock_meta_${Date.now()}`, mock: true };
     }
@@ -282,6 +292,7 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
     const text = `Order #${orderId} has been successfully cancelled as per your request.\n\nIf this was done in error or you need assistance fulfilling future orders, please contact Cikka Seller Support or review your Seller Dashboard.`;
 
     if (config.externalServicesMode === "stub" || isBypassPhone(to) || !config.metaWhatsappToken) {
+      warnIfProdMock(to);
       console.log(`[Meta WhatsApp Mock] Sent Order Cancelled Notice to +${to} for Order #${orderId}`);
       return { success: true, mock: true };
     }
@@ -296,6 +307,7 @@ You must click on *“Pack Order”* via WhatsApp or the Cikka Seller Dashboard 
     const recipient = normalizePhone(to);
 
     if (config.externalServicesMode === "stub" || isBypassPhone(recipient) || !config.metaWhatsappToken) {
+      warnIfProdMock(recipient);
       console.log(`[Meta WhatsApp Mock Text] To: +${recipient} | Message: ${message}`);
       return { success: true };
     }

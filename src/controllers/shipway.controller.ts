@@ -24,8 +24,11 @@ import { restockOrderItems, settleRtoReversal, settleOrderCancellation, markRtoR
 function mapShipwayToPrismaStatus(shipwayStatus: string): OrderStatus | null {
   const code = (shipwayStatus || "").toUpperCase().trim();
   if (code === "DEL") return OrderStatus.DELIVERED;
-  if (["INT", "OOD", "SCH", "PKP", "OFP"].includes(code)) return OrderStatus.SHIPPED;
-  if (["RTO", "RTD", "RCAN", "RCLO", "RDEL", "RINT", "ROOP", "RPKP"].includes(code)) return OrderStatus.RETURNED;
+  // SHIPPED starts once the courier has the parcel (picked up). SCH (pickup scheduled) and OFP (out for
+  // pickup) are pre-shipment, so they change nothing. Reverse-pickup codes (RCAN, RCLO, RDEL, RINT, ROOP,
+  // RPKP) belong to RET- return shipments, which are handled in their own branch, never to a forward order.
+  if (["INT", "OOD", "PKP"].includes(code)) return OrderStatus.SHIPPED;
+  if (["RTO", "RTD"].includes(code)) return OrderStatus.RETURNED;
   if (["CAN", "PCAN"].includes(code)) return OrderStatus.CANCELLED;
   return null;
 }
@@ -69,6 +72,12 @@ export const dispatchOrder = asyncHandler(async (req: Request, res: Response) =>
 
   if (!order) {
     res.status(404).json({ success: false, error: "Order not found or not owned by seller" });
+    return;
+  }
+
+  // Never dispatch an order the state machine does not allow to become SHIPPED (cancelled, returned, delivered).
+  if (!canTransition(order.status as OrderStatus, OrderStatus.SHIPPED)) {
+    res.status(409).json({ success: false, code: "INVALID_ORDER_STATE", error: `Order is ${order.status} and cannot be dispatched.` });
     return;
   }
 
@@ -792,28 +801,11 @@ export const deleteWebhooks = asyncHandler(async (req: Request, res: Response) =
 });
 
 /**
- * POST /api/shipway/webhook
- * Public Webhook Receiver for Shipway forward & reverse status push notifications
+ * Applies ONE Shipway status item to our database (order status, RTO / cancel money paths, delivery hold,
+ * return refunds, notifications). Used by the webhook and by the polling job, so both behave identically.
+ * Safe to call repeatedly with the same item (duplicates are no-ops).
  */
-export const handleWebhook = asyncHandler(async (req: Request, res: Response) => {
-  const payload = req.body || {};
-  // Log ids and status codes only (the raw payload carries customer name, phone and address).
-  console.log(
-    "[Shipway Webhook]",
-    (Array.isArray(payload.status_feed) ? payload.status_feed : [payload])
-      .map((i: any) => `${i?.order_id}:${i?.current_status || i?.status_code}`)
-      .join(", ")
-  );
-
-  const feedItems: any[] = Array.isArray(payload.status_feed)
-    ? payload.status_feed
-    : payload.order_id
-    ? [payload]
-    : [];
-
-  const processedOrders: string[] = [];
-
-  for (const item of feedItems) {
+export async function processShipwayFeedItem(item: any, processedOrders: string[] = []): Promise<void> {
     const order_id = item.order_id;
     const current_status = item.current_status || item.status_code;
     // Shipway tracking webhook: readable text is in scans_current_status / api_input.current_status_desc.
@@ -822,7 +814,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
     const awbno = item.awbno || item.awb_number;
     const carrier = item.carrier || item.carrier_name;
 
-    if (!order_id || !current_status) continue;
+    if (!order_id || !current_status) return;
 
     const mappedStatus = mapShipwayToPrismaStatus(current_status);
     const statusMeta = SHIPWAY_STATUS_MAP[current_status] || { description: current_status_desc || "Updated", category: "In Transit" };
@@ -883,7 +875,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
           }
           processedOrders.push(String(order_id));
         }
-        continue;
+        return;
       }
 
       // NDR (failed delivery attempt, Shipway codes SHNDR*): status stays SHIPPED; alert seller + buyer.
@@ -912,14 +904,14 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
           }).catch(() => null);
         }
         processedOrders.push(dbOrder.orderNumber);
-        continue;
+        return;
       }
 
       if (dbOrder) {
         // Ignore events that would move the order backwards or out of a final state.
         if (mappedStatus && !canTransition(dbOrder.status, mappedStatus)) {
           console.warn(`[Shipway Webhook] #${dbOrder.orderNumber}: ignored ${dbOrder.status} → ${mappedStatus} (${current_status})`);
-          continue;
+          return;
         }
         const statusChanged = Boolean(mappedStatus && mappedStatus !== dbOrder.status);
         const awbChanged = Boolean(awbno && awbno !== dbOrder.trackingNumber);
@@ -930,7 +922,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
         // Duplicate delivery of an event we already applied: nothing to do, no duplicate notifications.
         if (!statusChanged && !awbChanged) {
           processedOrders.push(dbOrder.orderNumber);
-          continue;
+          return;
         }
 
         const isDelivered = mappedStatus === OrderStatus.DELIVERED && statusChanged;
@@ -949,7 +941,7 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
         });
         if (upd.count === 0) {
           processedOrders.push(dbOrder.orderNumber);
-          continue;
+          return;
         }
 
         // RTO (failed delivery, courier returned the parcel): full reverse path, idempotent per order.
@@ -1020,6 +1012,32 @@ export const handleWebhook = asyncHandler(async (req: Request, res: Response) =>
     } catch (err: any) {
       console.error(`[Shipway Webhook Error] Order #${order_id}:`, err.message);
     }
+  }
+
+/**
+ * POST /api/shipway/webhook
+ * Public Webhook Receiver for Shipway forward & reverse status push notifications
+ */
+export const handleWebhook = asyncHandler(async (req: Request, res: Response) => {
+  const payload = req.body || {};
+  // Log ids and status codes only (the raw payload carries customer name, phone and address).
+  console.log(
+    "[Shipway Webhook]",
+    (Array.isArray(payload.status_feed) ? payload.status_feed : [payload])
+      .map((i: any) => `${i?.order_id}:${i?.current_status || i?.status_code}`)
+      .join(", ")
+  );
+
+  const feedItems: any[] = Array.isArray(payload.status_feed)
+    ? payload.status_feed
+    : payload.order_id
+    ? [payload]
+    : [];
+
+  const processedOrders: string[] = [];
+
+  for (const item of feedItems) {
+    await processShipwayFeedItem(item, processedOrders);
   }
 
   res.status(200).json({

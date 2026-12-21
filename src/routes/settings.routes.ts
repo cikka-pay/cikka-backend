@@ -4,8 +4,6 @@ import {
   getSettings,
   updateSettings,
   updateProfile,
-  decrementWarning,
-  resetWarnings,
 } from "../controllers/settings.controller";
 import { z } from "zod";
 import { validate } from "../middleware/validate.middleware";
@@ -32,8 +30,10 @@ router.get("/", getSettings);
 router.patch("/", requireRole(["ADMIN"]), validate({ body: updateSettingsSchema }), updateSettings);
 
 // Vice-versa warning strike adjustments
-router.post("/warning/decrement", decrementWarning);
-router.post("/warning/reset", resetWarnings);
+// Strikes are managed by Cikka staff only (a seller must never be able to clear its own suspension).
+const staffOnly = (_req: any, res: any) => res.status(410).json({ success: false, error: "Warning adjustments are handled by Cikka support." });
+router.post("/warning/decrement", staffOnly);
+router.post("/warning/reset", staffOnly);
 
 export default router;
 

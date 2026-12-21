@@ -76,8 +76,8 @@ export async function getSellerSettlementProfile(
       if (matchedKey && ratesMap[matchedKey] !== undefined) {
         configuredRate = Number(ratesMap[matchedKey]);
       } else {
-        const firstVal = Object.values(ratesMap)[0];
-        if (firstVal !== undefined) configuredRate = Number(firstVal);
+        // No rate for this category: keep the default tier rate below instead of borrowing another category's rate.
+        console.warn(`[Settlement] No commission rate configured for category "${activeCategory}"; using the default rate.`);
       }
     }
 
@@ -231,51 +231,9 @@ export async function disburseSettlement(
     },
   });
 
-  // 2. If not found by settlement ID, check if identifier is a Seller ID or Cikka Application ID (e.g. CKA029688)
+  // A settlement id is required: a seller id is NOT accepted (it used to pick/create an arbitrary settlement).
   if (!settlement) {
-    let seller = await prisma.seller.findFirst({
-      where: {
-        OR: [
-          { id: identifier },
-          { onboarding: { applicationId: identifier } },
-        ],
-      },
-      include: { onboarding: true },
-    });
-
-    if (seller) {
-      // Find latest pending settlement for this seller or create a sample one for testing
-      settlement = await prisma.settlement.findFirst({
-        where: { sellerId: seller.id },
-        orderBy: { createdAt: "desc" },
-        include: {
-          seller: {
-            include: { onboarding: true },
-          },
-        },
-      });
-
-      if (!settlement) {
-        console.log(`[Auto-Create Settlement] Creating sample test settlement (₹1,000 reference) for seller ${seller.id}`);
-        const newSettlement = await computeSettlementForPeriod(
-          seller.id,
-          new Date(Date.now() - 7 * 86400000),
-          new Date()
-        );
-        settlement = await prisma.settlement.findUnique({
-          where: { id: newSettlement.id },
-          include: {
-            seller: {
-              include: { onboarding: true },
-            },
-          },
-        });
-      }
-    }
-  }
-
-  if (!settlement) {
-    throw new Error(`Settlement or Seller with ID ${identifier} not found.`);
+    throw new Error(`Settlement ${identifier} not found.`);
   }
 
   if (settlement.status === "PAID" && (settlement as any).transferStatus === "SETTLED" && !options?.forceEarlyRelease) {
@@ -292,9 +250,15 @@ export async function disburseSettlement(
 
   // Auto-provision Linked Account if not yet created
   if (!razorpayAccountId) {
-    const bankAccountNumber = onboarding?.bankAccountNumber || "919999900001";
-    const bankIfsc = onboarding?.bankIfsc || "HDFC0001234";
+    const bankAccountNumber = onboarding?.bankAccountNumber;
+    const bankIfsc = onboarding?.bankIfsc;
     const bankAccountHolder = onboarding?.bankAccountHolder || seller.businessName || "Merchant Partner";
+    if (!bankAccountNumber || !bankIfsc) {
+      // Never pay into a placeholder bank account.
+      const msg = "Seller has no verified bank account on file; payout cannot be created.";
+      await prisma.settlement.update({ where: { id: settlement.id }, data: { failureReason: msg, transferStatus: "FAILED" } as any });
+      throw new Error(msg);
+    }
 
     const targetEmail = (seller.email && seller.email.trim())
       || (onboarding?.signatoryEmail && onboarding.signatoryEmail.trim());
@@ -328,43 +292,17 @@ export async function disburseSettlement(
 
   const profile = await getSellerSettlementProfile(seller.id, settlement.category);
 
-  let netPayable = Number(settlement.netPayable);
-  if (netPayable <= 0) {
-    // If netPayable was 0 (e.g. sample test without prior orders), compute for ₹1,000 standard reference using seller profile
-    const sampleBreakdown = calculateSettlementBreakdown(1000, profile.customConfig);
-    netPayable = sampleBreakdown.sellerNetSettlement;
-    
-    await prisma.settlement.update({
-      where: { id: settlement.id },
-      data: {
-        grossSales: 1000,
-        basePrice: sampleBreakdown.baseProductValue,
-        gstOnSale: sampleBreakdown.productGst,
-        commissionRate: sampleBreakdown.commissionRate,
-        commissionAmount: sampleBreakdown.commission,
-        commissionTotal: sampleBreakdown.commissionTotal,
-        shippingFee: sampleBreakdown.shipping,
-        shippingTotal: sampleBreakdown.shippingTotal,
-        sellerPlatformFee: sampleBreakdown.sellerPlatformFee,
-        sellerPlatformTotal: sampleBreakdown.sellerPlatformTotal,
-        tdsAmount: sampleBreakdown.tds,
-        tcsAmount: sampleBreakdown.tcs,
-        successFeeAmount: sampleBreakdown.successFee,
-        successFeeTotal: sampleBreakdown.successFeeTotal,
-        customerPlatformFee: sampleBreakdown.customerPlatformFee,
-        customerPlatformTotal: sampleBreakdown.customerPlatformTotal,
-        customerTotalPayment: sampleBreakdown.customerTotalPayment,
-        cikkaFeeRevenue: sampleBreakdown.cikkaFeeRevenue,
-        cikkaGstCollected: sampleBreakdown.cikkaGstCollected,
-        totalDeductions: sampleBreakdown.totalSellerDeductions,
-        netPayable: sampleBreakdown.sellerNetSettlement,
-        ledgerBreakdown: sampleBreakdown as any,
-      } as any,
-    });
+  const netPayable = Number(settlement.netPayable);
+  if (!(netPayable > 0)) {
+    // Nothing to pay (used to be replaced by a made-up Rs 1,000 sample).
+    throw new Error("Settlement has no payable amount.");
   }
 
   const amountInPaise = Math.round(netPayable * 100);
-  const paymentId = options?.paymentId || (settlement as any).razorpayPaymentId || `pay_sim_${Date.now()}`;
+  const paymentId = (settlement as any).razorpayPaymentId || options?.paymentId;
+  if (!paymentId || !/^pay_[A-Za-z0-9]+$/.test(String(paymentId))) {
+    throw new Error("Settlement has no valid Razorpay payment id to transfer from.");
+  }
 
   // If already transferred with hold and user wants early release
   const existingTransferId = (settlement as any).razorpayTransferId;
@@ -388,6 +326,16 @@ export async function disburseSettlement(
         settlement: updated,
       };
     }
+  }
+
+  if (existingTransferId) {
+    // A transfer already exists for this settlement: never create a second one.
+    return {
+      success: true,
+      status: (settlement as any).transferStatus || "ON_HOLD",
+      message: "A transfer already exists for this settlement.",
+      settlement,
+    };
   }
 
   // Execute Razorpay Route Split Transfer with dynamic hold (T+1, T+3, T+7, T+14)
@@ -473,6 +421,10 @@ export async function processDueT7Settlements() {
       status: "PENDING",
       transferStatus: "ON_HOLD",
       holdUntil: { lte: new Date() },
+      // Never release a payout while a return / damage claim on the order is still open.
+      // Suspended sellers are not paid out until the suspension is lifted.
+      seller: { isSuspended: false },
+      OR: [{ orderId: null }, { order: { returns: { none: { status: { in: ["REQUESTED", "APPROVED"] } } } } }],
     },
     take: 50,
   });

@@ -1,3 +1,4 @@
+import { config } from "../config/env";
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import https from 'https';
@@ -2014,7 +2015,7 @@ export class HubbleRestClient {
 
     dotenv.config();
     // Check Mock Mode: allowed if HUBBLE_MOCK_MODE is true, auto, or fallback
-    const allowFallback = process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback';
+    const allowFallback = !config.isProduction && (process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback');
     if (!allowFallback) {
       throw new Error(lastBrandsError || this.lastAuthError || 'Hubble REST API is unreachable and HUBBLE_MOCK_MODE is not enabled.');
     }
@@ -2118,7 +2119,7 @@ export class HubbleRestClient {
       console.warn(`[HubbleRestClient] Remote getBrandById failed: ${err.message}.`);
     }
 
-    const allowFallback = process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback';
+    const allowFallback = !config.isProduction && (process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback');
     if (!allowFallback) {
       throw new Error(this.lastAuthError || 'Hubble REST API is unreachable and HUBBLE_MOCK_MODE is not enabled.');
     }
@@ -2227,7 +2228,7 @@ export class HubbleRestClient {
       console.warn(`[HubbleRestClient] Remote placeOrder failed: ${err.message}.`);
     }
 
-    const allowFallback = process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback';
+    const allowFallback = !config.isProduction && (process.env.HUBBLE_MOCK_MODE === 'true' || process.env.HUBBLE_MOCK_MODE === 'auto' || process.env.HUBBLE_MOCK_MODE === 'fallback');
     if (!allowFallback) {
       throw new Error(this.lastAuthError || 'Hubble REST API is unreachable and HUBBLE_MOCK_MODE is disabled.');
     }

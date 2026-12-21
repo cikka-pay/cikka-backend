@@ -27,6 +27,9 @@ import { calculateSettlementBreakdown, DEFAULT_SETTLEMENT_CONFIG, round2 } from 
 import { shipwayService } from "../services/shipway.service";
 import { quoteSellerShipment } from "../services/shippingQuote.service";
 import { assertCartPurchasable, sendCheckoutError } from "../services/checkoutGuard.service";
+import { recordPaymentIntent } from "../services/paymentIntent.service";
+import { decrementStockForOrder } from "../services/stock.service";
+import { issueRefundOnce } from "../services/refundClaim.service";
 import { DEV_PLACEHOLDER_PHONE, PhoneRequiredError, requirePhone } from "../utils/buyerPhone";
 import { asyncHandler } from "../utils/asyncHandler";
 
@@ -90,14 +93,25 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   }
 
   let result: any;
+  const orderNotes = {
+    ...(notes && typeof notes === "object" ? notes : {}),
+    ...(req.user?.id ? { userId: req.user.id } : {}),
+  };
   try {
     result = await razorpayService.createOrder({
       amount: quote.totalPaise,
       currency,
       receipt,
-      notes,
+      notes: orderNotes,
     });
     if (quote.reservationId) await attachReservationToRazorpayOrder(quote.reservationId, result.id || result.order_id || result.razorpay_order_id);
+    await recordPaymentIntent({
+      razorpayOrderId: result.id || result.order_id || result.razorpay_order_id,
+      userId: req.user?.id,
+      kind: "MALL",
+      amountPaise: quote.totalPaise,
+      meta: { reservationId: quote.reservationId || null },
+    });
   } catch (e) {
     if (quote.reservationId) await restoreMallCashbackReservation(quote.reservationId).catch((err) => console.error(`[MallCashback][ALERT] restore after Razorpay failure failed: ${err?.message}`));
     throw e;
@@ -142,6 +156,14 @@ export const cancelPaymentIntent = asyncHandler(async (req: Request, res: Respon
   const rzp = String(req.body?.razorpay_order_id || "");
   if (!req.user?.id || !rzp) {
     res.status(400).json({ success: false, error: "razorpay_order_id required (signed in)" });
+    return;
+  }
+  const paymentStatus = await razorpayService.getOrderPaymentStatus(rzp).catch(() => null);
+  if (paymentStatus?.status === "paid") {
+    res.status(409).json({
+      success: false,
+      error: "Payment already captured; cannot cancel intent or restore cashback",
+    });
     return;
   }
   const restoredPaise = await restoreMallCashbackForRazorpayOrder(rzp, req.user.id);
@@ -319,24 +341,30 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     throw e;
   }
 
-  const processedOrders = await executeOrderFulfillmentPipeline({
-    userId: req.user?.id,
-    razorpay_order_id,
-    razorpay_payment_id,
-    customer_name,
-    customer_email,
-    customer_phone,
-    delivery_address,
-    pincode: req.body.pincode,
-    city: req.body.city,
-    amount: authoritativeAmount,
-    paidAmountPaise,
-    items: req.body.items || req.body.cartItems,
-    carrier_name: req.body.carrier_name,
-    originPincode: req.body.originPincode,
-    delivery_option: req.body.delivery_option,
-    is_express: req.body.is_express || req.body.delivery_option === "express",
-  });
+  let processedOrders: any[];
+  try {
+    processedOrders = await executeOrderFulfillmentPipeline({
+      userId: req.user?.id,
+      razorpay_order_id,
+      razorpay_payment_id,
+      customer_name,
+      customer_email,
+      customer_phone,
+      delivery_address,
+      pincode: req.body.pincode,
+      city: req.body.city,
+      amount: authoritativeAmount,
+      paidAmountPaise,
+      items: req.body.items || req.body.cartItems,
+      carrier_name: req.body.carrier_name,
+      originPincode: req.body.originPincode,
+      delivery_option: req.body.delivery_option,
+      is_express: req.body.is_express || req.body.delivery_option === "express",
+    });
+  } catch (fulfilErr) {
+    await failFulfilmentWithRefund({ res, err: fulfilErr, razorpayOrderId: razorpay_order_id, paymentId: razorpay_payment_id, paidAmountPaise, userId: req.user?.id });
+    return;
+  }
   // Primary Card scoring: remember which card paid (best effort, never blocks the order).
   void recordOrderPayCard(processedOrders.map((p: any) => p.order_id), razorpay_payment_id);
 
@@ -356,11 +384,15 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     ? processedOrders.reduce(
       (acc: any, p: any) => {
         const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+        // `gross_amount` is already the PRODUCT value (the Rs 11.79 buyer fee is excluded), so rewards are
+        // calculated on it as-is. Only a legacy `totalAmount` (which includes the fee) needs the fee removed.
         const itemGsv = (p?.itemsTotal ?? p?.subtotal) !== undefined
           ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-          : (rawOrderTotal > 11.79
-            ? Math.round((rawOrderTotal - 11.79) * 100) / 100
-            : rawOrderTotal);
+          : p?.gross_amount !== undefined
+            ? Number(p.gross_amount) || 0
+            : (rawOrderTotal > 11.79
+              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
+              : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
         return {
@@ -557,6 +589,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     itemPrice: number;
     seller: any;
     productId: string;
+    variantId: string | null;
   }> = [];
 
   const distinctSellerIds = new Set<string>();
@@ -568,7 +601,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       ? await prisma.product
           .findUnique({
             where: { id: refId },
-            select: { id: true, name: true, price: true, category: true, sellerId: true, seller: true },
+            select: { id: true, name: true, price: true, category: true, sellerId: true, seller: true, variants: { select: { id: true, price: true } } },
           })
           .catch(() => null)
       : null;
@@ -579,13 +612,21 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     let category: string;
     let itemPickupPincode: string;
     let itemPrice: number;
+    let variantId: string | null = null;
 
     if (dbProduct?.seller) {
       seller = dbProduct.seller;
       productId = dbProduct.id;
       name = dbProduct.name;
       category = dbProduct.category || "Lifestyle";
-      itemPrice = Number(dbProduct.price);
+      // Same rule as checkout pricing (serverCartTotalPaise): the chosen variant's price, else the product price.
+      const wantedVariantId = item.variantId || item.variant_id ? String(item.variantId || item.variant_id) : null;
+      const chosenVariant = wantedVariantId ? dbProduct.variants.find((v: any) => v.id === wantedVariantId) : null;
+      if (wantedVariantId && !chosenVariant) {
+        throw new Error(`Variant ${wantedVariantId} of product ${dbProduct.id} no longer exists.`);
+      }
+      variantId = chosenVariant ? chosenVariant.id : null;
+      itemPrice = Number(chosenVariant?.price ?? dbProduct.price);
       const wh = await ensureSellerShipwayWarehouse(seller.id).catch(() => null);
       itemPickupPincode = wh?.pickupPincode || "";
     } else {
@@ -616,6 +657,7 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       itemPrice,
       seller,
       productId,
+      variantId,
     });
   }
 
@@ -645,6 +687,10 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
     else sellerGroups.push([r]);
   }
 
+  // Groups whose order could not be created (and so need their money back).
+  const failedGroups: Array<{ orderNumber: string; rupees: number }> = [];
+  let liveButIncomplete = 0;
+
   let itemIdx = 1;
   for (const group of sellerGroups) {
     const first = group[0];
@@ -670,17 +716,20 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         ? String(customer_phone).replace(/\D/g, "").slice(-10) || String(customer_phone).trim()
         : null;
 
+      // A replayed confirmation must never move an existing order to a different account.
+      const existingOrder = await prisma.order.findUnique({ where: { orderNumber: itemOrderId }, select: { userId: true } });
+      if (existingOrder?.userId && params.userId && existingOrder.userId !== params.userId) {
+        console.error(`[ALERT] verify-payment owner mismatch for order ${itemOrderId}`);
+        throw new Error("This payment belongs to another account.");
+      }
+
       // 3. Create Order & OrderItem in Prisma DB (PENDING seller packing)
       const createdOrder = await prisma.order.upsert({
         where: { orderNumber: itemOrderId },
         update: {
-          ...(params.userId ? { userId: params.userId } : {}),
-          ...(customer_email ? { customerEmail: customer_email } : {}),
-          ...(normalizedPhone ? { customerPhone: normalizedPhone } : {}),
-          ...(delivery_address ? { shippingAddress: delivery_address } : {}),
-          pincode: destPincode,
-          totalAmount: Number(itemPrice),
-          // A replayed payment confirmation must never reset status/tracking of an existing order.
+          // Replay: only attach the buyer if the order has none yet. Address, phone, email, pincode,
+          // totalAmount, status and tracking are never rewritten by a repeated confirmation.
+          ...(params.userId && !existingOrder?.userId ? { userId: params.userId } : {}),
         },
         create: {
           sellerId: seller.id,
@@ -704,15 +753,49 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
               productId: r.productId,
               quantity: Math.max(1, Number(r.item.qty) || 1),
               unitPrice: Number(r.itemPrice),
+              variantId: r.variantId,
             })),
           },
         },
         include: { items: true },
       });
 
+      // First confirmation of this order: take the units out of stock (once per order; replays skip it).
+      if (!existingOrder) {
+        await decrementStockForOrder(
+          itemOrderId,
+          group.map((r) => ({ productId: r.productId, variantId: r.variantId, quantity: Math.max(1, Number(r.item.qty) || 1) }))
+        ).catch((e: any) => console.error(`[Stock][ALERT] stock decrement failed for #${itemOrderId}: ${e?.message}`));
+      }
+
       console.log(
         `[Prisma DB Order Created] #${itemOrderId} (${name}, Origin: ${itemPickupPincode}) assigned to Seller #${seller.id} -> Status: PENDING (Ready to Pack)`
       );
+
+      // Replay guard: a repeated confirmation of an order that already has its settlement must not create a second
+      // settlement or a second seller transfer. Report the existing ones and move on.
+      if (existingOrder) {
+        const priorSettlement = await prisma.settlement.findFirst({
+          where: { orderId: createdOrder.id },
+          select: { id: true, razorpayTransferId: true, netPayable: true },
+        });
+        if (priorSettlement) {
+          console.warn(`[Verify Replay] order #${itemOrderId} already settled (${priorSettlement.id}); skipping transfer and settlement`);
+          processedOrders.push({
+            order_id: createdOrder.id,
+            order_number: itemOrderId,
+            awb: null,
+            courier: itemCarrier,
+            seller_id: seller.id,
+            gross_amount: itemPrice,
+            is_special_seller: Boolean(seller?.isSpecialSeller),
+            transfer_id: priorSettlement.razorpayTransferId || undefined,
+            settlement_id: priorSettlement.id,
+            net_payable: Number(priorSettlement.netPayable),
+          });
+          continue;
+        }
+      }
 
       // 4. Resolve Seller Settlement Profile (Admin Commission & Settlement Cycle) 
       const profile = await getSellerSettlementProfile(seller.id, category);
@@ -731,13 +814,14 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       let rzpAccountId =
         seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
 
-      if (!rzpAccountId) {
+      const sellerEmail = (seller.email || (seller.onboarding as any)?.signatoryEmail || "").trim();
+      if (!rzpAccountId && sellerEmail) {
         try {
           const accRes = await razorpayRouteService.createLinkedAccount({
             sellerId: seller.id,
             businessName: seller.businessName || "Cikka Merchant Partner",
             businessType: seller.onboarding?.businessType as any,
-            email: seller.email || "seller@cikka.club",
+            email: sellerEmail,
             phone: seller.phone || (config.isProduction ? "" : DEV_PLACEHOLDER_PHONE),
             signatoryName: seller.onboarding?.signatoryName || undefined,
             panNumber: seller.onboarding?.panNumber || undefined,
@@ -759,7 +843,14 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
 
       if (rzpAccountId && netPaise > 0) {
         try {
-          transferResult = await razorpayRouteService.transferPaymentWithT7Hold({
+          // The order existed but its settlement did not (an earlier attempt died midway): reuse the transfer if it
+          // was already created at Razorpay instead of paying the seller a second time.
+          const priorTransfer = existingOrder
+            ? await razorpayRouteService.findPaymentTransferByOrder(razorpay_payment_id, itemOrderId)
+            : null;
+          transferResult = priorTransfer
+            ? { success: true, transferId: priorTransfer.transferId, onHold: priorTransfer.onHold }
+            : await razorpayRouteService.transferPaymentWithT7Hold({
             paymentId: razorpay_payment_id,
             sellerAccountId: rzpAccountId,
             amountInPaise: netPaise,
@@ -862,13 +953,88 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
         net_payable: netSellerPayout,
       });
     } catch (orderErr: any) {
-      console.error(`[Order Processing Error] #${itemOrderId}:`, orderErr.message);
+      console.error(`[Order Processing Error] #${itemOrderId}:`, orderErr.stack || orderErr.message);
+      // The buyer's money is already captured. If no order row exists for this seller group, it has to be
+      // refunded; if the row exists, the order is live (a later step failed) and ops sees the alert.
+      const exists = await prisma.order.findUnique({ where: { orderNumber: itemOrderId }, select: { id: true } }).catch(() => null);
+      if (exists) {
+        liveButIncomplete++;
+        console.error(`[Order Processing][ALERT] order #${itemOrderId} exists but did not finish processing (${orderErr.message})`);
+      } else {
+        failedGroups.push({ orderNumber: itemOrderId, rupees: itemPrice });
+      }
     }
 
     itemIdx++;
   }
 
+  if (processedOrders.length === 0 && liveButIncomplete === 0 && failedGroups.length > 0) {
+    // Nothing was created at all: the caller refunds the whole payment.
+    throw new FulfilmentFailedError("No order could be created for this payment.");
+  }
+  if (failedGroups.length > 0 && params.paidAmountPaise !== undefined) {
+    // Some sellers' orders were created, others were not: refund just the failed sellers' items.
+    for (const g of failedGroups) {
+      const paise = Math.round(g.rupees * 100);
+      if (paise <= 0) continue;
+      try {
+        const r = await issueRefundOnce({
+          paymentId: razorpay_payment_id,
+          amountPaise: paise,
+          reversalKey: `FULFIL_FAIL:${razorpay_payment_id}:${g.orderNumber}`,
+          notes: { orderNumber: g.orderNumber },
+          reason: "Order could not be created",
+        });
+        if (!r.success) console.error(`[Fulfilment][ALERT] refund of Rs ${g.rupees} for failed order ${g.orderNumber} did not go through: ${r.error}. MANUAL ACTION REQUIRED.`);
+      } catch (e: any) {
+        console.error(`[Fulfilment][ALERT] refund for failed order ${g.orderNumber} errored: ${e?.message}. MANUAL ACTION REQUIRED.`);
+      }
+    }
+  }
+
   return processedOrders;
+}
+
+/** Thrown when a captured payment produced no order at all. */
+export class FulfilmentFailedError extends Error {}
+
+/**
+ * The pipeline could not create any order for a captured payment: give the buyer everything back
+ * (money refund, reserved cashback) and tell the client plainly. Safe to call repeatedly.
+ */
+async function failFulfilmentWithRefund(opts: {
+  res: Response; err: unknown; razorpayOrderId: string; paymentId: string; paidAmountPaise?: number; userId?: string;
+}): Promise<void> {
+  const { res, err, razorpayOrderId, paymentId, paidAmountPaise, userId } = opts;
+  console.error(`[Fulfilment][ALERT] captured payment ${paymentId} (order ${razorpayOrderId}) produced no order: ${(err as any)?.message}`);
+  let refunded = false;
+  if (paidAmountPaise && paidAmountPaise > 0) {
+    try {
+      const r = await issueRefundOnce({
+        paymentId,
+        amountPaise: paidAmountPaise,
+        reversalKey: `FULFIL_FAIL_ALL:${paymentId}`,
+        reason: "Order could not be created",
+        notes: { razorpayOrderId },
+      });
+      refunded = !!r.success;
+      if (!r.success) console.error(`[Fulfilment][ALERT] full refund of ${paidAmountPaise} paise for ${paymentId} failed: ${r.error}. MANUAL ACTION REQUIRED.`);
+    } catch (e: any) {
+      console.error(`[Fulfilment][ALERT] full refund for ${paymentId} errored: ${e?.message}. MANUAL ACTION REQUIRED.`);
+    }
+  }
+  await restoreMallCashbackForRazorpayOrder(razorpayOrderId, userId).catch((e: any) =>
+    console.error(`[Fulfilment][ALERT] cashback restore for ${razorpayOrderId} failed: ${e?.message}`)
+  );
+  res.status(502).json({
+    success: false,
+    verified: true,
+    code: "ORDER_FAILED_REFUNDED",
+    refunded,
+    error: refunded
+      ? "We could not place your order, so your payment is being refunded. It usually reaches your account in 5-7 days."
+      : "We could not place your order. Our team has been alerted and will refund you. Please contact support if you do not hear from us.",
+  });
 }
 
 /**
@@ -966,6 +1132,7 @@ export const payWithCard = asyncHandler(async (req: Request, res: Response) => {
           card_last4: savedCard?.last4 || "4242",
           bank: savedCard?.bankName || "HDFC Bank",
           customer_name: customer_name || "Cikka Mall Customer",
+          ...(authUserId ? { userId: authUserId } : {}),
         },
       });
       orderId = rzpOrder.order_id;
@@ -1062,6 +1229,35 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     return;
   }
 
+  // Bind OTP verification to the user who created the order (when an owner is recorded).
+  const [reservationOwner, existingOrderOwner, rzpOrderNotes] = await Promise.all([
+    prisma.mallCashbackReservation
+      ?.findUnique?.({ where: { razorpayOrderId: order_id }, select: { userId: true } })
+      ?.catch(() => null) ?? Promise.resolve(null),
+    prisma.order
+      ?.findFirst?.({
+        where: {
+          OR: [{ orderNumber: order_id }, { orderNumber: { startsWith: `${order_id}-` } }],
+          userId: { not: null },
+        },
+        select: { userId: true },
+      })
+      ?.catch(() => null) ?? Promise.resolve(null),
+    razorpayService.fetchOrderNotes?.(order_id)?.catch(() => null) ?? Promise.resolve(null),
+  ]);
+  const orderOwnerId =
+    reservationOwner?.userId ||
+    existingOrderOwner?.userId ||
+    (typeof rzpOrderNotes?.userId === "string" && rzpOrderNotes.userId ? rzpOrderNotes.userId : null);
+  if (orderOwnerId && req.user?.id !== orderOwnerId) {
+    res.status(403).json({
+      success: false,
+      verified: false,
+      error: "Order does not belong to the signed-in user",
+    });
+    return;
+  }
+
   const cleanOtp = String(otp || "").trim();
   if (cleanOtp.length < 4 || cleanOtp.length > 8) {
     res.status(400).json({
@@ -1119,23 +1315,29 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
   const signature = razorpayService.generatePaymentSignature(order_id, payment_id);
 
   // Execute full fulfillment pipeline
-  const processedOrders = await executeOrderFulfillmentPipeline({
-    userId: req.user?.id,
-    razorpay_order_id: order_id,
-    razorpay_payment_id: payment_id,
-    customer_name,
-    customer_email,
-    customer_phone,
-    delivery_address,
-    pincode,
-    city,
-    amount: paidAmountPaise,
-    paidAmountPaise,
-    items: items || req.body.cartItems,
-    carrier_name: req.body.carrier_name,
-    delivery_option: req.body.delivery_option,
-    is_express: req.body.is_express || req.body.delivery_option === "express",
-  });
+  let processedOrders: any[];
+  try {
+    processedOrders = await executeOrderFulfillmentPipeline({
+      userId: req.user?.id,
+      razorpay_order_id: order_id,
+      razorpay_payment_id: payment_id,
+      customer_name,
+      customer_email,
+      customer_phone,
+      delivery_address,
+      pincode,
+      city,
+      amount: paidAmountPaise,
+      paidAmountPaise,
+      items: items || req.body.cartItems,
+      carrier_name: req.body.carrier_name,
+      delivery_option: req.body.delivery_option,
+      is_express: req.body.is_express || req.body.delivery_option === "express",
+    });
+  } catch (fulfilErr) {
+    await failFulfilmentWithRefund({ res, err: fulfilErr, razorpayOrderId: order_id, paymentId: payment_id, paidAmountPaise, userId: req.user?.id });
+    return;
+  }
   void amount; // client amount is never used
   void recordOrderPayCard(processedOrders.map((p: any) => p.order_id), payment_id);
 
@@ -1154,11 +1356,15 @@ export const verifyCardOtp = asyncHandler(async (req: Request, res: Response) =>
     ? processedOrders.reduce(
       (acc: any, p: any) => {
         const rawOrderTotal = Number(p?.gross_amount ?? p?.totalAmount) || 0;
+        // `gross_amount` is already the PRODUCT value (the Rs 11.79 buyer fee is excluded), so rewards are
+        // calculated on it as-is. Only a legacy `totalAmount` (which includes the fee) needs the fee removed.
         const itemGsv = (p?.itemsTotal ?? p?.subtotal) !== undefined
           ? Number(p?.itemsTotal ?? p?.subtotal) || 0
-          : (rawOrderTotal > 11.79
-            ? Math.round((rawOrderTotal - 11.79) * 100) / 100
-            : rawOrderTotal);
+          : p?.gross_amount !== undefined
+            ? Number(p.gross_amount) || 0
+            : (rawOrderTotal > 11.79
+              ? Math.round((rawOrderTotal - 11.79) * 100) / 100
+              : rawOrderTotal);
         if (itemGsv <= 0) return acc;
         const r = RewardsCalcService.calculateMallPurchaseRewards(itemGsv, Boolean(p?.is_special_seller));
         return {

@@ -18,7 +18,7 @@ import {
 } from "../controllers/shipway.controller";
 import crypto from "crypto";
 import type { Request, Response, NextFunction } from "express";
-import { requireAdminAuth, requireAnyAuth, requireSellerAuth } from "../middleware/auth.middleware";
+import { requireBackOfficeAdmin, requireAnyAuth, requireSellerAuth } from "../middleware/auth.middleware";
 
 const router = Router();
 
@@ -71,10 +71,10 @@ router.get("/pincodeserviceable", requireAnyAuth, checkPincodeServiceable);
 router.get("/optimal-carrier", requireAnyAuth, getOptimalCarrier);
 
 // Webhook Configuration
-router.post("/webhooks/add", requireAdminAuth, addWebhooks);
-router.post("/addwebhooks", requireAdminAuth, addWebhooks);
-router.post("/webhooks/delete", requireAdminAuth, deleteWebhooks);
-router.post("/delete_webhooks", requireAdminAuth, deleteWebhooks);
+router.post("/webhooks/add", requireBackOfficeAdmin, addWebhooks);
+router.post("/addwebhooks", requireBackOfficeAdmin, addWebhooks);
+router.post("/webhooks/delete", requireBackOfficeAdmin, deleteWebhooks);
+router.post("/delete_webhooks", requireBackOfficeAdmin, deleteWebhooks);
 
 // Webhook Receiver Callback (Shipway engine) — shared-token authenticated
 router.post("/webhook", requireShipwayWebhookToken, handleWebhook);

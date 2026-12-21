@@ -3,6 +3,7 @@
  * Supports MSG91, Fast2SMS, and Twilio gateways based on environment configuration.
  */
 import type { OtpService, OtpTemplateType } from "./otp.interface";
+import { maskPhoneForLog, redactPii } from "../../utils/logSafe";
 
 /**
  * Airtel DLT Registered Templates (Telemarketer: Walkover Web Solutions / MSG91 TM-ID 1302157225275643280)
@@ -41,11 +42,12 @@ export const otpReal: OtpService = {
 
     // Dev bypass: Absolutely no request to MSG91 or any gateway
     if (
-      rawNumber === "1111111111" ||
+      process.env.NODE_ENV !== "production" &&
+      (rawNumber === "1111111111" ||
       rawNumber === "11111111111" ||
       rawNumber.endsWith("1111111111") ||
       rawNumber === "9999900000" ||
-      rawNumber === "9999999999"
+      rawNumber === "9999999999")
     ) {
       console.log(`[MSG91 BYPASS] Intercepted bypass number ${rawNumber}. ZERO HTTP requests made to MSG91.`);
       return;
@@ -97,7 +99,7 @@ export const otpReal: OtpService = {
         // Fallback to default approved template if specific template fails
         const fallbackId = process.env.MSG91_TEMPLATE_ID || "6ad258ba61d7b186370091e2";
         if (envTemplateId !== fallbackId) {
-          console.warn(`[MSG91 Warning] Template ${envTemplateId} failed (${err.message}). Retrying with approved fallback template ${fallbackId}...`);
+          console.warn(`[MSG91 Warning] Template ${envTemplateId} failed (${redactPii(err.message)}). Retrying with approved fallback template ${fallbackId}...`);
           const resData = await sendViaMsg91(fallbackId);
           console.log(`[MSG91 OTP Fallback Success] Sent OTP to +91******${rawNumber.slice(-4)} via fallback template ${fallbackId} (Request ID: ${resData.request_id || "N/A"})`);
           return;
@@ -135,7 +137,7 @@ export const otpReal: OtpService = {
     console.log(`
 ==================================================
   📱 CIKKA DEV OTP GENERATED
-  Phone : ${phone}
+  Phone : ${maskPhoneForLog(phone)}
   OTP   : ${code}
 ==================================================
 `);
@@ -146,11 +148,12 @@ export const otpReal: OtpService = {
 
     // Dev bypass: Absolutely no resend request to MSG91 or any gateway
     if (
-      rawNumber === "1111111111" ||
+      process.env.NODE_ENV !== "production" &&
+      (rawNumber === "1111111111" ||
       rawNumber === "11111111111" ||
       rawNumber.endsWith("1111111111") ||
       rawNumber === "9999900000" ||
-      rawNumber === "9999999999"
+      rawNumber === "9999999999")
     ) {
       console.log(`[MSG91 BYPASS] Intercepted resend for bypass number ${rawNumber}. ZERO HTTP requests made to MSG91.`);
       return { success: true, message: "Dev bypass OTP resend simulated (No MSG91 call)" };
@@ -182,7 +185,7 @@ export const otpReal: OtpService = {
       };
     }
 
-    console.warn(`[SMS Real Mode] Resent OTP (${retryType}) to ${phone} (No MSG91_AUTH_KEY configured)`);
+    console.warn(`[SMS Real Mode] Resent OTP (${retryType}) to ${maskPhoneForLog(phone)} (No MSG91_AUTH_KEY configured)`);
     return {
       success: true,
       message: "Resend simulated (no MSG91 keys configured)",
@@ -190,13 +193,16 @@ export const otpReal: OtpService = {
   },
 
   async sendEmail(email: string, code: string): Promise<void> {
-    console.log(`
+    // Dev convenience only: never print an OTP (or a full email address) in production logs.
+    if (process.env.NODE_ENV !== "production") {
+      console.log(`
 ==================================================
   📧 CIKKA EMAIL OTP GENERATED
-  Email : ${email}
+  Email : ${redactPii(email)}
   OTP   : ${code}
 ==================================================
 `);
+    }
 
     const { sendOtpEmail } = await import("../../utils/resend");
     const result = await sendOtpEmail({

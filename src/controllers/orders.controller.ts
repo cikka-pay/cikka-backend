@@ -1,3 +1,4 @@
+import { restockForOrder } from "../services/stock.service";
 import { Request, Response } from "express";
 import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
 import { prisma } from "../config/prisma";
@@ -504,21 +505,10 @@ export const listUserOrders = asyncHandler(async (req: Request, res: Response) =
     return;
   }
 
-  const authUser = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { phone: true, email: true },
-  });
-  const cleanPhone = String(authUser?.phone || "").replace(/\D/g, "").slice(-10);
-  const userEmail = String(authUser?.email || "").trim();
-
+  // Owner-only: guest orders are claimed into the account at OTP login (exact phone), never matched
+  // here by a loose phone/email, so nobody can plant an order into another customer list.
   const orders = await prisma.order.findMany({
-    where: {
-      OR: [
-        { userId },
-        ...(cleanPhone ? [{ userId: null, customerPhone: { contains: cleanPhone } }] : []),
-        ...(userEmail ? [{ userId: null, customerEmail: { equals: userEmail, mode: "insensitive" as const } }] : []),
-      ],
-    },
+    where: { userId },
     orderBy: { createdAt: "desc" },
     include: {
       items: {
@@ -750,9 +740,7 @@ export async function cancelOrderBySeller(
     return { ok: false, httpStatus: 409, code: "STATUS_CHANGED", error: "Order status just changed. Please refresh and try again." };
   }
   const items = order.items ?? (await prisma.orderItem.findMany({ where: { orderId: order.id } }));
-  for (const it of items) {
-    await prisma.product.update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } }).catch(() => {});
-  }
+  await restockForOrder(order.orderNumber, items as any).catch(() => {});
 
   let refundPending = false;
   try {
@@ -852,11 +840,7 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
       return;
     }
     // Restore stock exactly once: only the request that won the transition does it.
-    for (const it of order.items || []) {
-      await prisma.product
-        .update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } })
-        .catch(() => {});
-    }
+    await restockForOrder(order.orderNumber, (order.items || []) as any).catch(() => {});
   }
   // If it was already CANCELLED we still re-run the idempotent refund steps, so a partial failure heals.
 

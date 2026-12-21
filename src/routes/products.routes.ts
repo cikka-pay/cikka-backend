@@ -72,7 +72,7 @@ import reviewsRoutes from "./reviews.routes";
 import { bulkTemplate, bulkValidate, bulkCommit } from "../controllers/productsBulk.controller";
 import { createRateLimiter } from "../middleware/rateLimit.middleware";
 
-// Bulk CSV import (seller dashboard). MUST stay above "/:id". Body limit is the global 50mb json parser;
+// Bulk CSV import (seller dashboard). MUST stay above "/:id". Body limit is a 4 MB json parser mounted in app.ts for /products/bulk;
 // the 2 MB / 500-row caps are enforced in productBulkImport.service.
 const bulkValidateLimiter = createRateLimiter({
   windowMs: 10 * 60_000, max: 30,

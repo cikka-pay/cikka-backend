@@ -1,6 +1,7 @@
 import profileCompletionRoutes from "./profile-completion.routes";
 import { Router } from "express";
-import { optionalUserAuth, requireSellerAuth, requireUserAuth } from "../middleware/auth.middleware";
+import { paymentIpLimit, walletIpLimit } from "../middleware/apiLimits";
+import { optionalUserAuth, requireBackOfficeAdmin, requireSellerAuth, requireSuperAdmin, requireUserAuth } from "../middleware/auth.middleware";
 import adminRoutes from "./admin.routes";
 import authRoutes from "./auth.routes";
 import userAuthRoutes from "./user-auth.routes";
@@ -23,6 +24,7 @@ import teamRoutes from "./team.routes";
 import cardsRoutes from "./cards.routes";
 import paymentRoutes from "./payment.routes";
 import reviewsRoutes from "./reviews.routes";
+import shopifyRoutes from "./shopify.routes";
 import rewardsRoutes from "./rewards.routes";
 import adminRewardsRoutes from "./adminRewards.routes";
 import shipwayRoutes from "./shipway.routes";
@@ -36,6 +38,7 @@ import supportAdminRoutes from "./supportAdmin.routes";
 import userVoucherRoutes from "./user-voucher.routes";
 import walletRoutes from "./wallet.routes";
 import referralRoutes from "./referral.routes";
+import accountDeletionRoutes from "./accountDeletion.routes";
 
 import hubbleRoutes from "./hubble.routes";
 import razorpayRouteRoutes from "./razorpay-route.routes";
@@ -54,7 +57,8 @@ router.use("/uploads", uploadsRouter);
 router.use("/email", emailRoutes);
 
 // Founder Note Rewards Logic Management Admin Endpoints
-router.use("/admin/rewards", adminRewardsRoutes);
+// Admin JWT required: these routes edit reward money rules and read orders.
+router.use("/admin/rewards", requireSuperAdmin, adminRewardsRoutes);
 // Admin Routes (Confidential Seller Dashboard Admin)
 router.use("/admin", adminRoutes);
 
@@ -66,6 +70,7 @@ router.use("/support-admin", supportAdminRoutes);
 // Public / Non-Seller Auth Routes
 router.use("/auth", authRoutes);
 router.use("/user-auth", userAuthRoutes);
+router.use("/account-deletion", accountDeletionRoutes); // public web flow (cikka.club/delete-account)
 router.use("/customer-auth", userAuthRoutes); // Backward compatibility alias
 router.use("/user/profile-completion", profileCompletionRoutes); // Complete-profile flow
 router.use("/user/address", userAddressRoutes);
@@ -74,6 +79,7 @@ router.use("/user-address", userAddressRoutes);
 router.use("/user/orders", userOrdersRoutes);
 router.use("/user-orders", userOrdersRoutes);
 router.use("/reviews", reviewsRoutes);
+router.use("/shopify", shopifyRoutes);
 router.use("/cards", cardsRoutes);
 router.use("/user/cards", cardsRoutes);
 // BBPS bill pay via Setu pre-built screens (spec 002): /api/bbps/session, /api/bbps/history[/:id]
@@ -88,7 +94,7 @@ router.use("/hubble", hubbleRoutes);
 router.use("/hubble.sso", hubbleRoutes);
 
 // User Wallet & In-App Notifications
-router.use("/wallet", walletRoutes);
+router.use("/wallet", walletIpLimit, walletRoutes);
 router.use("/referral", referralRoutes);
 router.use("/user/vouchers", userVoucherRoutes);
 router.use("/user-vouchers", userVoucherRoutes);
@@ -102,7 +108,7 @@ router.use("/razorpay-route", razorpayRouteRoutes);
 router.use("/webhooks/razorpay", razorpayRouteRoutes);
 
 // Razorpay Payment Endpoints (/api/payment/create-order & /api/payment/verify-payment)
-router.use("/payment", paymentRoutes);
+router.use("/payment", paymentIpLimit, paymentRoutes);
 
 // Rewards Store Redemption Endpoints (/api/rewards/initiate-redemption & /api/rewards/confirm-redemption)
 router.use("/rewards", rewardsRoutes);
@@ -128,7 +134,14 @@ router.get("/mall/products", listMallCatalogProducts);
 router.get("/products/mall", listMallCatalogProducts);
 router.post("/mall/quote", optionalUserAuth, getMallQuote);
 // Order simulation endpoint (customer app / Postman testing)
-router.post("/orders/create", optionalUserAuth, createOrder);
+// Test-only: creates an unpaid order for a seller without any login. Not used by any client and
+// disabled in production (real orders are created by the payment flow after the payment verifies).
+router.post(
+  "/orders/create",
+  (_req, res, next) => (process.env.NODE_ENV === "production" ? res.status(404).json({ error: "Not found" }) : next()),
+  optionalUserAuth,
+  createOrder
+);
 
 
 

@@ -5,7 +5,6 @@ import {
   updateStep1,
   updateStep2,
   verifyGst,
-  verifyPan,
   verifyCin,
   updateStep3,
   updateStep4,
@@ -42,7 +41,6 @@ router.patch("/step/1", updateStep1);
 // Step 2: Legal / KYB
 router.patch("/step/2", updateStep2);
 router.post("/kyb/verify-gst", verifyGst);
-router.post("/kyb/verify-pan", verifyPan);
 router.post("/kyb/verify-cin", verifyCin);
 
 // Step 3: Authorized Signatory

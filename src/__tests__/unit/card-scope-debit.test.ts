@@ -14,7 +14,9 @@ const db = vi.hoisted(() => {
     userSavedCard: {
       findMany: vi.fn(async ({ where }: any) => cards.filter((c) => match(c, where))),
       findUnique: vi.fn(async ({ where }: any) => cards.find((c) => c.razorpayTokenId === where.razorpayTokenId) ?? null),
-      findFirst: vi.fn(async ({ where }: any) => cards.find((c) => match(c, where)) ?? null),
+      // The save path's dedupe lookup uses AND + case-insensitive filters this tiny matcher does not model: treat as no duplicate.
+      findFirst: vi.fn(async ({ where }: any) => (where?.AND ? null : cards.find((c) => match(c, where)) ?? null)),
+      count: vi.fn(async () => 0),
       updateMany: vi.fn(async () => ({ count: 0 })),
       update: vi.fn(async ({ where, data }: any) => { const c = cards.find((x) => x.id === where.id); Object.assign(c, data); return c; }),
       create: vi.fn(async ({ data }: any) => { const c = { id: `id_${cards.length + 1}`, status: "ACTIVE", ...data }; cards.push(c); return c; }),

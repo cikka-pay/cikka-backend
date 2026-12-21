@@ -4,6 +4,7 @@ import { asyncHandler } from "../utils/asyncHandler";
 import {
   BulkImportError, BULK_MAX_BYTES, TEMPLATE_CSV, commitRows, publicRow, validateBulk,
 } from "../services/productBulkImport.service";
+import { scheduleImageRehost } from "../services/imageRehost.service";
 
 /** Same gate as createProduct/updateProduct: verified, non-suspended seller only. */
 async function loadSellerContext(req: Request, res: Response) {
@@ -58,6 +59,8 @@ export const bulkCommit = asyncHandler(async (req: Request, res: Response) => {
       return;
     }
     const summary = await commitRows(prisma as any, ctx.sellerId, v.rows);
+    // Photos are copied into Cikka storage in the background (fast response; the safety-net cron retries).
+    scheduleImageRehost(summary.rows.filter((r) => r.id && (r.result === "created" || r.result === "updated")).map((r) => r.id!));
     res.json({ format: v.format, totalRows: v.totalRows, ...summary });
   } catch (e) { if (!sendError(res, e)) throw e; }
 });

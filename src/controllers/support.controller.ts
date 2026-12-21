@@ -300,22 +300,9 @@ async function pickAutoAssigneeId(): Promise<string | null> {
 // ── Mobile User Endpoints ─────────────────────────────────────────────────────
 
 export const createUserTicket = asyncHandler(async (req: Request, res: Response) => {
-  let userId = req.user?.id;
-  const { subject, description, category, priority, orderId, bbpsTxnId, phone, email, attachments } = req.body;
-
-  if (!userId && (phone || email)) {
-    const cleanDigits = String(phone || "").replace(/\D/g, "").slice(-10);
-    const matched = await prisma.user.findFirst({
-      where: {
-        OR: [
-          ...(cleanDigits ? [{ phone: { endsWith: cleanDigits } }] : []),
-          ...(email ? [{ email: String(email).trim().toLowerCase() }] : []),
-        ],
-      },
-      select: { id: true },
-    });
-    if (matched) userId = matched.id;
-  }
+  // Tickets are always attributed to the signed-in user; a phone/email in the body is never used to pick an account.
+  const userId = req.user?.id;
+  const { subject, description, category, priority, orderId, bbpsTxnId, email, attachments } = req.body;
 
   if (!userId) {
     res.status(401).json({ success: false, error: "Unauthorized" });

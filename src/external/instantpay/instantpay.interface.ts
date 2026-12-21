@@ -1,27 +1,3 @@
-export interface InstantPayPanRequestOptions {
-  pan: string;
-  nameOnCard?: string;
-  dateOfBirth?: string;
-  externalRef?: string;
-  latitude?: string;
-  longitude?: string;
-}
-
-export interface InstantPayPanResult {
-  valid: boolean;
-  pan: string;
-  registeredName?: string;
-  legalName?: string;
-  name?: string;
-  category?: string;
-  address?: string;
-  userGender?: string;
-  userDob?: string;
-  status: string;
-  error?: string;
-  rawResponse?: any;
-}
-
 export interface InstantPayGstinRequestOptions {
   gstNumber: string;
   externalRef?: string;
@@ -146,7 +122,6 @@ export interface InstantPayDigiLockerDocumentResult {
 }
 
 export interface InstantPayClient {
-  verifyPan(panOrOptions: string | InstantPayPanRequestOptions): Promise<InstantPayPanResult>;
   verifyGstin(gstOrOptions: string | InstantPayGstinRequestOptions): Promise<InstantPayGstinResult>;
   verifyCin(cinOrOptions: string | InstantPayCinRequestOptions): Promise<InstantPayCinResult>;
   verifyVpa(vpaOrOptions: string | InstantPayVpaRequestOptions): Promise<InstantPayVpaResult>;

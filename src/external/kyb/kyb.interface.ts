@@ -8,12 +8,6 @@ export interface GstVerifyResult {
   type: string; // Regular | Composition | etc.
 }
 
-export interface PanVerifyResult {
-  valid: boolean;
-  status: string; // Active | Inactive
-  name: string;
-}
-
 export interface CinVerifyResult {
   valid: boolean;
   companyName: string;
@@ -28,7 +22,6 @@ export interface BankVerifyResult {
 
 export interface KybService {
   verifyGst(gstin: string): Promise<GstVerifyResult>;
-  verifyPan(pan: string): Promise<PanVerifyResult>;
   verifyCin(cin: string): Promise<CinVerifyResult>;
   verifyBank(ifsc: string, accountNumber: string): Promise<BankVerifyResult>;
 }

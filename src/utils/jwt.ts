@@ -155,7 +155,8 @@ export function getAdminSecret(): string {
 }
 
 export function signAdminToken(admin: { id: string; email: string; role: string }): string {
-  return jwt.sign({ ...admin, type: "ADMIN" }, getAdminSecret(), { expiresIn: "7d" });
+  const ttl = (process.env.ADMIN_JWT_EXPIRES_IN || "12h") as jwt.SignOptions["expiresIn"];
+  return jwt.sign({ ...admin, type: "ADMIN" }, getAdminSecret(), { expiresIn: ttl });
 }
 
 export function verifyAdminToken(token: string): AdminJwtPayload {

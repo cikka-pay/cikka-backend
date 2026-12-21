@@ -15,6 +15,7 @@ import {
   getMe,
   switchAccount,
 } from "../controllers/auth.controller";
+import { staffLoginIpLimit, staffLoginIdentLimit } from "../middleware/apiLimits";
 import { requireAuth } from "../middleware/auth.middleware";
 import { z } from "zod";
 import { validate } from "../middleware/validate.middleware";
@@ -43,8 +44,8 @@ const passwordSchema = z.object({
 });
 
 // Signup Flow
-router.post("/signup/send-phone-otp", validate({ body: phoneSchema }), signupSendPhoneOtp);
-router.post("/signup/verify-phone-otp", validate({ body: phoneOtpSchema }), signupVerifyPhoneOtp);
+router.post("/signup/send-phone-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneSchema }), signupSendPhoneOtp);
+router.post("/signup/verify-phone-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneOtpSchema }), signupVerifyPhoneOtp);
 
 // The next steps require the temporary signupToken (JWT) issued by phone verification
 router.post("/signup/send-email-otp", requireAuth, validate({ body: emailSchema }), signupSendEmailOtp);
@@ -52,22 +53,22 @@ router.post("/signup/verify-email-otp", requireAuth, validate({ body: emailOtpSc
 router.post("/signup/set-password", requireAuth, validate({ body: passwordSchema }), signupSetPassword);
 
 // Direct Password Login
-router.post("/login", sellerLogin);
+router.post("/login", staffLoginIpLimit, staffLoginIdentLimit, sellerLogin);
 
 // Signin Flow (Phone OTP)
-router.post("/signin/send-otp", validate({ body: phoneSchema }), signinSendOtp);
+router.post("/signin/send-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneSchema }), signinSendOtp);
 
-router.post("/signin/verify-otp", validate({ body: phoneOtpSchema }), signinVerifyOtp);
+router.post("/signin/verify-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneOtpSchema }), signinVerifyOtp);
 
 // Switch Active Organization / Role
 router.post("/switch-account", requireAuth, switchAccount);
 
 // Common Resend OTP endpoint
-router.post("/resend-otp", validate({ body: sellerResendOtpSchema }), resendSellerOtp);
+router.post("/resend-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: sellerResendOtpSchema }), resendSellerOtp);
 
 // Forgot Password Flow
-router.post("/forgot-password/send-otp", validate({ body: phoneSchema }), forgotPasswordSendOtp);
-router.post("/forgot-password/verify-otp", validate({ body: phoneOtpSchema }), forgotPasswordVerifyOtp);
+router.post("/forgot-password/send-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneSchema }), forgotPasswordSendOtp);
+router.post("/forgot-password/verify-otp", staffLoginIpLimit, staffLoginIdentLimit, validate({ body: phoneOtpSchema }), forgotPasswordVerifyOtp);
 // Reset requires the resetToken (JWT) issued by verify-otp
 router.post("/forgot-password/reset", requireAuth, validate({ body: passwordSchema }), forgotPasswordReset);
 

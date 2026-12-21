@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { optionalUserAuth, requireAnyAuth } from "../middleware/auth.middleware";
+import { requireAnyAuth } from "../middleware/auth.middleware";
 import { uploadImage, uploadMedia, handleMulterError } from "../middleware/upload.middleware";
 import { serveFile, uploadImageHandler, uploadMediaHandler } from "../controllers/files.controller";
 
@@ -10,6 +10,6 @@ filesRouter.get("/*", serveFile);
 // Authenticated uploads (seller dashboard + mobile app): POST /uploads/image
 export const uploadsRouter = Router();
 uploadsRouter.post("/image", requireAnyAuth, uploadImage, uploadImageHandler);
-uploadsRouter.post("/media", optionalUserAuth, uploadMedia, uploadMediaHandler);
-uploadsRouter.post("/review-media", optionalUserAuth, uploadMedia, uploadMediaHandler);
+uploadsRouter.post("/media", requireAnyAuth, uploadMedia, uploadMediaHandler);
+uploadsRouter.post("/review-media", requireAnyAuth, uploadMedia, uploadMediaHandler);
 uploadsRouter.use(handleMulterError);

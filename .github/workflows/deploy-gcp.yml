@@ -20,7 +20,12 @@ env:
   IMAGE: asia-south1-docker.pkg.dev/cikka-application/cikka/cikka-backend
 
 jobs:
+  # Deploys only proceed when type-check and the full test suite pass.
+  test:
+    uses: ./.github/workflows/test.yml
+
   deploy:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

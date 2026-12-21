@@ -67,10 +67,14 @@ describe("format detection + mapping", () => {
     const rows = normalizeRows("shopify", records);
     expect(rows).toHaveLength(6);
     const shirt = rows[0];
-    expect(shirt.fields).toMatchObject({ sku: "SHOP-LINEN-M", name: "Linen Summer Shirt", brand: "Aura Vogue", price: "1899.00", mrp: "2499.00", stock_qty: "40", weight_grams: "320", status: "DRAFT" });
+    expect(shirt.fields).toMatchObject({ sku: "SHOP-LINEN-M", name: "Linen Summer Shirt", brand: "Aura Vogue", price: "1899", mrp: "2499", stock_qty: "75", weight_grams: "320", status: "DRAFT" });
     expect(shirt.fields.description).toBe("Breathable linen shirt.");
     expect(shirt.fields.image_urls).toContain("|");
-    expect(shirt.warnings.join(" ")).toContain("1 variants skipped");
+    expect(shirt.variants).toEqual([
+      { typeName: "Size", value: "M", stockQty: 40 },
+      { typeName: "Size", value: "L", stockQty: 35 },
+    ]);
+    expect(shirt.warnings.join(" ")).not.toContain("skipped");
   });
   it.skipIf(!haveFixtures)("maps WooCommerce columns (kg->g, sale price, variations)", () => {
     const { records } = csvToRecords(file("woocommerce-export-sample.csv"));
@@ -80,8 +84,12 @@ describe("format detection + mapping", () => {
     expect(rows[1].fields).toMatchObject({ price: "2999", mrp: "2999" }); // no sale -> price = regular
     expect(rows[1].fields.image_urls).toBe("https://shop.example.com/wp-content/uploads/hp1.jpg|https://shop.example.com/wp-content/uploads/hp2.jpg");
     const hoodie = rows[2];
-    expect(hoodie.fields.price).toBe("1799"); // taken from first variation
-    expect(hoodie.warnings.join(" ")).toContain("2 variants skipped");
+    expect(hoodie.fields.price).toBe("1799"); // lowest variation price
+    expect(hoodie.fields.stock_qty).toBe("45"); // 20 + 25
+    expect(hoodie.variants).toEqual([
+      { typeName: "Variant", value: "S", stockQty: 20 },
+      { typeName: "Variant", value: "M", stockQty: 25 },
+    ]);
   });
   it("strips html", () => expect(stripHtml("<p>A &amp; B<br>C</p>")).toBe("A & B\nC"));
 });

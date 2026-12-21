@@ -4,13 +4,12 @@ name: Tests
 # DB integration tests only run when a database is reachable (see src/__tests__/dbAvailable.ts), so this
 # job provides one and applies every migration first, exactly as production does.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call: # also run as a required gate before each deploy
 
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:

@@ -106,7 +106,8 @@ export async function fetchCardBillService(
 
   const passedMobile = body.mobileNumber ? toTenDigitMobile(body.mobileNumber) : null;
   const userMobile = user.phone ? toTenDigitMobile(user.phone) : null;
-  const mobileNumber = passedMobile || userMobile;
+  // The verified account phone wins; a client-sent number is only a fallback for accounts with no phone.
+  const mobileNumber = userMobile || passedMobile;
 
   if (!mobileNumber) {
     throw httpError("Valid 10-digit mobile number required", 400, "INVALID_PHONE");

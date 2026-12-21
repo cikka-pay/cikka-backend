@@ -18,6 +18,7 @@ import { prisma } from "../config/prisma";
 import { WalletTxType } from "../generated/prisma/client";
 import { DEFAULT_SETTLEMENT_CONFIG } from "./settlementCalculator.service";
 import { applyEntryTx, walletService } from "./wallet.service";
+import { razorpayService } from "./razorpay.service";
 
 /** Single source for the cashback cap (quote + verify both import these). */
 /** At most this share of the items' value can be paid with cashback. */
@@ -140,12 +141,21 @@ export async function sweepExpiredMallCashbackReservations(maxAgeMinutes = 120):
   const cutoff = new Date(Date.now() - maxAgeMinutes * 60_000);
   const stale = await prisma.mallCashbackReservation.findMany({
     where: { status: "RESERVED", createdAt: { lt: cutoff } },
-    select: { id: true },
+    select: { id: true, razorpayOrderId: true },
     take: 100,
   });
   let n = 0;
   for (const r of stale) {
     try {
+      if (r.razorpayOrderId) {
+        const paymentStatus = await razorpayService.getOrderPaymentStatus(r.razorpayOrderId).catch(() => null);
+        if (paymentStatus?.status === "paid") {
+          console.warn(
+            `[MallCashback][ALERT] skipping expiry restore for reservation=${r.id}: Razorpay order ${r.razorpayOrderId} is PAID`
+          );
+          continue;
+        }
+      }
       if (await restoreMallCashbackReservation(r.id)) n++;
     } catch (e: any) {
       console.error(`[MallCashback][ALERT] expiry restore failed reservation=${r.id}: ${e?.message}`);

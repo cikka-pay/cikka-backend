@@ -1,3 +1,4 @@
+import { maskPhoneForLog } from "../utils/logSafe";
 import crypto from "crypto";
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -124,7 +125,7 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
   }
 
   const { senderPhone, actionPayload, buttonText } = event;
-  console.log(`[Meta WhatsApp Webhook Received] Sender: +${senderPhone}, Payload: "${actionPayload}", Text: "${buttonText}"`);
+  console.log(`[Meta WhatsApp Webhook Received] Sender: ${maskPhoneForLog(senderPhone)}, Payload: "${actionPayload}"`);
 
   // Detect Action and Order Identifier
   let action: "PACK" | "CANCEL" | null = null;

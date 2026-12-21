@@ -239,13 +239,6 @@ export const verifyGst = asyncHandler(async (req: Request, res: Response) => {
   res.json(result);
 });
 
-export const verifyPan = asyncHandler(async (req: Request, res: Response) => {
-  const sellerId = req.seller!.id;
-  const { panNumber } = req.body;
-  const result = await onboardingService.verifyPan(sellerId, panNumber);
-  res.json(result);
-});
-
 export const verifyCin = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
   const { cinNumber } = req.body;

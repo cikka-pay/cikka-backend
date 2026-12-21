@@ -10,6 +10,7 @@ import { shipwayService } from "../../services/shipway.service";
 import { jobQueue } from "../../jobs";
 import { config } from "../../config/env";
 import { WalletTxType } from "../../generated/prisma/client";
+import * as stockService from "../../services/stock.service";
 
 describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
   const userToken = signUserToken("user-uuid-111");
@@ -305,6 +306,7 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
     });
 
     it("POST /api/hubble/debit debits real CI points with idempotency", async () => {
+      vi.spyOn(prisma.loyaltyLedger, "findUnique").mockResolvedValue(null as any); // not reversed, no earlier debit
       const debitSpy = vi.spyOn(walletService, "debitPoints").mockResolvedValue({
         ledgerEntryId: "led-hubble-1",
         walletId: "w-1",
@@ -657,6 +659,10 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       ]);
       vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-default-1" } as any);
       vi.spyOn(prisma.product, "findUnique").mockResolvedValue(null);
+      vi.spyOn(prisma.order, "findUnique").mockResolvedValueOnce(null as any).mockResolvedValue({ id: "ord-1" } as any); // first lookup: no existing order; later lookups: row exists (partial pipeline mocks)
+      vi.spyOn(stockService, "decrementStockForOrder").mockResolvedValue(undefined as any);
+      vi.spyOn(prisma.settlement, "create").mockResolvedValue({ id: "set-1" } as any);
+      vi.spyOn(prisma.notification, "create").mockResolvedValue({} as any);
       vi.spyOn(prisma.order, "upsert").mockResolvedValue({
         id: "ord-1",
         orderNumber: "order_dev_test_2500",
@@ -721,6 +727,10 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
       vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-qty-1", stockQty: 10 } as any);
       vi.spyOn(prisma.product, "findUnique").mockResolvedValue({ id: "prod-qty-1", name: "Cotton Tee", category: "Fashion", price: 1000, sellerId: "sel-qty-1", stockQty: 10, seller: { id: "sel-qty-1", businessName: "Cikka Normal Seller", onboarding: { pickupAddress: { pincode: "122008" } }, commissionConfig: null } } as any);
       vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
+      vi.spyOn(prisma.order, "findUnique").mockResolvedValue(null as any); // no existing order (first confirmation)
+      vi.spyOn(stockService, "decrementStockForOrder").mockResolvedValue(undefined as any);
+      vi.spyOn(prisma.settlement, "create").mockResolvedValue({ id: "set-1" } as any);
+      vi.spyOn(prisma.notification, "create").mockResolvedValue({} as any);
       const orderUpsertSpy = vi.spyOn(prisma.order, "upsert").mockResolvedValue({
         id: "ord-qty-1",
         orderNumber: "order_qty_2x",
@@ -810,6 +820,10 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
         return null;
       });
       vi.spyOn(prisma.product, "update").mockResolvedValue({} as any);
+      vi.spyOn(prisma.order, "findUnique").mockResolvedValue(null as any); // no existing order (first confirmation)
+      vi.spyOn(stockService, "decrementStockForOrder").mockResolvedValue(undefined as any);
+      vi.spyOn(prisma.settlement, "create").mockResolvedValue({ id: "set-1" } as any);
+      vi.spyOn(prisma.notification, "create").mockResolvedValue({} as any);
       vi.spyOn(prisma.order, "upsert").mockResolvedValue({
         id: "ord-spec-1",
         orderNumber: "order_special_1000",

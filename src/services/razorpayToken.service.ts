@@ -59,6 +59,8 @@ export class DebitNotAllowedInPayError extends Error {
 
 const FAKE_TOKEN_PREFIX_RE = /^token_(hq|hdfc|icici|axis)_/;
 
+const MAX_ACTIVE_CARDS_PER_USER = 20;
+
 export function isRealRazorpayToken(tokenId?: string | null): tokenId is string {
   return Boolean(tokenId && /^token_/.test(tokenId) && !FAKE_TOKEN_PREFIX_RE.test(tokenId));
 }
@@ -175,7 +177,6 @@ export const razorpayTokenService = {
     console.log("[Razorpay syncCustomerTokens]", {
       customerId: params.customerId,
       tokenCount: tokens.length,
-      tokens: tokens.map((t: any) => ({ id: t?.id, last4: t?.card?.last4 })),
     });
     if (!tokens.length) return [];
 
@@ -200,6 +201,8 @@ export const razorpayTokenService = {
       const kind = normalizeCardType(t?.card?.type);
 
       if (existing) {
+        // A card the user removed stays removed: Razorpay still listing the token must never bring it back.
+        if (existing.status === "REVOKED") continue;
         const updated = await prisma.userSavedCard.update({
           where: { id: existing.id },
           data: {
@@ -371,6 +374,18 @@ export const razorpayTokenService = {
     const effectiveScope: SavedForScope = savedFor === "PAY" && kind !== "credit" ? "MALL" : savedFor;
     const customerId = data.razorpayCustomerId || (await this.getOrCreateCustomer(phone));
 
+    // Records without a Razorpay token are "card on file" entries for bill tracking only: payment
+    // paths require a real token (isRealRazorpayToken), so they can never be charged. Keep them
+    // deduplicated and bounded so they cannot be spammed.
+    if (!data.razorpayTokenId) {
+      const ownerWhere = data.userId ? { OR: [{ userId: data.userId }, { userId: null, phone }] } : { phone };
+      const existing = await prisma.userSavedCard.findFirst({
+        where: { AND: [ownerWhere, { status: "ACTIVE", last4: data.last4, bankName: { equals: data.bankName, mode: "insensitive" } }] },
+      });
+      if (existing) return existing;
+      const active = await prisma.userSavedCard.count({ where: { AND: [ownerWhere, { status: "ACTIVE" }] } });
+      if (active >= MAX_ACTIVE_CARDS_PER_USER) throw new Error("Card limit reached. Remove a card before adding another.");
+    }
     const tokenId = data.razorpayTokenId || `token_hq_${Date.now()}_${data.last4}`;
 
     if (data.isDefault) {

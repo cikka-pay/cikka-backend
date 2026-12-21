@@ -12,6 +12,7 @@ import { prisma } from "../config/prisma";
 import { OrderStatus, WalletTxType } from "../generated/prisma/client";
 import { walletService } from "./wallet.service";
 import { issueRefundOnce, reverseTransferOnce } from "./refundClaim.service";
+import { restockForOrder } from "./stock.service";
 import { planItemReturn, toPaise } from "./returnMath";
 import { RewardsCalcService } from "./rewardsCalc.service";
 import { getMallCashbackUsedForOrder, restoreMallCashbackForOrder } from "./mallCashback.service";
@@ -116,7 +117,22 @@ export async function settleOrderReversal(
   let feePaid: number;
   let cartFeeDue = 0;
   if (ledger.customerFeePaid !== undefined) {
-    feePaid = Number(ledger.customerFeePaid);
+    feePaid = 0;
+    if (cancel && settlement?.razorpayPaymentId) {
+      const siblings = await prisma.settlement.findMany({
+        where: { razorpayPaymentId: settlement.razorpayPaymentId },
+        select: { ledgerBreakdown: true, order: { select: { status: true } } },
+      });
+      const allCancelled =
+        siblings.length > 0 && siblings.every((s) => s.order?.status === OrderStatus.CANCELLED);
+      if (allCancelled) {
+        const totalFee = siblings.reduce((sum, s) => {
+          const lb = (s.ledgerBreakdown as Record<string, any>) || {};
+          return sum + (Number(lb.customerFeePaid) || 0);
+        }, 0);
+        cartFeeDue = totalFee > 0 ? Math.round(totalFee * 100) / 100 : CART_PLATFORM_FEE_TOTAL;
+      }
+    }
   } else if (!cancel) {
     // Return / RTO: stored order total minus the cashback discount. Never a client value.
     feePaid = computeCashRefundRupees(order.totalAmount, cashbackRestored);
@@ -163,10 +179,14 @@ export async function settleOrderReversal(
 
   // 4b. Cart platform fee: refunded exactly once per Razorpay payment, whichever cancel finishes the cart.
   if (cartFeeDue > 0 && settlement?.razorpayPaymentId) {
+    const feeKey =
+      ledger.customerFeePaid !== undefined
+        ? `CARTFEE:${settlement.razorpayPaymentId}`
+        : `CARTFEE:${paymentOrderIdOf(order.orderNumber)}`;
     const feeRefund = await issueRefundOnce({
       paymentId: settlement.razorpayPaymentId,
       amountPaise: Math.round(cartFeeDue * 100),
-      reversalKey: `CARTFEE:${paymentOrderIdOf(order.orderNumber)}`,
+      reversalKey: feeKey,
       notes: { orderNumber: order.orderNumber, type: "cart_platform_fee" },
       reason: "Cart platform fee refunded: whole cart cancelled",
     });
@@ -486,10 +506,7 @@ export async function retryPendingRtoReversals(): Promise<number> {
 
 /** Put the order's items back into stock (call exactly once, at the status transition). */
 export async function restockOrderItems(orderId: string) {
-  const items = await prisma.orderItem.findMany({ where: { orderId } });
-  for (const it of items) {
-    await prisma.product
-      .update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } })
-      .catch((e: any) => console.warn(`[restock] ${it.productId}: ${e.message}`));
-  }
+  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { orderNumber: true, items: true } });
+  if (!order) return;
+  await restockForOrder(order.orderNumber, order.items as any);
 }

@@ -101,14 +101,17 @@ async function resolveHubbleUser(identifier?: string | null) {
  * Helper to verify partner secret for Hubble callbacks
  */
 function verifyPartnerSecret(req: Request): boolean {
-  const hubbleSecretHeader = req.headers['x-hubble-secret'];
+  // Local development / tests only: no partner secret required. Every other environment
+  // (production, staging, preview...) must present the configured secret.
+  if (config.isDevelopment || config.isTest) return true;
+
   const expectedSecret = process.env.HUBBLE_APP_SECRET || process.env.HUBBLE_SECRET;
-  if (process.env.NODE_ENV === 'production') {
-    if (!expectedSecret || hubbleSecretHeader !== expectedSecret) {
-      return false;
-    }
-  }
-  return true;
+  const provided = req.headers['x-hubble-secret'];
+  if (!expectedSecret || typeof provided !== 'string' || !provided) return false; // fail closed
+  // Constant-time compare over fixed-length digests.
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expectedSecret).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 export class HubbleController {
@@ -121,7 +124,15 @@ export class HubbleController {
       const authUserId = (req as any).user?.id;
       let dbUser = authUserId ? await prisma.user.findUnique({ where: { id: authUserId } }) : null;
 
-      const { phone, userId, name, email } = req.body || {};
+      // Identity must come from the signed-in user. A caller that is not signed in may only supply an
+      // identity in the body if it proves it is the Hubble partner (x-hubble-secret); otherwise anyone
+      // could mint an SSO token for someone else's account and spend their CI Points.
+      if (!dbUser && !verifyPartnerSecret(req)) {
+        res.status(401).json({ success: false, error: 'Authentication required' });
+        return;
+      }
+      const bodyIdentity = dbUser ? {} : (req.body || {});
+      const { phone, userId, name, email } = bodyIdentity as any;
 
       // User session fallback (authenticated user preferred)
       // Real phone only (account, then request); production never invents one.
@@ -145,7 +156,7 @@ export class HubbleController {
         phone: userPhone,
         name: userName,
         email: userEmail,
-        token: req.body?.token || ssoData.token,
+        token: ssoData.token,
         embedUrl: ssoData.embedUrl,
         data: ssoData,
       });
@@ -258,6 +269,23 @@ export class HubbleController {
           failureReason: 'User not found in system',
           balance: 0,
         });
+        return;
+      }
+
+      // A reference that was already reversed / rolled back can never be debited again (otherwise a
+      // replayed debit would answer SUCCESS without taking points, and the voucher would be free).
+      const alreadyReversed =
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_REVERSE:${referenceId}` } })) ??
+        (await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_ORDER_ROLLBACK:${referenceId}` } }));
+      if (alreadyReversed) {
+        res.status(200).json({ status: 'FAILED', failureReason: 'This reference was already reversed', referenceId });
+        return;
+      }
+      // A replay of the same reference must be for the same user and amount.
+      const priorDebit = await prisma.loyaltyLedger.findUnique({ where: { idempotencyKey: `HUBBLE_DEBIT:${referenceId}` } });
+      if (priorDebit && (priorDebit.userId !== user.id || Math.abs(priorDebit.pointsDelta) !== numCoins)) {
+        console.error(`[HubbleController][ALERT] debit replay mismatch ref=${referenceId}`);
+        res.status(200).json({ status: 'FAILED', failureReason: 'Reference already used for a different request', referenceId });
         return;
       }
 
@@ -542,7 +570,24 @@ export class HubbleController {
       }
 
       // 2. Generate unique order reference and atomically debit points BEFORE calling partner
-      const orderReference = `hubble_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      // Client retries (timeouts, double taps) send the same Idempotency-Key, so they map to the same
+      // order reference and can never debit the points twice.
+      const idemHeader = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+      const orderReference = idemHeader
+        ? `hubble_ord_${crypto.createHash('sha256').update(`${authUserId}:${idemHeader}`).digest('hex').slice(0, 32)}`
+        : `hubble_ord_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      if (idemHeader) {
+        const prior = await prisma.hubbleOrder.findUnique({ where: { orderReference }, select: { status: true } });
+        if (prior) {
+          res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_ORDER',
+            error: 'This redemption was already submitted. Check My Coupons for your voucher.',
+            status: prior.status,
+          });
+          return;
+        }
+      }
       let debitResult;
       try {
         debitResult = await walletService.debitPoints(
@@ -560,6 +605,15 @@ export class HubbleController {
         res.status(400).json({
           success: false,
           error: debitErr.message || 'Failed to debit CI Points for gift card order',
+        });
+        return;
+      }
+      if (debitResult?.duplicate) {
+        // A parallel request with the same Idempotency-Key already took the points and owns this order.
+        res.status(409).json({
+          success: false,
+          code: 'DUPLICATE_ORDER',
+          error: 'This redemption was already submitted. Check My Coupons for your voucher.',
         });
         return;
       }

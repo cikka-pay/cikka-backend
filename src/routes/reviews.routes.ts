@@ -4,7 +4,7 @@ import {
   createProductReview,
   voteReview,
 } from "../controllers/reviews.controller";
-import { optionalUserAuth } from "../middleware/auth.middleware";
+import { optionalUserAuth, requireUserAuth } from "../middleware/auth.middleware";
 
 const router = Router({ mergeParams: true });
 
@@ -13,10 +13,10 @@ router.get("/", optionalUserAuth, getProductReviews);
 router.get("/:id", optionalUserAuth, getProductReviews);
 
 // POST new review for a product
-router.post("/", optionalUserAuth, createProductReview);
-router.post("/:id", optionalUserAuth, createProductReview);
+router.post("/", requireUserAuth, createProductReview);
+router.post("/:id", requireUserAuth, createProductReview);
 
 // Vote on a review (helpful yes / no)
-router.post("/:reviewId/vote", optionalUserAuth, voteReview);
+router.post("/:reviewId/vote", requireUserAuth, voteReview);
 
 export default router;

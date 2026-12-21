@@ -169,6 +169,10 @@ export async function retryPendingCcartPayouts(now = new Date()) {
       const prev: PayoutState | undefined = lb.payout;
       if (prev?.exhausted) { summary.skipped++; continue; }
       if (prev?.nextAttemptAt && new Date(prev.nextAttemptAt) > now) { summary.skipped++; continue; }
+
+      // Never pay out for cancelled / returned orders (same rule as the Mall sweep).
+      const ord = s.orderId ? await prisma.order.findUnique({ where: { id: s.orderId }, select: { status: true } } as any) : null;
+      if (/CANCEL|RETURN|RTO|REFUND/.test(String((ord as any)?.status || "").toUpperCase())) { summary.skipped++; continue; }
       summary.checked++;
 
       const rzpAccountId = s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId;
@@ -219,6 +223,85 @@ export async function retryPendingCcartPayouts(now = new Date()) {
   } finally {
     retryRunning = false;
   }
+}
+
+/**
+ * Mall (non-C-Cart) seller payouts stuck without a Razorpay transfer (seller had no linked account at
+ * checkout, or the transfer call failed). Retries with backoff; checks Razorpay first so we never pay twice.
+ */
+export async function retryPendingMallPayouts(now = new Date()) {
+  const summary = { checked: 0, paid: 0, failed: 0, exhausted: 0, skipped: 0 };
+  const rows = await prisma.settlement.findMany({
+    where: {
+      category: { not: CCART_CATEGORY },
+      razorpayTransferId: null,
+      razorpayPaymentId: { not: null },
+      orderNumber: { not: null },
+      transferStatus: { in: ["PENDING_TRANSFER", "FAILED"] },
+      netPayable: { gt: 0 },
+    } as any,
+    include: { seller: { include: { onboarding: true } } },
+    orderBy: { createdAt: "asc" },
+    take: 50,
+  } as any);
+
+  for (const s of rows as any[]) {
+    const lb = (s.ledgerBreakdown || {}) as any;
+    const prev: PayoutState | undefined = lb.payout;
+    if (prev?.exhausted) { summary.skipped++; continue; }
+    if (prev?.nextAttemptAt && new Date(prev.nextAttemptAt) > now) { summary.skipped++; continue; }
+
+    // Never pay out for cancelled / returned orders.
+    const order = s.orderId ? await prisma.order.findUnique({ where: { id: s.orderId }, select: { status: true } } as any) : null;
+    const st = String((order as any)?.status || "").toUpperCase();
+    if (/CANCEL|RETURN|RTO|REFUND/.test(st)) { summary.skipped++; continue; }
+    summary.checked++;
+
+    const rzpAccountId = s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId;
+    let outcome: PayoutOutcome;
+    if (!rzpAccountId) {
+      outcome = { transferStatus: "FAILED", error: "Seller has no Razorpay linked account" };
+    } else {
+      try {
+        const existing = await razorpayRouteService.findPaymentTransferByOrder(s.razorpayPaymentId, s.orderNumber);
+        if (existing) {
+          outcome = { transferStatus: existing.onHold ? "ON_HOLD" : "SETTLED", transferId: existing.transferId };
+        } else {
+          const r = await razorpayRouteService.transferPaymentWithT7Hold({
+            paymentId: s.razorpayPaymentId,
+            sellerAccountId: rzpAccountId,
+            amountInPaise: Math.round(Number(s.netPayable) * 100),
+            holdDays: Number(lb.holdDays) || 7,
+            holdUntilDelivered: true,
+            notes: { orderNumber: s.orderNumber, sellerId: s.sellerId, netPayable: String(s.netPayable), retry: "1" },
+          });
+          outcome = resolvePayoutOutcome({ attempted: true, result: r });
+        }
+      } catch (e: any) {
+        outcome = resolvePayoutOutcome({ attempted: true, thrown: e?.message || String(e) });
+      }
+    }
+    const { payout, ok, exhausted } = applyRetryOutcome(prev, outcome, now);
+    await prisma.settlement.update({
+      where: { id: s.id },
+      data: {
+        transferStatus: ok ? outcome.transferStatus : "FAILED",
+        razorpayTransferId: outcome.transferId || null,
+        ...(outcome.transferStatus === "SETTLED" ? { status: "PAID", disbursedAt: now } : {}),
+        failureReason: ok ? null : outcome.error || null,
+        ledgerBreakdown: { ...lb, payout },
+      } as any,
+    });
+    if (ok) summary.paid++;
+    else {
+      summary.failed++;
+      if (exhausted) {
+        summary.exhausted++;
+        console.error(`[Mall Payout][ALERT] order ${s.orderNumber}: seller payout of Rs${s.netPayable} FAILED after ${payout.attempts} attempts (${payout.lastError}). Manual action required.`);
+      }
+    }
+  }
+  return summary;
 }
 
 // ---------------------------------------------------------------------------------------------

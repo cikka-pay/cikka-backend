@@ -23,23 +23,7 @@ export const kybReal: KybService = {
     }
   },
 
-  async verifyPan(panNumber: string) {
-    try {
-      const res = await instantpayReal.verifyPan(panNumber);
-      return {
-        valid: Boolean(res.valid),
-        status: res.status || (res.valid ? "Active" : "Invalid"),
-        name: res.registeredName || "",
-      };
-    } catch (err: any) {
-      console.error(`[KYB Real] verifyPan failed: ${err.message}`);
-      return {
-        valid: false,
-        status: "Invalid",
-        name: "",
-      };
-    }
-  },
+
 
   async verifyCin(cinNumber: string) {
     try {

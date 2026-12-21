@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { HubbleController } from '../controllers/hubble.controller';
-import { requireUserAuth, optionalUserAuth } from '../middleware/auth.middleware';
+import { requireUserAuth, optionalUserAuth, requireBackOfficeAdmin } from '../middleware/auth.middleware';
 
 const router = Router();
 
@@ -25,8 +25,9 @@ router.get('/products/:id', HubbleController.getBrandById);
 
 // Order creation MUST be authenticated - debits real CI Points from PostgreSQL wallet
 router.post('/orders', requireUserAuth, HubbleController.createOrder);
-router.get('/wallet', optionalUserAuth, HubbleController.getWallet);
-router.get('/status', HubbleController.getStatus);
+// Internal ops data (partner wallet balance, integration status): admin only.
+router.get('/wallet', requireBackOfficeAdmin, HubbleController.getWallet);
+router.get('/status', requireBackOfficeAdmin, HubbleController.getStatus);
 router.get('/logos/:name', HubbleController.getBrandLogo);
 
 // Direct root route if base URL ends with /sso

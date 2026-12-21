@@ -241,7 +241,8 @@ export async function fetchCardBillWithPolicy(
   const setuFetch = deps.setuFetch ?? fetchCardBillService;
   const now = (deps.now ?? (() => new Date()))();
   const last4 = body.last4.replace(/\D/g, "").slice(-4);
-  const cardKey = body.cardKey || cardKeyOf(body.billerId, last4);
+  // Always derived server-side: a client-chosen key would give every attempt a fresh cooldown row.
+  const cardKey = cardKeyOf(body.billerId, last4);
   const where = { userId_cardKey: { userId, cardKey } };
 
   const existing = await prisma.cardBillCache.findUnique({ where });

@@ -1,3 +1,4 @@
+import { restockForOrder } from "../services/stock.service";
 import cron from "node-cron";
 import { prisma } from "../config/prisma";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
@@ -65,9 +66,7 @@ export async function checkAndEnforceOrderSLA() {
       });
       if (count === 0) continue;
 
-      for (const it of order.items || []) {
-        await prisma.product.update({ where: { id: it.productId }, data: { stockQty: { increment: it.quantity } } }).catch(() => {});
-      }
+      await restockForOrder(order.orderNumber, (order.items || []) as any).catch(() => {});
 
       // B. Full buyer refund: money to the original payment method, CI Points / cashback used back to the
       //    Rewards Wallet, rewards earned taken back, seller payout reversed. Idempotent, so if it fails

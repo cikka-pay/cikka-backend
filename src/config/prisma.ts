@@ -8,7 +8,16 @@ import {
   encryptString,
 } from "../utils/fieldEncryption";
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: Number(process.env.DB_POOL_MAX) || 10,
+  connectionTimeoutMillis: 10_000, // fail fast instead of queueing forever when the pool/DB is saturated
+  idleTimeoutMillis: 30_000,
+  statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS) || 30_000, // a runaway query cannot hold a connection forever
+  idle_in_transaction_session_timeout: 30_000,
+});
+// An idle client dying (DB restart / network blip) emits 'error' on the pool; unhandled it would crash the process.
+pool.on("error", (err) => console.error("[db] idle pool client error:", err.message));
 const adapter = new PrismaPg(pool);
 
 // Fail fast in production if the KYC field-encryption key is missing.

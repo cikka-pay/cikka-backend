@@ -161,6 +161,18 @@ export const razorpayService = {
     if (payment.status !== "captured" && payment.status !== "authorized") {
       throw new Error(`Payment not completed (status: ${payment.status})`);
     }
+    if (payment.status === "authorized") {
+      // Money is only held, not collected: capture it now (Route transfers / refunds need a captured payment).
+      try {
+        const captured: any = await client.payments.capture(razorpay_payment_id, Number(payment.amount), "INR");
+        payment.status = captured?.status || "captured";
+      } catch (e: any) {
+        // Already captured by auto-capture in the meantime is fine; anything else is a real failure.
+        const again: any = await client.payments.fetch(razorpay_payment_id);
+        if (again?.status !== "captured") throw new Error(`Payment could not be captured: ${e?.error?.description || e?.message}`);
+        payment.status = "captured";
+      }
+    }
     return { amountPaise: Number(payment.amount), status: String(payment.status), method: String(payment.method || "") };
   },
 

@@ -4,12 +4,6 @@ import { prisma } from "../config/prisma";
 import { INSTANTPAY_ERRORS } from "../constants/errors";
 import { instantpayClient } from "../external";
 
-export interface VerifyPanDTO {
-  userId?: string;
-  sellerId?: string;
-  pan: string;
-}
-
 export interface VerifyGstinDTO {
   sellerId?: string;
   userId?: string;
@@ -26,88 +20,6 @@ export interface VerifyCinDTO {
   externalRef?: string;
   latitude?: string;
   longitude?: string;
-}
-
-export async function verifyPanService(dto: VerifyPanDTO) {
-  const { userId, sellerId, pan } = dto;
-
-  if (!pan) {
-    throw new Error(INSTANTPAY_ERRORS.PAN_REQUIRED);
-  }
-
-  const formattedPan = pan.toUpperCase().trim();
-
-  // 1. Explicit dev bypass PAN (AAAAA1111A) — zero InstantPay API calls
-  if (!config.isProduction && formattedPan === "AAAAA1111A") {
-    console.log("==================================================");
-    console.log(`🔍 [InstantPay PAN Bypass Active]`);
-    console.log(`Caller: ${sellerId ? "Seller Bypass" : "Mobile App Dev Bypass"}`);
-    console.log(`PAN: ${maskPan(formattedPan)} -> ZERO HTTP requests to InstantPay API`);
-    console.log("==================================================");
-    return {
-      verificationId: `v_pan_dev_${Date.now()}`,
-      valid: true,
-      pan: formattedPan,
-      registeredName: "Cikka Member",
-      legalName: "Cikka Member",
-      name: "Cikka Member",
-      category: "INDIVIDUAL",
-      userGender: "M",
-      userDob: "01/01/1990",
-      address: "Prestige Towers, BKC, Mumbai",
-      status: "VALID",
-      rawResponse: { bypass: true, mobileDev: true },
-    };
-  }
-
-  // Call InstantPay external service directly (no mock bypass, no stale cache)
-  const result = await instantpayClient.verifyPan(formattedPan);
-
-  console.log("==================================================");
-  console.log(`🔍 [InstantPay PAN V1 Verification Result]`);
-  console.log(`PAN: ${maskPan(formattedPan)}`);
-  console.log(`Valid: ${result.valid}`);
-  console.log(`Registered Name: ${result.registeredName || "N/A"}`);
-  console.log(`Category: ${result.category || "INDIVIDUAL"}`);
-  console.log(`User Gender: ${result.userGender || "N/A"}`);
-  console.log(`User DOB: ${result.userDob || "N/A"}`);
-  console.log(`Status: ${result.status}`);
-  if (result.address) console.log(`Address: ${result.address}`);
-  console.log("==================================================");
-
-  // Store verification record in Prisma DB for audit trail
-  let dbRecord = null;
-  try {
-    if (prisma.panVerificationRecord) {
-      dbRecord = await prisma.panVerificationRecord.create({
-        data: {
-          userId: userId || null,
-          pan: formattedPan,
-          registeredName: result.registeredName || null,
-          category: result.category || null,
-          status: result.status,
-          rawResponse: result.rawResponse || null,
-        },
-      });
-    }
-  } catch (err: any) {
-    console.warn(`[InstantPay Service Warning] DB logging skipped: ${err.message}`);
-  }
-
-  return {
-    verificationId: dbRecord?.id || `v_pan_${Date.now()}`,
-    valid: result.valid,
-    pan: result.pan,
-    registeredName: result.registeredName || null,
-    legalName: result.registeredName || null,
-    name: result.registeredName || null,
-    category: result.category || "INDIVIDUAL",
-    userGender: result.userGender || null,
-    userDob: result.userDob || null,
-    address: result.address || null,
-    status: result.status,
-    rawResponse: result.rawResponse || null,
-  };
 }
 
 export async function verifyGstinService(dto: VerifyGstinDTO) {
@@ -380,8 +292,4 @@ export async function verifyBankAccountService(dto: VerifyBankAccountDTO) {
     isPennyDrop: true,
     status: result.status || "VALID",
   };
-}
-
-function maskPan(p: string): string {
-  return p.length >= 4 ? `${p.slice(0, 2)}******${p.slice(-2)}` : "****";
 }

@@ -113,10 +113,10 @@ export const uploadLogo = createUpload({
 }).single;
 
 /** Generic single file upload, max 5 MB, field = "file", any type */
-/** Review / Rich Media upload (images & video clips), max 50 MB, field = "file" or "media" */
+/** Review / Rich Media upload (images & video clips), max 20 MB, field = "file" or "media" */
 export const uploadMedia = createUpload({
   field: "file",
-  maxSizeMB: 50,
+  maxSizeMB: 20,
   allowedMimes: MEDIA_MIMES,
 }).single;
 

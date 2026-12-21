@@ -89,26 +89,6 @@ export async function verifyGst(sellerId: string, gstNumber: string) {
 }
 
 /**
- * Verifies PAN and saves the result to the onboarding record.
- */
-export async function verifyPan(sellerId: string, panNumber: string) {
-  const result = await kybService.verifyPan(panNumber);
-  try {
-    await prisma.sellerOnboarding.update({
-      where: { sellerId },
-      data: {
-        panNumber,
-        panVerified: result.valid,
-        panData: result as any,
-      },
-    });
-  } catch (err: any) {
-    console.warn(`[DB Warning] verifyPan record update skipped: ${err.message}`);
-  }
-  return result;
-}
-
-/**
  * Verifies CIN and saves the result to the onboarding record.
  */
 export async function verifyCin(sellerId: string, cinNumber: string) {

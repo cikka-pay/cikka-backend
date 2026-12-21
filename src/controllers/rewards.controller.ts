@@ -11,6 +11,9 @@ import { walletService } from "../services/wallet.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { orderSlaService } from "../services/order-sla.service";
+import { decrementStockForOrder } from "../services/stock.service";
+import { recordPaymentIntent } from "../services/paymentIntent.service";
+import { issueRefundOnce } from "../services/refundClaim.service";
 import { notifySellerNewOrder } from "../services/sellerOrderOps.service";
 import { OrderStatus, NotificationType, WalletTxType } from "../generated/prisma/client";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
@@ -263,6 +266,14 @@ export const initiateRedemption = asyncHandler(async (req: Request, res: Respons
     },
   });
 
+  await recordPaymentIntent({
+    razorpayOrderId: rzpOrder.order_id,
+    userId: req.user!.id,
+    kind: "CCART",
+    amountPaise: customerPayablePaise,
+    meta: { pointsRequired: numPointsRequired },
+  });
+
   res.status(200).json({
     success: true,
     message: "Rewards redemption order initiated. Proceed with customer authorization.",
@@ -430,6 +441,12 @@ async function executeRedemptionFulfillment(params: {
         include: { items: true },
       });
 
+      // Decrement product/variant stock once per C-Cart order (replays skip via webhook_events marker).
+      await decrementStockForOrder(
+        finalOrderId,
+        sellerLines.map((l) => ({ productId: l.productId, variantId: l.variantId, quantity: l.qty }))
+      ).catch((e: any) => console.error(`[Stock][ALERT] C-Cart stock decrement failed for #${finalOrderId}: ${e?.message}`));
+
       // Primary Card scoring: extra count only (C-Cart fee paid by card); best effort, no effect on payout.
       void recordOrderPayCard([dbOrder.id], payment_id);
 
@@ -452,13 +469,14 @@ async function executeRedemptionFulfillment(params: {
 
       // 6. Resolve Seller Razorpay Linked Account
       let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
-      if (!rzpAccountId) {
+      const sellerEmail = (seller.email || (seller.onboarding as any)?.signatoryEmail || "").trim();
+      if (!rzpAccountId && sellerEmail) {
         try {
           const accRes = await razorpayRouteService.createLinkedAccount({
             sellerId: seller.id,
             businessName: seller.businessName || "Cikka Merchant Partner",
             businessType: seller.onboarding?.businessType as any,
-            email: seller.email || "seller@cikka.club",
+            email: sellerEmail,
             phone: seller.phone || (config.isProduction ? "" : DEV_PLACEHOLDER_PHONE),
             signatoryName: seller.onboarding?.signatoryName || undefined,
             panNumber: seller.onboarding?.panNumber || undefined,
@@ -631,6 +649,16 @@ async function executeRedemptionFulfillment(params: {
         });
       } catch (refundErr: any) {
         console.error(`[RewardsStore][ALERT] could not restore ${numPointsBurned} pts user=${authenticatedUserId} order=${order_id}: ${refundErr?.message}`);
+      }
+      // No order was created at all: the platform fee (Cikka's own revenue, never a seller's) goes back to the buyer too,
+      // exactly once per Razorpay order.
+      if (payment_id) {
+        await issueRefundOnce({
+          paymentId: payment_id,
+          amountPaise: redemptionFeePaise(),
+          reversalKey: `CCART_FAIL:${order_id}`,
+          reason: "Rewards Store redemption could not be completed",
+        }).catch((e: any) => console.error(`[RewardsStore][ALERT] could not refund the platform fee payment=${payment_id} order=${order_id}: ${e?.message}`));
       }
     } else {
       console.error(`[RewardsStore][ALERT] fulfilment failed after order creation, points kept; manual review user=${authenticatedUserId} order=${order_id}: ${fulfilErr?.message}`);

@@ -194,27 +194,6 @@ describe("Backend Fixes: Rate Cikka 150 CI, Non-Expiring Coupons, Notification M
         actionLabel: "Open Wallet",
       });
     });
-
-    it("serves AASA and branded fallback HTML for /invite/:code and /mall/:id", async () => {
-      const aasaRes = await request(app).get("/.well-known/apple-app-site-association");
-      expect(aasaRes.status).toBe(200);
-      expect(aasaRes.body.applinks.details[0].paths).toContain("/invite/*");
-
-      const inviteRes = await request(app).get("/invite/CIKKA777");
-      expect(inviteRes.status).toBe(200);
-      expect(inviteRes.text).toContain("cikkaapp://invite/CIKKA777");
-
-      vi.spyOn(prisma.product, "findUnique").mockResolvedValue({
-        name: "Sony WH-1000XM5",
-        brandName: "Sony",
-        price: 29990,
-        rewardPrice: null,
-        imageUrls: [],
-      } as any);
-      const mallRes = await request(app).get("/mall/prd-sony-xm5");
-      expect(mallRes.status).toBe(200);
-      expect(mallRes.text).toContain("Sony WH-1000XM5");
-      expect(mallRes.text).toContain("cikkaapp://mall/prd-sony-xm5");
-    });
+    // Deep-link fallback pages (/invite, /mall) and AASA moved to the cikka.club website, not this API.
   });
 });

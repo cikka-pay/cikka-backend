@@ -23,7 +23,6 @@ export const BILLPAY_ERRORS = {
 } as const;
 
 export const INSTANTPAY_ERRORS = {
-  PAN_REQUIRED: "PAN number is required",
   INVALID_PAN_FORMAT: "Invalid PAN format. Example: AAAAA1111A",
   VERIFICATION_FAILED: "InstantPay PAN verification failed",
   CREDENTIALS_MISSING: "InstantPay API credentials are not configured",

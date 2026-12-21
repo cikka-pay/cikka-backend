@@ -1,3 +1,4 @@
+import { staffLoginIpLimit, staffLoginIdentLimit } from "../middleware/apiLimits";
 import { Router } from "express";
 import { requireAdminAuth } from "../middleware/auth.middleware";
 import {
@@ -32,7 +33,7 @@ const ALL_SUPPORT_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD", "SUPPORT_AGENT", "SUPP
 const AGENT_AND_LEAD_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD", "SUPPORT_AGENT"];
 const ADMIN_ONLY_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD"];
 
-router.post("/login", supportAdminLogin);
+router.post("/login", staffLoginIpLimit, staffLoginIdentLimit, supportAdminLogin);
 
 router.use(requireAdminAuth);
 

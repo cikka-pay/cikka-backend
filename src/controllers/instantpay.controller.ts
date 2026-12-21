@@ -5,7 +5,6 @@ import {
   verifyBankAccountService,
   verifyCinService,
   verifyGstinService,
-  verifyPanService,
   verifyVpaService,
 } from "../services/instantpay.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -16,77 +15,6 @@ import {
   PENNY_DROP_LIMIT,
   PENNY_DROP_EXHAUSTED_MESSAGE,
 } from "../services/pennydrop-limiter.service";
-
-/**
- * POST /api/kyc/verify-pan
- * POST /api/instantpay/verify-pan
- * Perform PAN authentication and identity verification via InstantPay.
- */
-export const verifyPan = asyncHandler(async (req: Request, res: Response) => {
-  const { pan, isPersonal } = req.body;
-  const sellerId = req.seller?.id;
-  const userId = req.user?.id || sellerId;
-
-  const result = await verifyPanService({ userId, sellerId, pan });
-
-  if (!result.valid) {
-    const errorMsg =
-      result.status === "INSUFFICIENT_BALANCE"
-        ? "InstantPay Service balance low. Please try again later."
-        : `PAN Verification Failed: ${result.status || "Invalid PAN Card Number"}`;
-
-    res.status(400).json({
-      success: false,
-      message: errorMsg,
-      error: errorMsg,
-      data: result,
-    });
-    return;
-  }
-
-  // Sync verified PAN to SellerOnboarding if seller is authenticated
-  if (sellerId) {
-    await ensureSeller(sellerId);
-    if (isPersonal) {
-      await prisma.sellerOnboarding.upsert({
-        where: { sellerId },
-        update: {
-          signatoryPersonalPan: result.pan,
-          signatoryName: (result.registeredName && !isEntityOrCompanyName(result.registeredName)) ? result.registeredName : undefined,
-        },
-        create: {
-          sellerId,
-          signatoryPersonalPan: result.pan,
-          signatoryName: (result.registeredName && !isEntityOrCompanyName(result.registeredName)) ? result.registeredName : undefined,
-        },
-      }).catch((err) => console.warn(`[InstantPay Onboarding Sync] Personal PAN sync skipped: ${err.message}`));
-    } else {
-      await prisma.sellerOnboarding.upsert({
-        where: { sellerId },
-        update: {
-          panNumber: result.pan,
-          panVerified: true,
-          panData: result as any,
-        },
-        create: {
-          sellerId,
-          panNumber: result.pan,
-          panVerified: true,
-          panData: result as any,
-        },
-      }).catch((err) => console.warn(`[InstantPay Onboarding Sync] PAN sync skipped: ${err.message}`));
-    }
-  }
-
-  res.status(200).json({
-    success: true,
-    message: "PAN verified successfully",
-    data: {
-      ...result,
-      panVerified: true,
-    },
-  });
-});
 
 /**
  * POST /api/kyc/verify-gstin
@@ -208,26 +136,6 @@ export const verifyCin = asyncHandler(async (req: Request, res: Response) => {
     data: result,
   });
 });
-
-function isEntityOrCompanyName(name?: string | null): boolean {
-  if (!name) return false;
-  const upper = name.toUpperCase().trim();
-  return (
-    upper.includes("PRIVATE LIMITED") ||
-    upper.includes("PVT LTD") ||
-    upper.includes("PVT. LTD") ||
-    upper.includes("LIMITED") ||
-    upper.includes("LTD") ||
-    upper.includes("LLP") ||
-    upper.includes("ENTERPRISE") ||
-    upper.includes("ENTERPRISES") ||
-    upper.includes("SOLUTIONS") ||
-    upper.includes("CORPORATION") ||
-    upper.includes("CORP") ||
-    upper.includes("COMPANY") ||
-    upper.includes("CO.")
-  );
-}
 
 /**
  * POST /api/kyc/verify-vpa

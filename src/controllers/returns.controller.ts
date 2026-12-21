@@ -697,10 +697,27 @@ async function routeExchange(ctx: {
       };
 
       if (settlement) {
+        // The customer already got the difference back, so the seller's held transfer shrinks by the same amount at
+        // Razorpay (once per exchange). The DB amount only changes when that reversal really happened, so the two never drift.
+        const deltaPaise = Math.round(Math.abs(delta) * 100);
+        let reduced = false;
+        if (settlement.razorpayTransferId && deltaPaise > 0) {
+          const rev = await reverseTransferOnce({
+            transferId: settlement.razorpayTransferId,
+            amountPaise: deltaPaise,
+            reversalKey: `EXCHANGE:${ret.id}:DELTA`,
+            orderId: order.id,
+            reason: `Exchange downgrade on order #${order.orderNumber}`,
+          }).catch((e: any) => ({ success: false, error: e?.message } as any));
+          reduced = Boolean(rev.success);
+          if (!reduced) {
+            console.error(`[Exchange][ALERT] #${order.orderNumber}: customer refunded Rs${Math.abs(delta)} but the seller transfer could not be reduced (${(rev as any).error}). Reconcile manually.`);
+          }
+        }
         await prisma.settlement.update({
           where: { id: settlement.id },
           data: {
-            netPayable: Math.max(0, Number(settlement.netPayable) - Math.abs(delta)),
+            ...(reduced ? { netPayable: Math.max(0, Number(settlement.netPayable) - Math.abs(delta)) } : {}),
             holdUntil: extendedHold,
             payoutDate: extendedHold,
           } as any,

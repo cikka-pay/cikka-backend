@@ -8,14 +8,16 @@ import {
 } from "../controllers/user-auth.controller";
 import { requireUserAuth } from "../middleware/auth.middleware";
 import { validate } from "../middleware/validate.middleware";
+import { userAuthIpLimit, otpSendPhoneLimit, otpSendIpLimit, otpVerifyPhoneLimit } from "../middleware/apiLimits";
 import { phoneSchema, otpSchema, resendOtpSchema } from "../validations/user-auth.validation";
 
 const router = Router();
 
 // Mobile App User Authentication Routes
-router.post("/send-otp", validate({ body: phoneSchema }), userSendOtp);
-router.post("/resend-otp", validate({ body: resendOtpSchema }), userResendOtp);
-router.post("/verify-otp", validate({ body: otpSchema }), userVerifyOtp);
+router.use(userAuthIpLimit);
+router.post("/send-otp", otpSendIpLimit, otpSendPhoneLimit, validate({ body: phoneSchema }), userSendOtp);
+router.post("/resend-otp", otpSendIpLimit, otpSendPhoneLimit, validate({ body: resendOtpSchema }), userResendOtp);
+router.post("/verify-otp", otpVerifyPhoneLimit, validate({ body: otpSchema }), userVerifyOtp);
 
 // Protected User Profile Routes
 router.get("/me", requireUserAuth, getUserMe);

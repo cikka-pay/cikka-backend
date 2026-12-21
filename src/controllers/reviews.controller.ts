@@ -144,7 +144,21 @@ export const createProductReview = asyncHandler(async (req: Request, res: Respon
     return;
   }
 
-  const reviewerName = name || (userId ? `Cikka Member` : "Verified Buyer");
+  const reviewerName = name || "Cikka Member";
+  // "Verified" only when this user has a delivered order containing this product.
+  const hasDelivered = userId
+    ? (await prisma.orderItem.count({
+        where: { productId: product.id, order: { userId, status: "DELIVERED" } },
+      })) > 0
+    : false;
+  // One review per user per product.
+  if (userId) {
+    const dup = await prisma.productReview.findFirst({ where: { productId: product.id, userId }, select: { id: true } });
+    if (dup) {
+      res.status(409).json({ success: false, error: "You have already reviewed this product" });
+      return;
+    }
+  }
 
   const newReview = await prisma.productReview.create({
     data: {
@@ -157,7 +171,7 @@ export const createProductReview = asyncHandler(async (req: Request, res: Respon
       comment: String(comment).trim(),
       photos: Array.isArray(photos) ? photos.filter((u: any) => typeof u === "string" && u.trim().length > 0) : [],
       videoUrl: videoUrl ? String(videoUrl).trim() : null,
-      verified: true,
+      verified: hasDelivered,
       helpfulYes: 0,
       helpfulNo: 0,
     },
@@ -165,7 +179,7 @@ export const createProductReview = asyncHandler(async (req: Request, res: Respon
 
   res.status(201).json({
     success: true,
-    message: "Thank you! Your verified review has been published.",
+    message: "Thank you! Your review has been published.",
     review: newReview,
   });
 });

@@ -6,7 +6,6 @@
 import type {
   KybService,
   GstVerifyResult,
-  PanVerifyResult,
   CinVerifyResult,
   BankVerifyResult,
 } from "./kyb.interface";
@@ -22,10 +21,7 @@ export const kybStub: KybService = {
     };
   },
 
-  async verifyPan(pan: string): Promise<PanVerifyResult> {
-    console.log(`[KYB STUB] PAN verify: ${pan} → valid`);
-    return { valid: true, status: "Active", name: "Demo Business Pvt Ltd" };
-  },
+
 
   async verifyCin(cin: string): Promise<CinVerifyResult> {
     console.log(`[KYB STUB] CIN verify: ${cin} → valid`);
