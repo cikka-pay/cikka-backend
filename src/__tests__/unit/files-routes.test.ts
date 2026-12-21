@@ -3,7 +3,16 @@
  * provider (the default when no S3 bucket is configured). No DB required.
  */
 import request from "supertest";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+
+// Hermetic storage: always the local provider, writing into a private temp dir (not a shared /tmp path
+// that another process or a read-only runner could interfere with). Runs before the app is imported.
+vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const os = require("os"), fs = require("fs"), path = require("path");
+  process.env.STORAGE_PROVIDER = "local";
+  process.env.LOCAL_UPLOADS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "cikka-files-test-"));
+});
 import app from "../../app";
 import { signSellerToken } from "../../utils/jwt";
 
@@ -27,7 +36,7 @@ describe("Files API", () => {
     expect(upload.body.url).toContain(`/api/files/${upload.body.key}`);
 
     const served = await request(app).get(`/api/files/${upload.body.key}`);
-    expect(served.status).toBe(200);
+    expect(served.status, `GET ${upload.body.key} -> ${JSON.stringify(served.body)}`).toBe(200);
     expect(served.headers["content-type"]).toBe("image/png");
     expect(served.headers["cache-control"]).toContain("immutable");
     expect(served.headers["x-content-type-options"]).toBe("nosniff");

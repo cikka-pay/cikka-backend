@@ -657,6 +657,11 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
           commissionConfig: null,
         } as any,
       ]);
+      // Settlement profile lookups: no DB in CI, so never depend on what a developer database holds.
+      vi.spyOn(prisma.sellerCommissionConfig, "findUnique").mockResolvedValue(null as any);
+      vi.spyOn(prisma.seller, "findUnique").mockResolvedValue({ id: "sel-1", businessName: "Cikka Flagship Store", isSpecialSeller: false } as any);
+      vi.spyOn(prisma.sellerOnboarding, "findUnique").mockResolvedValue(null as any);
+      vi.spyOn(prisma.sellerAgreementConfig, "findUnique").mockResolvedValue(null as any);
       vi.spyOn(prisma.product, "findFirst").mockResolvedValue({ id: "prod-default-1" } as any);
       vi.spyOn(prisma.product, "findUnique").mockResolvedValue(null);
       vi.spyOn(prisma.order, "findUnique").mockResolvedValueOnce(null as any).mockResolvedValue({ id: "ord-1" } as any); // first lookup: no existing order; later lookups: row exists (partial pipeline mocks)
@@ -680,7 +685,8 @@ describe("Reward Store Security Hardening & Vulnerability Remediation", () => {
           subtotal: 2500,
           amount: 251179, // dev-mock paid amount in paise (the server never reads subtotal)
           customer_phone: "+919876543210",
-          items: [],
+          // Real carts always carry item prices; rewards run on the product value (the Rs 11.79 fee excluded).
+          items: [{ id: "prod-default-1", name: "Cotton Tee", price: 2500, qty: 1 }],
         });
 
       expect(res.status).toBe(200);

@@ -88,6 +88,7 @@ describe("Admin API protection", () => {
 
 describe("Payment forgery guards in production", () => {
   it("does not accept mock signatures", () => {
+    process.env.RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "rzp_test_key";
     process.env.RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "test_secret";
     expect(razorpayService.verifyPaymentSignature("order_dev_1", "pay_dev_1", "mock_signature_valid")).toBe(false);
   });
