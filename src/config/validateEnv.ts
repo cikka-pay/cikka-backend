@@ -38,12 +38,15 @@ export function validateEnvironment(): void {
   requireVar("FIELD_ENCRYPTION_KEY", "encrypts sensitive stored fields (base64 of 32 random bytes)");
   requireVar("RAZORPAY_KEY_ID", "payments");
   requireVar("RAZORPAY_KEY_SECRET", "payments");
-  requireVar("RAZORPAY_WEBHOOK_SECRET", "verifies Razorpay webhooks");
   requireVar("MSG91_AUTH_KEY", "login OTP SMS");
   requireVar("MSG91_TEMPLATE_ID", "login OTP SMS");
   requireVar("CORS_ORIGIN", "allowed browser origins");
 
   if (!(process.env.SHOPIFY_API_KEY && process.env.SHOPIFY_API_SECRET && (process.env.SHOPIFY_APP_URL || process.env.API_PUBLIC_URL))) warnings.push("SHOPIFY_API_KEY / SHOPIFY_API_SECRET / SHOPIFY_APP_URL are not set (the Shopify store link is unavailable)");
+  // Not a boot blocker while Razorpay is not live: the webhook handler rejects every call without it (safe),
+  // and payment fulfilment does not depend on webhooks (verify-payment + the reconcile sweep). Must be set,
+  // and the webhook created in Razorpay, before real money flows: see FLAGS.final.local.md (F-103).
+  if (missing("RAZORPAY_WEBHOOK_SECRET")) warnings.push("RAZORPAY_WEBHOOK_SECRET is not set: Razorpay webhooks (transfer/settlement/refund events) are rejected until it is");
   if (process.env.REVIEWER_LOGIN_ENABLED === "true") warnings.push("REVIEWER_LOGIN_ENABLED is on: the store-review account can log in with a fixed OTP. Turn it off once the review is approved");
   if (!process.env.HUBBLE_APP_SECRET && !process.env.HUBBLE_SECRET) warnings.push("HUBBLE_APP_SECRET is not set (vouchers will use a staging secret)");
   if (missing("RESEND_API_KEY")) warnings.push("RESEND_API_KEY is not set (email will not be sent)");

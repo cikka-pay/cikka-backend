@@ -3,15 +3,23 @@
  * provider (the default when no S3 bucket is configured). No DB required.
  */
 import request from "supertest";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterAll } from "vitest";
 
 // Hermetic storage: always the local provider, writing into a private temp dir (not a shared /tmp path
 // that another process or a read-only runner could interfere with). Runs before the app is imported.
-vi.hoisted(() => {
+const prevEnv = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const os = require("os"), fs = require("fs"), path = require("path");
+  const prev = { provider: process.env.STORAGE_PROVIDER, dir: process.env.LOCAL_UPLOADS_DIR };
   process.env.STORAGE_PROVIDER = "local";
   process.env.LOCAL_UPLOADS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "cikka-files-test-"));
+  return prev;
+});
+
+// All test files share one process: put the environment back so other files are unaffected.
+afterAll(() => {
+  if (prevEnv.provider === undefined) delete process.env.STORAGE_PROVIDER; else process.env.STORAGE_PROVIDER = prevEnv.provider;
+  if (prevEnv.dir === undefined) delete process.env.LOCAL_UPLOADS_DIR; else process.env.LOCAL_UPLOADS_DIR = prevEnv.dir;
 });
 import app from "../../app";
 import { signSellerToken } from "../../utils/jwt";
