@@ -4,6 +4,7 @@ import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { cancelOrderBySeller } from "./orders.controller";
+import { approveExchangeRequest, declineExchangeRequest } from "./returns.controller";
 import { OrderStatus, NotificationType } from "../generated/prisma/client";
 import {
   inferIndianStateFromPincode,
@@ -126,6 +127,97 @@ export const handleWhatsappWebhook = asyncHandler(async (req: Request, res: Resp
 
   const { senderPhone, actionPayload, buttonText } = event;
   console.log(`[Meta WhatsApp Webhook Received] Sender: ${maskPhoneForLog(senderPhone)}, Payload: "${actionPayload}"`);
+
+  // =========================================================================
+  // EXCHANGE ACTIONS: ACTION_EXCHANGE_ACCEPT_<returnId> / ACTION_EXCHANGE_DECLINE_<returnId>
+  // =========================================================================
+  let exchangeAction: "ACCEPT" | "DECLINE" | null = null;
+  let exchangeReturnId = "";
+
+  if (actionPayload.startsWith("ACTION_EXCHANGE_ACCEPT_")) {
+    exchangeAction = "ACCEPT";
+    exchangeReturnId = actionPayload.replace("ACTION_EXCHANGE_ACCEPT_", "").trim();
+  } else if (actionPayload.startsWith("ACTION_EXCHANGE_DECLINE_")) {
+    exchangeAction = "DECLINE";
+    exchangeReturnId = actionPayload.replace("ACTION_EXCHANGE_DECLINE_", "").trim();
+  } else if (/accept\s*exchange/i.test(buttonText)) {
+    exchangeAction = "ACCEPT";
+    exchangeReturnId = actionPayload.trim();
+  } else if (/decline\s*exchange/i.test(buttonText)) {
+    exchangeAction = "DECLINE";
+    exchangeReturnId = actionPayload.trim();
+  }
+
+  if (exchangeAction && exchangeReturnId) {
+    const ret = await prisma.return.findFirst({
+      where: { id: exchangeReturnId, isExchange: true },
+      include: { order: { include: { seller: true } } },
+    });
+
+    if (!ret || !ret.order) {
+      res.status(200).json({ success: false, error: "Exchange request not found" });
+      return;
+    }
+
+    if (!ret.order.seller?.phone || lastTenDigits(ret.order.seller.phone) !== lastTenDigits(senderPhone)) {
+      console.warn(`[Meta WhatsApp Webhook] Sender is not the seller for exchange ${ret.id}; ignoring.`);
+      res.status(200).json({ success: false, error: "Sender is not authorised for this exchange" });
+      return;
+    }
+
+    const sellerPhone = ret.order.seller.phone;
+    const orderNumber = ret.order.orderNumber;
+
+    if (exchangeAction === "ACCEPT") {
+      const result = await approveExchangeRequest(ret.id);
+      if (!result.ok) {
+        await metaWhatsAppService.sendTextMessage(
+          sellerPhone,
+          `Exchange for Order #${orderNumber} could not be approved: ${result.error}`
+        );
+        res.status(200).json({ success: false, error: result.error });
+        return;
+      }
+      if (result.noop) {
+        await metaWhatsAppService.sendTextMessage(
+          sellerPhone,
+          `Exchange for Order #${orderNumber} was already approved.`
+        );
+        res.status(200).json({ success: true, noop: true, message: `Exchange already approved for #${orderNumber}` });
+        return;
+      }
+      await metaWhatsAppService.sendTextMessage(
+        sellerPhone,
+        `✅ Exchange Approved for Order #${orderNumber}. Reverse pickup has been scheduled and your Seller Dashboard is updated.`
+      );
+      res.status(200).json({ success: true, status: "APPROVED", message: `Exchange approved for #${orderNumber}` });
+      return;
+    }
+
+    const result = await declineExchangeRequest(ret.id);
+    if (!result.ok) {
+      await metaWhatsAppService.sendTextMessage(
+        sellerPhone,
+        `Exchange for Order #${orderNumber} could not be declined: ${result.error}`
+      );
+      res.status(200).json({ success: false, error: result.error });
+      return;
+    }
+    if (result.noop) {
+      await metaWhatsAppService.sendTextMessage(
+        sellerPhone,
+        `Exchange for Order #${orderNumber} was already declined.`
+      );
+      res.status(200).json({ success: true, noop: true, message: `Exchange already declined for #${orderNumber}` });
+      return;
+    }
+    await metaWhatsAppService.sendTextMessage(
+      sellerPhone,
+      `❌ Exchange Declined for Order #${orderNumber}. Your Seller Dashboard has been updated.`
+    );
+    res.status(200).json({ success: true, status: "REJECTED", message: `Exchange declined for #${orderNumber}` });
+    return;
+  }
 
   // Detect Action and Order Identifier
   let action: "PACK" | "CANCEL" | null = null;

@@ -229,7 +229,7 @@ import { releaseGrantPortion, parseReturnPolicy, getReturnWindowDays } from "../
 import { availableReturnQty, exchangeDeltaPaise, isOrderFullyReturned, planItemReturn } from "../../services/returnMath";
 import { buildItemFlags, computeCashRefundRupees, evaluateExchangeEligibility, evaluateReturnEligibility } from "../../services/returnEligibility.service";
 import { returnSlaAction } from "../../cron/return-seller-sla.cron";
-import { createExchange } from "../../controllers/returns.controller";
+import { approveExchangeRequest, createExchange, declineExchangeRequest } from "../../controllers/returns.controller";
 
 const DAY = 86_400_000;
 const delivered = (days: number, policy = "7_DAY_RETURN", extra: any = {}) => ({
@@ -549,21 +549,32 @@ describe("exchange: cap of 2 is reachable and enforced (controller, real logic)"
     m.state.product = product(500); // equal-value swap of item A: no payment, no refund
   });
 
-  it("two exchanges succeed with the order staying DELIVERED, the third is refused", async () => {
+  it("two exchanges succeed with the order staying DELIVERED, the third is refused, and seller approve/decline updates state", async () => {
     const body = { orderId: "o1", productId: "pA", newProductId: "pNew", reason: "size" };
     const a = await call(body);
     expect(a.statusCode).toBe(201);
     expect(order().status).toBe("DELIVERED");
     expect(order().exchangeCount).toBe(1);
+    expect(a.body.data.status).toBe("REQUESTED");
+    const appA = await approveExchangeRequest(a.body.data.id);
+    expect(appA.ok).toBe(true);
+    expect(appA.data.status).toBe("APPROVED");
+
     const b = await call(body);
     expect(b.statusCode).toBe(201);
     expect(order().exchangeCount).toBe(2);
     expect(b.body.exchangesLeft).toBe(0);
-    const c = await call(body);
+    const c = await call({ ...body, productId: "pB" });
     expect(c.statusCode).toBe(409);
     expect(c.body.code).toBe("EXCHANGE_LIMIT_REACHED");
     expect(order().exchangeCount).toBe(2);
-    expect(m.state.returns.filter((r: any) => r.isExchange && r.status === "APPROVED")).toHaveLength(2);
+
+    // Seller declines the second pending exchange -> releases slot and sets REJECTED
+    const decB = await declineExchangeRequest(b.body.data.id);
+    expect(decB.ok).toBe(true);
+    expect(decB.data.status).toBe("REJECTED");
+    expect(order().exchangeCount).toBe(1);
+    expect(m.state.returns.filter((r: any) => r.isExchange && r.status === "APPROVED")).toHaveLength(1);
   });
 
   it("an upgrade asks for payment of the ITEM price difference before anything is recorded", async () => {
@@ -576,16 +587,22 @@ describe("exchange: cap of 2 is reachable and enforced (controller, real logic)"
     expect(m.state.returns).toHaveLength(0);
   });
 
-  it("a failed downgrade refund releases the slot and records nothing as done; the retry refunds exactly the item difference once", async () => {
+  it("a failed downgrade refund on approval keeps status REQUESTED; the retry refunds exactly the item difference once and approves", async () => {
     m.state.product = product(400);
     m.state.failNextRefund = true;
     const r = await call({ orderId: "o1", productId: "pA", newProductId: "pNew" });
-    expect(r.statusCode).toBe(502);
-    expect(r.body.code).toBe("EXCHANGE_REFUND_FAILED");
-    expect(order().exchangeCount).toBe(0);
+    expect(r.statusCode).toBe(201);
+    expect(r.body.data.status).toBe("REQUESTED");
+    expect(order().exchangeCount).toBe(1);
+
+    const failApprove = await approveExchangeRequest(r.body.data.id);
+    expect(failApprove.ok).toBe(false);
+    expect(failApprove.code).toBe("EXCHANGE_REFUND_FAILED");
     expect(m.state.returns.filter((x: any) => x.status === "APPROVED")).toHaveLength(0);
-    const ok = await call({ orderId: "o1", productId: "pA", newProductId: "pNew" });
-    expect(ok.statusCode).toBe(201);
+
+    const ok = await approveExchangeRequest(r.body.data.id);
+    expect(ok.ok).toBe(true);
+    expect(ok.data.status).toBe("APPROVED");
     expect(m.state.razorpayRefunds).toHaveLength(1);
     expect(m.state.razorpayRefunds[0].paise).toBe(10000);
     expect(order().exchangeCount).toBe(1);

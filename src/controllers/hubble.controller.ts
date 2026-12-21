@@ -655,25 +655,33 @@ export class HubbleController {
               const vRef = v.id ? `${orderReference}_${v.id}` : `${orderReference}_${i}`;
 
               // Real expiry comes from the Hubble API response. A locally generated (mock/catalog) voucher has no real expiry, so it is never stamped.
-              const createdVoucher = await prisma.userVoucher.create({
-                data: {
-                  userId: authUserId,
-                  orderReference: vRef,
-                  productId,
-                  brandTitle,
-                  brandCategory,
-                  brandLogo,
-                  cardNumber: v.cardNumber || `VCHR-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
-                  cardPin: v.cardPin || null,
-                  denomination: Number(v.amount) || denomNum,
-                  pointsBurned: RewardsCalcService.calculateCouponPointsRequired(Number(v.amount) || denomNum),
-                  validTill: orderResult.source === 'hubble_api' ? parseHubbleValidTill(v.validTill) : null,
-                  cardType: v.cardType || brand?.cardType || "CARD_AND_PIN_NO_SECURED",
-                  status: "ACTIVE",
-                },
-              });
-
-              await notifyVoucherRedeemed({ userId: authUserId, voucherId: createdVoucher.id, value: Number(v.amount) || denomNum, brand: brandTitle });
+              try {
+                const existing = await prisma.userVoucher.findFirst({ where: { userId: authUserId, orderReference: vRef }, select: { id: true } });
+                const createdVoucher = existing ?? await prisma.userVoucher.create({
+                  data: {
+                    userId: authUserId,
+                    orderReference: vRef,
+                    productId,
+                    brandTitle,
+                    brandCategory,
+                    brandLogo,
+                    cardNumber: v.cardNumber || `VCHR-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+                    cardPin: v.cardPin || null,
+                    denomination: Number(v.amount) || denomNum,
+                    pointsBurned: RewardsCalcService.calculateCouponPointsRequired(Number(v.amount) || denomNum),
+                    validTill: orderResult.source === 'hubble_api' ? parseHubbleValidTill(v.validTill) : null,
+                    cardType: v.cardType || brand?.cardType || "CARD_AND_PIN_NO_SECURED",
+                    status: "ACTIVE",
+                  },
+                });
+                if (!existing) {
+                  await notifyVoucherRedeemed({ userId: authUserId, voucherId: createdVoucher.id, value: Number(v.amount) || denomNum, brand: brandTitle })
+                    .catch((e: any) => console.warn('[HubbleController] voucher notification failed:', e?.message));
+                }
+              } catch (oneErr: any) {
+                // The user was already charged; never lose the card silently.
+                console.error(`[HubbleController][ALERT] voucher NOT saved to My Coupons ref=${vRef} user=${authUserId} brand=${brandTitle} cardNumber=${v.cardNumber ? '***' + String(v.cardNumber).slice(-4) : 'n/a'}: ${oneErr?.message}`);
+              }
             }
           } catch (persistErr: any) {
             console.warn("[HubbleController] Failed to persist vouchers to UserVoucher:", persistErr.message);
