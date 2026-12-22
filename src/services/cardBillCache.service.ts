@@ -1,7 +1,11 @@
 /**
- * cardBillCache.service.ts — per-card Setu bill cache, fetch ladder, minus-on-payment logic, streak / Primary Card.
+ * cardBillCache.service.ts — per-card Setu bill cache, once-per-cycle auto-fetch, minus-on-payment logic, streak / Primary Card.
  *
- * Fetch is only ever user / card-add initiated (reason ADD_CARD | MANUAL). BACKGROUND is always refused.
+ * BBPS / NPCI return exactly one full bill cycle, never a mid-cycle bill. So there is NO manual fetch:
+ *  - ADD_CARD fetches the current bill once (a re-add is served from the cache).
+ *  - AUTO (daily cron, only with the user's consent) fetches again when the next bill is expected
+ *    (about one month after the last bill date) and retries daily, at most AUTO_MAX_MISSES times.
+ * The last bill stays visible until a new one arrives. BACKGROUND/app-open fetches are always refused.
  * Pure helpers are exported for unit tests; the DB-facing functions are thin wrappers around them.
  */
 import { prisma } from "../config/prisma";
@@ -9,16 +13,17 @@ import { Prisma } from "../generated/prisma/client";
 import { fetchCardBillService, type FetchCardBillResult } from "./billpaySession.service";
 import type { FetchCardBillBody } from "../validations/billpay.validation";
 
-export type FetchReason = "ADD_CARD" | "MANUAL" | "BACKGROUND";
-export type EligibilityReason = "OK" | "LOCKED_30_MIN" | "COOLDOWN" | "LADDER_EXHAUSTED" | "DEAD_CARD" | null;
+export type FetchReason = "ADD_CARD" | "AUTO" | "BACKGROUND";
+export type EligibilityReason = "OK" | "CYCLE_LOCKED" | "NOT_DUE_YET" | "NO_CONSENT" | "RETRY_LIMIT" | "DEAD_CARD" | null;
 
 export interface Eligibility {
   canFetch: boolean;
   reason: EligibilityReason;
+  /** When the next bill is expected (the next automatic fetch), or null. */
   nextFetchAt: string | null;
   lockedUntil: string | null;
+  /** Consecutive automatic fetches that found no new bill. */
   fetchCount: number;
-  /** Next fetch number on the ladder (fetchCount + 1), capped at 5. */
   step: number;
 }
 
@@ -34,12 +39,10 @@ export interface CardBill {
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────────────
-export const LOCK_SECONDS = 1800;
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
-/** Cooldown after the Nth fetch since last payment (index = N-1). After fetch #5 the ladder is exhausted. */
-export const LADDER_COOLDOWN_MS = [24 * HOUR, 72 * HOUR, 5 * DAY, 10 * DAY] as const;
-export const LADDER_MAX_FETCHES = 5;
+/** Daily retries after the expected bill date when the issuer has not published the new bill yet. */
+export const AUTO_MAX_MISSES = 5;
 export const DEAD_CARD_DAYS = 62;
 
 /**
@@ -83,18 +86,12 @@ export interface CacheLike {
   fetchCount: number;
   nextFetchAt: Date | null;
   lastPaidAt: Date | null;
+  autoFetchConsent?: boolean;
   createdAt?: Date;
 }
 
 export function cardKeyOf(billerId: string, last4: string): string {
   return `${billerId}:${last4.replace(/\D/g, "").slice(-4)}`;
-}
-
-/** Cooldown (ms) before the next manual fetch after `fetchCount` fetches; null = ladder exhausted. */
-export function ladderCooldownMs(fetchCount: number): number | null {
-  if (fetchCount < 1) return 0;
-  if (fetchCount >= LADDER_MAX_FETCHES) return null;
-  return LADDER_COOLDOWN_MS[fetchCount - 1];
 }
 
 /** No successful card-bill payment in ~two bill cycles (62d since lastPaidAt, else since creation). */
@@ -109,27 +106,47 @@ export function dueDaysLeft(dueDate: Date | null, now: Date): number | null {
   return Math.ceil((dueDate.getTime() - now.getTime()) / DAY);
 }
 
-export function evaluateEligibility(c: CacheLike | null, now: Date, reason: FetchReason = "MANUAL"): Eligibility {
-  const fetchCount = c?.fetchCount ?? 0;
-  const base = { fetchCount, step: Math.min(fetchCount + 1, LADDER_MAX_FETCHES) };
+function addMonthsUtc(d: Date, n: number): Date {
+  const r = new Date(d.getTime());
+  const day = r.getUTCDate();
+  r.setUTCDate(1);
+  r.setUTCMonth(r.getUTCMonth() + n);
+  const last = new Date(Date.UTC(r.getUTCFullYear(), r.getUTCMonth() + 1, 0)).getUTCDate();
+  r.setUTCDate(Math.min(day, last));
+  return r;
+}
+
+/**
+ * When the NEXT bill should be published: one calendar month after this bill's date. Without a bill date, a
+ * ~20-day cycle is assumed (bill date = due date - 20 days). Never earlier than tomorrow.
+ */
+export function expectedNextBillAt(c: { billDate: Date | null; dueDate: Date | null }, now: Date): Date | null {
+  const ref = c.billDate ?? (c.dueDate ? new Date(c.dueDate.getTime() - 20 * DAY) : null);
+  if (!ref) return null;
+  const next = addMonthsUtc(ref, 1);
+  const floor = new Date(now.getTime() + DAY);
+  return next.getTime() < floor.getTime() ? floor : next;
+}
+
+export function evaluateEligibility(c: CacheLike | null, now: Date, reason: FetchReason = "ADD_CARD"): Eligibility {
+  const misses = c?.fetchCount ?? 0;
+  const base = { fetchCount: misses, step: Math.min(misses + 1, AUTO_MAX_MISSES) };
   const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
-  if (!c) return { canFetch: true, reason: "OK", nextFetchAt: null, lockedUntil: null, ...base };
-  if (reason === "BACKGROUND" && isDeadCard(c, now)) {
-    return { canFetch: false, reason: "DEAD_CARD", nextFetchAt: null, lockedUntil: null, ...base };
+  const no = (r: EligibilityReason): Eligibility => ({ canFetch: false, reason: r, nextFetchAt: iso(c?.nextFetchAt), lockedUntil: null, ...base });
+  const yes = (): Eligibility => ({ canFetch: true, reason: "OK", nextFetchAt: iso(c?.nextFetchAt), lockedUntil: null, ...base });
+  if (reason === "BACKGROUND") return no("CYCLE_LOCKED");
+  if (!c) return reason === "ADD_CARD" ? yes() : no("NOT_DUE_YET");
+  if (reason === "ADD_CARD") {
+    // A bill already exists for this card: the cycle's bill is final, so a re-add never calls Setu again.
+    if (c.lastFetchedAt) return no("CYCLE_LOCKED");
+    return misses >= 3 ? no("RETRY_LIMIT") : yes(); // earlier first attempt failed
   }
-  if (c.lastFetchedAt) {
-    const lockedUntil = new Date(c.lastFetchedAt.getTime() + LOCK_SECONDS * 1000);
-    if (lockedUntil > now) {
-      return { canFetch: false, reason: "LOCKED_30_MIN", nextFetchAt: iso(c.nextFetchAt), lockedUntil: lockedUntil.toISOString(), ...base };
-    }
-  }
-  if (ladderCooldownMs(fetchCount) === null) {
-    return { canFetch: false, reason: "LADDER_EXHAUSTED", nextFetchAt: null, lockedUntil: null, ...base };
-  }
-  if (c.nextFetchAt && c.nextFetchAt > now) {
-    return { canFetch: false, reason: "COOLDOWN", nextFetchAt: iso(c.nextFetchAt), lockedUntil: null, ...base };
-  }
-  return { canFetch: true, reason: "OK", nextFetchAt: null, lockedUntil: null, ...base };
+  // AUTO
+  if (!c.autoFetchConsent) return no("NO_CONSENT");
+  if (isDeadCard(c, now)) return no("DEAD_CARD");
+  if (misses >= AUTO_MAX_MISSES) return no("RETRY_LIMIT");
+  if (!c.nextFetchAt || c.nextFetchAt > now) return no("NOT_DUE_YET");
+  return yes();
 }
 
 /** Minus logic: bill / min-due reduce by the paid amount, never below 0. */
@@ -210,9 +227,13 @@ function parseMoney(v?: string | null): number {
 }
 
 // ── Fetch orchestration ───────────────────────────────────────────────────────────────
-export type PolicyOutcome =
-  | { http: 200; result: FetchCardBillResult & Record<string, unknown>; bill: CardBill | null; cached: boolean; eligibility: Eligibility }
-  | { http: 429; code: "FETCH_COOLDOWN" | "LADDER_EXHAUSTED"; nextFetchAt: string | null; bill: CardBill | null; eligibility: Eligibility };
+export type PolicyOutcome = {
+  http: 200;
+  result: FetchCardBillResult & Record<string, unknown>;
+  bill: CardBill | null;
+  cached: boolean;
+  eligibility: Eligibility;
+};
 
 function legacyFromCache(c: CacheLike): FetchCardBillResult {
   const amount = num(c.billAmount);
@@ -232,16 +253,18 @@ const logFetch = (userId: string, cardKey: string, reason: string, outcome: stri
     console.error(`[BBPS Fetch] log write failed: ${e?.message}`)
   );
 
+const SETUP_FAILURES = ["LINK_CREATION_FAILED", "SETU_PAGE_UNAVAILABLE", "NO_SECRET", "INTERNAL_ERROR", "FETCH_INIT_FAILED"];
+
 export async function fetchCardBillWithPolicy(
   userId: string,
-  body: FetchCardBillBody & { cardKey?: string; cardId?: string },
+  body: FetchCardBillBody & { cardKey?: string; cardId?: string; autoFetchConsent?: boolean },
   reason: Exclude<FetchReason, "BACKGROUND">,
   deps: { setuFetch?: typeof fetchCardBillService; now?: () => Date } = {}
 ): Promise<PolicyOutcome> {
   const setuFetch = deps.setuFetch ?? fetchCardBillService;
   const now = (deps.now ?? (() => new Date()))();
   const last4 = body.last4.replace(/\D/g, "").slice(-4);
-  // Always derived server-side: a client-chosen key would give every attempt a fresh cooldown row.
+  // Always derived server-side: a client-chosen key would give every attempt a fresh row.
   const cardKey = cardKeyOf(body.billerId, last4);
   const where = { userId_cardKey: { userId, cardKey } };
 
@@ -249,29 +272,22 @@ export async function fetchCardBillWithPolicy(
   const elig = evaluateEligibility(existing, now, reason);
   const bill = existing ? toCardBill(existing) : null;
 
-  if (!elig.canFetch) {
-    if (elig.reason === "LOCKED_30_MIN" && existing) {
-      await logFetch(userId, cardKey, reason, "CACHE_HIT");
-      return { http: 200, result: legacyFromCache(existing) as any, bill, cached: true, eligibility: elig };
-    }
-    await logFetch(userId, cardKey, reason, "REFUSED");
-    return {
-      http: 429,
-      code: elig.reason === "LADDER_EXHAUSTED" ? "LADDER_EXHAUSTED" : "FETCH_COOLDOWN",
-      nextFetchAt: elig.nextFetchAt,
-      bill,
-      eligibility: elig,
-    };
+  // Consent can be given (or withdrawn) with the add-card request.
+  if (existing && typeof body.autoFetchConsent === "boolean" && existing.autoFetchConsent !== body.autoFetchConsent) {
+    await prisma.cardBillCache.update({ where, data: { autoFetchConsent: body.autoFetchConsent } });
   }
 
-  // Claim the fetch atomically (one allowed fetch = one Setu session, even under concurrent taps).
-  const nextCount = (existing?.fetchCount ?? 0) + 1;
-  const cooldown = ladderCooldownMs(nextCount);
-  const nextFetchAt = cooldown === null ? null : new Date(now.getTime() + cooldown);
+  if (!elig.canFetch) {
+    await logFetch(userId, cardKey, reason, existing ? "CACHE_HIT" : "REFUSED");
+    if (existing) return { http: 200, result: legacyFromCache(existing) as any, bill, cached: true, eligibility: elig };
+    return { http: 200, result: { status: "FAILED", code: "NOT_ALLOWED" } as any, bill: null, cached: false, eligibility: elig };
+  }
+
+  // Claim the fetch atomically (one allowed fetch = one Setu session, even under concurrent calls).
   if (!existing) {
     try {
       await prisma.cardBillCache.create({
-        data: { userId, cardKey, cardId: body.cardId ?? null, billerId: body.billerId, last4, fetchCount: 1, nextFetchAt },
+        data: { userId, cardKey, cardId: body.cardId ?? null, billerId: body.billerId, last4, fetchCount: 0, autoFetchConsent: body.autoFetchConsent === true },
       });
     } catch (e: any) {
       if (e?.code !== "P2002") throw e;
@@ -279,8 +295,10 @@ export async function fetchCardBillWithPolicy(
     }
   } else {
     const claimed = await prisma.cardBillCache.updateMany({
-      where: { id: existing.id, fetchCount: existing.fetchCount, nextFetchAt: existing.nextFetchAt },
-      data: { fetchCount: nextCount, nextFetchAt, ...(body.cardId ? { cardId: body.cardId } : {}) },
+      where: { id: existing.id, fetchCount: existing.fetchCount, nextFetchAt: existing.nextFetchAt, lastFetchedAt: existing.lastFetchedAt },
+      data: reason === "AUTO"
+        ? { nextFetchAt: new Date(now.getTime() + DAY) } // tomorrow is the retry if nothing new shows up
+        : { fetchCount: existing.fetchCount + 1, ...(body.cardId ? { cardId: body.cardId } : {}) },
     });
     if (claimed.count === 0) return fetchCardBillWithPolicy(userId, body, reason, deps);
   }
@@ -288,9 +306,8 @@ export async function fetchCardBillWithPolicy(
   const result = (await setuFetch(userId, body)) as FetchCardBillResult & Record<string, unknown>;
   console.log(`[BillPay] card bill fetch reason=${reason} biller=${body.billerId} status=${result.status}${result.code ? ` code=${result.code}` : ""}`);
 
-  // Our own proxy / Setu setup failed before the issuer was ever asked (not configured, page blocked, no
-  // session secret): the user did nothing wrong, so give the attempt back.
-  if (result.status === "FAILED" && ["LINK_CREATION_FAILED", "SETU_PAGE_UNAVAILABLE", "NO_SECRET", "INTERNAL_ERROR", "FETCH_INIT_FAILED"].includes(String(result.code))) {
+  // Our own setup failed before the issuer was asked: the user did nothing wrong, give the attempt back.
+  if (result.status === "FAILED" && SETUP_FAILURES.includes(String(result.code))) {
     await prisma.cardBillCache.updateMany({
       where: { userId, cardKey },
       data: { fetchCount: existing?.fetchCount ?? 0, nextFetchAt: existing?.nextFetchAt ?? null },
@@ -304,25 +321,81 @@ export async function fetchCardBillWithPolicy(
   await logFetch(userId, cardKey, reason, "SETU_CALL");
 
   const noBill = result.status === "NO_BILL_DUE" || (result.status === "FAILED" && /NO.?BILL|NO.?DUE|BILL.?NOT.?FOUND/i.test(String(result.code ?? "")));
+  let isNewBill = false;
   if (result.status === "SUCCESS" || noBill) {
     const amt = noBill ? 0 : parseMoney(result.billAmount);
+    const newBillDate = noBill ? null : parseDate(result.billDate);
+    const newDue = noBill ? null : parseDate(result.dueDate);
+    const newNumber = noBill ? null : result.billNumber ?? null;
+    const sameBill =
+      !!existing?.lastFetchedAt &&
+      ((newNumber && newNumber === existing.billNumber) ||
+        (!newNumber && !!newDue && !!existing.dueDate && newDue.getTime() === existing.dueDate.getTime()));
+    isNewBill = !sameBill && !noBill && amt > 0;
+    if (reason === "AUTO" && !isNewBill) {
+      // The issuer has not published the next bill yet: keep showing the last cycle, try again tomorrow.
+      const misses = (existing?.fetchCount ?? 0) + 1;
+      await prisma.cardBillCache.update({
+        where,
+        data: { fetchCount: misses, nextFetchAt: misses >= AUTO_MAX_MISSES ? null : new Date(now.getTime() + DAY) },
+      });
+    } else {
+      await prisma.cardBillCache.update({
+        where,
+        data: {
+          billAmount: amt,
+          minDue: noBill ? 0 : parseMoney(result.minDue),
+          dueDate: newDue,
+          billDate: newBillDate,
+          billNumber: newNumber,
+          customerName: result.customerName ?? existing?.customerName ?? null,
+          lastFetchedAt: now,
+          fetchCount: 0,
+          nextFetchAt: expectedNextBillAt({ billDate: newBillDate, dueDate: newDue }, now),
+        },
+      });
+    }
+    if (isNewBill || reason === "ADD_CARD") {
+      // Fresh bill: (re)schedule due-date reminders / Golden Hour (best effort, never blocks the fetch).
+      void import("./notificationTriggers.service").then(async (m) => {
+        await m.scheduleBillNotifications(userId, now);
+        if (reason === "AUTO" && isNewBill) await m.notifyBillFetched({ userId, cardKey });
+      }).catch(() => {});
+    }
+  } else if (reason === "AUTO") {
+    const misses = (existing?.fetchCount ?? 0) + 1;
     await prisma.cardBillCache.update({
       where,
-      data: {
-        billAmount: amt,
-        minDue: noBill ? 0 : parseMoney(result.minDue),
-        dueDate: noBill ? null : parseDate(result.dueDate),
-        billDate: noBill ? null : parseDate(result.billDate),
-        billNumber: noBill ? null : result.billNumber ?? null,
-        customerName: result.customerName ?? existing?.customerName ?? null,
-        lastFetchedAt: now,
-      },
+      data: { fetchCount: misses, nextFetchAt: misses >= AUTO_MAX_MISSES ? null : new Date(now.getTime() + DAY) },
     });
-    // Fresh bill: (re)schedule due-date reminders / Golden Hour (best effort, never blocks the fetch).
-    void import("./notificationTriggers.service").then((m) => m.scheduleBillNotifications(userId, now)).catch(() => {});
   }
   const after = await prisma.cardBillCache.findUnique({ where });
   return { http: 200, result, bill: after ? toCardBill(after) : null, cached: false, eligibility: evaluateEligibility(after, now, reason) };
+}
+
+/** Daily cron: fetch the new bill for every consenting card whose next bill is expected. Sequential, capped. */
+export async function runAutoBillFetch(now = new Date(), limit = 200): Promise<{ due: number; fetched: number }> {
+  const rows = await prisma.cardBillCache.findMany({
+    where: { autoFetchConsent: true, nextFetchAt: { lte: now }, fetchCount: { lt: AUTO_MAX_MISSES } },
+    orderBy: { nextFetchAt: "asc" },
+    take: limit,
+  });
+  let fetched = 0;
+  for (const r of rows) {
+    try {
+      const user = await prisma.user.findUnique({ where: { id: r.userId }, select: { phone: true } });
+      const out = await fetchCardBillWithPolicy(
+        r.userId,
+        { billerId: r.billerId, last4: r.last4, mobileNumber: user?.phone ? String(user.phone).replace(/\D/g, "").slice(-10) : undefined } as any,
+        "AUTO",
+        { now: () => now }
+      );
+      if (!out.cached) fetched++;
+    } catch (e: any) {
+      console.error(`[Auto Bill Fetch] ${r.cardKey} failed: ${e?.message}`);
+    }
+  }
+  return { due: rows.length, fetched };
 }
 
 // ── Card list / primary ───────────────────────────────────────────────────────────────
@@ -430,7 +503,8 @@ export async function listCardBills(userId: string, now = new Date()) {
       cardKey: c.cardKey,
       ...(c.cardId ? { cardId: c.cardId } : {}),
       bill: toCardBill(c),
-      eligibility: evaluateEligibility(c, now, "MANUAL"),
+      eligibility: evaluateEligibility(c, now, "ADD_CARD"),
+      autoFetchConsent: c.autoFetchConsent,
       isPrimary: c.cardKey === primary,
       streakCount: c.streakCount,
       dueDaysLeft: dueDaysLeft(c.dueDate, now),
@@ -467,8 +541,8 @@ export async function findCacheRowForPayment(userId: string, billerId: string | 
 }
 
 /**
- * SUCCESS card-bill payment of Rs P: cache.billAmount/minDue -= P (floor 0), lastPaidAt = now, fetchCount = 0
- * (ladder reset), streak updated. Idempotent per transaction id (lastPaidTxnId). No Setu call.
+ * SUCCESS card-bill payment of Rs P: cache.billAmount/minDue -= P (floor 0), lastPaidAt = now
+ * (the cycle schedule is kept), streak updated. Idempotent per transaction id (lastPaidTxnId). No Setu call.
  */
 export async function applyCardPaymentToCache(p: {
   userId: string; txnId: string; billerId?: string | null; category?: string | null;
@@ -488,7 +562,7 @@ export async function applyCardPaymentToCache(p: {
       where: { id: fresh.id },
       data: {
         billAmount: m.billAmount, minDue: m.minDue, lastPaidAt: at, lastPaidTxnId: p.txnId,
-        fetchCount: 0, nextFetchAt: null, streakCount: s.streakCount, lastStreakMonth: s.month,
+        streakCount: s.streakCount, lastStreakMonth: s.month,
       },
     });
     return { applied: true, cardKey: fresh.cardKey, remaining: m.billAmount };
@@ -531,4 +605,20 @@ export async function computeBbpsRatio(now = new Date(), windowDays = 30) {
   ]);
   const { ratio, alert } = computeRatio(fetches, payments);
   return { fetches, payments, ratio, alert, window: { days: windowDays, since: since.toISOString(), until: now.toISOString() } };
+}
+
+/** User turns automatic once-per-cycle bill fetching on/off for a card. Turning it on schedules the next fetch. */
+export async function setAutoFetchConsent(userId: string, cardKey: string, enabled: boolean, now = new Date()): Promise<boolean> {
+  const row = await prisma.cardBillCache.findUnique({ where: { userId_cardKey: { userId, cardKey } } });
+  if (!row) return false;
+  const needsSchedule = enabled && !row.nextFetchAt && row.fetchCount < AUTO_MAX_MISSES;
+  await prisma.cardBillCache.update({
+    where: { id: row.id },
+    data: {
+      autoFetchConsent: enabled,
+      ...(needsSchedule ? { nextFetchAt: expectedNextBillAt({ billDate: row.billDate, dueDate: row.dueDate }, now) } : {}),
+      ...(enabled ? { fetchCount: 0 } : {}),
+    },
+  });
+  return true;
 }

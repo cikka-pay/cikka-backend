@@ -77,11 +77,11 @@ describe("derivePayCard", () => {
 });
 
 describe("ADD_CARD vs re-add", () => {
-  it("an existing cache row (remove + re-add) is subject to lock / ladder just like MANUAL", () => {
+  it("an existing cache row (remove + re-add) is served from the cached cycle bill (no new fetch)", () => {
     const row: any = { billAmount: 1, minDue: 0, dueDate: null, billDate: null, billNumber: null, customerName: null,
       lastFetchedAt: new Date(now.getTime() - 3600_000), fetchCount: 1, nextFetchAt: new Date(now.getTime() + 23 * 3600_000), lastPaidAt: null };
     expect(evaluateEligibility(row, now, "ADD_CARD").canFetch).toBe(false);
-    expect(evaluateEligibility(row, now, "ADD_CARD").reason).toBe(evaluateEligibility(row, now, "MANUAL").reason);
+    expect(evaluateEligibility(row, now, "ADD_CARD").reason).toBe("CYCLE_LOCKED");
     expect(evaluateEligibility(null, now, "ADD_CARD")).toMatchObject({ canFetch: true, step: 1 });
   });
 });

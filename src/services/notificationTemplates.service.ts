@@ -127,6 +127,8 @@ export const TEMPLATE_CATALOG: CatalogEntry[] = [
   },
   // ── Rewards ──────────────────────────────────────────────
   // ── Engine notifications (notificationEngine.notify) — variables come from the event's `data` ──
+  E("BILL_FETCHED", "New bill ready", "bills", "A new card bill cycle was fetched automatically (with the user's consent).", "Your new bill is ready",
+    "Your {{bank}} bill of ₹{{amount}} is ready, due {{dueDay}}. Pay it on Cikka Pay and earn rewards.", [v("bank", "HDFC Bank"), v("amount", "12,450"), v("dueDay", "24 Dec")]),
   E("BILL_DUE_T10", "Bill generated (10 days left)", "bills", "Reminder 10 days before the card bill is due.", "Bill generated",
     "Your {{bank}} bill of ₹{{amount}} is generated. Due in 10 days ({{dueDay}})—plan your payment early on Cikka Pay.", [v("bank", "HDFC Bank"), v("amount", "12,450"), v("dueDay", "24 Dec")]),
   E("BILL_DUE_T7", "Bill due in 7 days", "bills", "Reminder 7 days before due date.", "7 days left",

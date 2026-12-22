@@ -12,7 +12,7 @@ vi.mock("../../config/prisma", () => ({ prisma: db.prisma }));
 vi.mock("../../services/billpaySession.service", () => ({ fetchCardBillService: vi.fn() }));
 
 import {
-  ladderCooldownMs, evaluateEligibility, minusPayment, isDeadCard, computeRewardMultiplier, streakMultiplier,
+  expectedNextBillAt, evaluateEligibility, minusPayment, isDeadCard, computeRewardMultiplier, streakMultiplier,
   projectedStreak, computeRatio, fetchCardBillWithPolicy, applyCardPaymentToCache, isZeroFetchCategory,
 } from "../../services/cardBillCache.service";
 import { decideBbpsReward } from "../../services/billpayRewards.service";
@@ -28,68 +28,89 @@ const body = { billerId: "AXIS", last4: "1234" };
 
 beforeEach(() => { Object.values(db.cache).forEach((f) => f.mockReset()); db.log.create.mockClear(); });
 
-describe("ladder", () => {
-  it("cooldown table", () => {
-    expect([1, 2, 3, 4].map(ladderCooldownMs)).toEqual([24 * H, 72 * H, 5 * D, 10 * D]);
-    expect(ladderCooldownMs(5)).toBeNull();
-    expect(ladderCooldownMs(9)).toBeNull();
+describe("cycle policy (no manual fetch)", () => {
+  const billed = (o: any = {}) => row({ lastFetchedAt: new Date(now.getTime() - 5 * D), billDate: new Date("2026-12-07"), dueDate: new Date("2026-12-27"), ...o });
+  it("next bill is expected one month after the bill date, never earlier than tomorrow", () => {
+    expect(expectedNextBillAt({ billDate: new Date("2026-12-07"), dueDate: null }, now)?.toISOString().slice(0, 10)).toBe("2027-01-07");
+    expect(expectedNextBillAt({ billDate: null, dueDate: new Date("2026-12-27") }, now)?.toISOString().slice(0, 10)).toBe("2027-01-07");
+    expect(expectedNextBillAt({ billDate: new Date("2026-01-31"), dueDate: null }, now)!.getTime()).toBe(now.getTime() + D);
+    expect(expectedNextBillAt({ billDate: null, dueDate: null }, now)).toBeNull();
   });
-  it("exhausted / cooldown / ok", () => {
-    const old = new Date(now.getTime() - 40 * D);
-    expect(evaluateEligibility(row({ fetchCount: 5, lastFetchedAt: old }), now).reason).toBe("LADDER_EXHAUSTED");
-    const cd = evaluateEligibility(row({ fetchCount: 1, lastFetchedAt: new Date(now.getTime() - 2 * H), nextFetchAt: new Date(now.getTime() + 22 * H) }), now);
-    expect(cd).toMatchObject({ canFetch: false, reason: "COOLDOWN", step: 2 });
-    expect(evaluateEligibility(row({ fetchCount: 1, lastFetchedAt: old, nextFetchAt: new Date(now.getTime() - 1) }), now).canFetch).toBe(true);
-    expect(evaluateEligibility(null, now)).toMatchObject({ canFetch: true, step: 1 });
+  it("ADD_CARD fetches only when no bill exists yet; a re-add is served from cache", () => {
+    expect(evaluateEligibility(null, now, "ADD_CARD").canFetch).toBe(true);
+    expect(evaluateEligibility(billed(), now, "ADD_CARD")).toMatchObject({ canFetch: false, reason: "CYCLE_LOCKED" });
+    expect(evaluateEligibility(row({ fetchCount: 3 }), now, "ADD_CARD").reason).toBe("RETRY_LIMIT");
   });
-  it("dead card guard only affects BACKGROUND", () => {
-    const dead = row({ createdAt: new Date(now.getTime() - 70 * D) });
+  it("AUTO needs consent and the expected bill date", () => {
+    const next = new Date(now.getTime() - 1);
+    expect(evaluateEligibility(billed({ nextFetchAt: next }), now, "AUTO").reason).toBe("NO_CONSENT");
+    expect(evaluateEligibility(billed({ autoFetchConsent: true, nextFetchAt: new Date(now.getTime() + D) }), now, "AUTO").reason).toBe("NOT_DUE_YET");
+    expect(evaluateEligibility(billed({ autoFetchConsent: true, nextFetchAt: next }), now, "AUTO").canFetch).toBe(true);
+    expect(evaluateEligibility(billed({ autoFetchConsent: true, nextFetchAt: next, fetchCount: 5 }), now, "AUTO").reason).toBe("RETRY_LIMIT");
+  });
+  it("dead card guard and BACKGROUND refusal", () => {
+    const dead = billed({ autoFetchConsent: true, nextFetchAt: new Date(now.getTime() - 1), createdAt: new Date(now.getTime() - 70 * D) });
     expect(isDeadCard(dead, now)).toBe(true);
     expect(isDeadCard(row({ lastPaidAt: new Date(now.getTime() - 10 * D), createdAt: new Date("2020-01-01") }), now)).toBe(false);
-    expect(evaluateEligibility(dead, now, "BACKGROUND").reason).toBe("DEAD_CARD");
-    expect(evaluateEligibility(dead, now, "MANUAL").canFetch).toBe(true);
+    expect(evaluateEligibility(dead, now, "AUTO").reason).toBe("DEAD_CARD");
+    expect(evaluateEligibility(null, now, "BACKGROUND").canFetch).toBe(false);
   });
 });
 
 describe("fetchCardBillWithPolicy", () => {
-  it("30 min lock returns cache with no Setu call and no count", async () => {
-    db.cache.findUnique.mockResolvedValue(row({ fetchCount: 1, lastFetchedAt: new Date(now.getTime() - 10 * 60_000), nextFetchAt: new Date(now.getTime() + 23 * H) }));
+  it("a re-add returns the cached cycle bill with no Setu call", async () => {
+    db.cache.findUnique.mockResolvedValue(row({ lastFetchedAt: new Date(now.getTime() - 10 * 60_000) }));
     const setu = vi.fn();
-    const r: any = await fetchCardBillWithPolicy("u", body, "MANUAL", { setuFetch: setu, now: () => now });
+    const r: any = await fetchCardBillWithPolicy("u", body, "ADD_CARD", { setuFetch: setu, now: () => now });
     expect(setu).not.toHaveBeenCalled();
     expect(db.cache.updateMany).not.toHaveBeenCalled();
     expect(r).toMatchObject({ http: 200, cached: true });
     expect(r.bill.billAmount).toBe(5000);
     expect(db.log.create.mock.calls[0][0].data.outcome).toBe("CACHE_HIT");
   });
-  it("cooldown returns 429 shape", async () => {
-    const next = new Date(now.getTime() + 20 * H);
-    db.cache.findUnique.mockResolvedValue(row({ fetchCount: 1, lastFetchedAt: new Date(now.getTime() - 4 * H), nextFetchAt: next }));
+  it("AUTO before the next bill is due never calls Setu", async () => {
+    db.cache.findUnique.mockResolvedValue(row({ autoFetchConsent: true, lastFetchedAt: new Date(now.getTime() - 4 * D), nextFetchAt: new Date(now.getTime() + 20 * D) }));
     const setu = vi.fn();
-    const r: any = await fetchCardBillWithPolicy("u", body, "MANUAL", { setuFetch: setu, now: () => now });
+    const r: any = await fetchCardBillWithPolicy("u", body, "AUTO", { setuFetch: setu, now: () => now });
     expect(setu).not.toHaveBeenCalled();
-    expect(r).toMatchObject({ http: 429, code: "FETCH_COOLDOWN", nextFetchAt: next.toISOString() });
-    expect(r.bill).not.toBeNull();
-    expect(r.eligibility.reason).toBe("COOLDOWN");
+    expect(r.cached).toBe(true);
+    expect(r.eligibility.reason).toBe("NOT_DUE_YET");
   });
-  it("allowed fetch calls Setu once, stores bill, counts it", async () => {
-    db.cache.findUnique.mockResolvedValueOnce(null).mockResolvedValue(row({ fetchCount: 1, lastFetchedAt: now }));
+  it("AUTO with no new bill keeps the old bill and retries tomorrow", async () => {
+    const old = row({ autoFetchConsent: true, billNumber: "B1", lastFetchedAt: new Date(now.getTime() - 30 * D), nextFetchAt: new Date(now.getTime() - 1) });
+    db.cache.findUnique.mockResolvedValue(old);
+    db.cache.updateMany.mockResolvedValue({ count: 1 });
+    db.cache.update.mockResolvedValue({});
+    const setu = vi.fn().mockResolvedValue({ status: "SUCCESS", billAmount: "5000", billNumber: "B1", dueDate: "2026-12-27" });
+    await fetchCardBillWithPolicy("u", body, "AUTO", { setuFetch: setu, now: () => now });
+    expect(setu).toHaveBeenCalledTimes(1);
+    const d = db.cache.update.mock.calls[0][0].data;
+    expect(d).toMatchObject({ fetchCount: 1 });
+    expect(d.billAmount).toBeUndefined();
+    expect(d.nextFetchAt.getTime()).toBe(now.getTime() + D);
+  });
+  it("AUTO with a new bill stores it and schedules the next cycle", async () => {
+    db.cache.findUnique.mockResolvedValue(row({ autoFetchConsent: true, billNumber: "B1", lastFetchedAt: new Date(now.getTime() - 30 * D), nextFetchAt: new Date(now.getTime() - 1) }));
+    db.cache.updateMany.mockResolvedValue({ count: 1 });
+    db.cache.update.mockResolvedValue({});
+    const setu = vi.fn().mockResolvedValue({ status: "SUCCESS", billAmount: "7,000", billNumber: "B2", billDate: "2027-01-07", dueDate: "2027-01-27" });
+    await fetchCardBillWithPolicy("u", body, "AUTO", { setuFetch: setu, now: () => now });
+    const d = db.cache.update.mock.calls[0][0].data;
+    expect(d).toMatchObject({ billAmount: 7000, billNumber: "B2", fetchCount: 0, lastFetchedAt: now });
+    expect(d.nextFetchAt.toISOString().slice(0, 10)).toBe("2027-02-07");
+  });
+  it("allowed first fetch calls Setu once, stores the bill and schedules the next one", async () => {
+    db.cache.findUnique.mockResolvedValueOnce(null).mockResolvedValue(row({ lastFetchedAt: now }));
     db.cache.create.mockResolvedValue({});
     db.cache.update.mockResolvedValue({});
     const setu = vi.fn().mockResolvedValue({ status: "SUCCESS", billAmount: "1,234.50", minDue: "100", dueDate: "2026-12-28" });
-    const r: any = await fetchCardBillWithPolicy("u", { ...body, cardId: "x" }, "ADD_CARD", { setuFetch: setu, now: () => now });
+    const r: any = await fetchCardBillWithPolicy("u", { ...body, cardId: "x", autoFetchConsent: true }, "ADD_CARD", { setuFetch: setu, now: () => now });
     expect(setu).toHaveBeenCalledTimes(1);
-    expect(db.cache.create.mock.calls[0][0].data).toMatchObject({ fetchCount: 1, cardKey: "AXIS:1234" });
+    expect(db.cache.create.mock.calls[0][0].data).toMatchObject({ fetchCount: 0, cardKey: "AXIS:1234", autoFetchConsent: true });
     expect(db.cache.update.mock.calls[0][0].data).toMatchObject({ billAmount: 1234.5, minDue: 100, lastFetchedAt: now });
+    expect(db.cache.update.mock.calls[0][0].data.nextFetchAt).toBeInstanceOf(Date);
     expect(db.log.create.mock.calls[0][0].data.outcome).toBe("SETU_CALL");
     expect(r.http).toBe(200);
-  });
-  it("NO_BILL_DUE is stored as 0 and counts", async () => {
-    db.cache.findUnique.mockResolvedValue(row());
-    db.cache.updateMany.mockResolvedValue({ count: 1 });
-    const setu = vi.fn().mockResolvedValue({ status: "NO_BILL_DUE" });
-    await fetchCardBillWithPolicy("u", body, "MANUAL", { setuFetch: setu, now: () => now });
-    expect(db.cache.update.mock.calls[0][0].data).toMatchObject({ billAmount: 0, lastFetchedAt: now });
   });
 });
 
@@ -98,14 +119,14 @@ describe("minus logic", () => {
     expect(minusPayment({ billAmount: 5000, minDue: 500 }, 600)).toEqual({ billAmount: 4400, minDue: 0 });
     expect(minusPayment({ billAmount: 100, minDue: 50 }, 600)).toEqual({ billAmount: 0, minDue: 0 });
   });
-  it("applies once per txn, resets ladder, updates streak", async () => {
+  it("applies once per txn, keeps the cycle schedule, updates streak", async () => {
     let state: any = row({ fetchCount: 3, nextFetchAt: new Date(now.getTime() + D), lastStreakMonth: "2026-11", streakCount: 1 });
     db.cache.findMany.mockResolvedValue([state]);
     db.cache.findUnique.mockImplementation(async () => state);
     db.cache.update.mockImplementation(async ({ data }: any) => { state = { ...state, ...data }; return state; });
     const p = { userId: "u", txnId: "t1", billerId: "AXIS", category: "Credit Card", amountPaid: 600, paidAt: now };
     expect((await applyCardPaymentToCache(p)).applied).toBe(true);
-    expect(state).toMatchObject({ billAmount: 4400, minDue: 0, fetchCount: 0, nextFetchAt: null, streakCount: 2, lastStreakMonth: "2026-12" });
+    expect(state).toMatchObject({ billAmount: 4400, minDue: 0, streakCount: 2, lastStreakMonth: "2026-12" });
     expect((await applyCardPaymentToCache(p)).applied).toBe(false);
     expect(state.billAmount).toBe(4400);
   });

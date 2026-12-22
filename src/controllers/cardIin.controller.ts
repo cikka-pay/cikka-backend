@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { isKnownCardArtId } from "../constants/cardArtIds";
+import { allowedArtIdsFor, verifyArtUnlock, verifyTicket } from "../services/cardArtUnlock.service";
 import { getLastIinFailureReason, getSuggestions, isValidIin, lookupIin, mapIssuerToBankId, recordVariantChoice } from "../services/cardIin.service";
 
 const ART_ID_RE = /^[a-z0-9_]+$/;
@@ -44,6 +45,19 @@ export const variantChoiceHandler = asyncHandler(async (req: Request, res: Respo
   if (typeof artId !== "string" || artId.length > 80 || !ART_ID_RE.test(artId) || !isKnownCardArtId(artId)) {
     return res.status(400).json({ success: false, code: "INVALID_ART_ID" });
   }
+  const t = (req.body as any)?.ticket;
+  if (t !== undefined) {
+    const v = verifyTicket(t, req.user!.id);
+    if (!v || !allowedArtIdsFor(v.bankId).includes(artId)) return res.status(403).json({ success: false, code: "ART_NOT_ALLOWED" });
+  }
   await recordVariantChoice(req.user!.id, iin, artId);
   return res.json({ success: true });
+});
+
+/** POST /api/cards/art-unlock/verify  { bin6, last4 } -> allowed art ids + signed ticket */
+export const artUnlockVerifyHandler = asyncHandler(async (req: Request, res: Response) => {
+  const { bin6, last4 } = (req.body as any) || {};
+  const r = await verifyArtUnlock(req.user!.id, bin6, last4);
+  if (!r.ok) return res.status(r.status).json({ success: false, code: r.code });
+  return res.json({ success: true, bankId: r.bankId, network: r.network, allowedArtIds: r.allowedArtIds, ticket: r.ticket });
 });

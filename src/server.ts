@@ -12,7 +12,7 @@ import { initImageRehostCron } from "./cron/image-rehost.cron";
 import { initTokenizeRefundCron } from "./cron/tokenize-refund.cron";
 import { initPaymentReconcileCron } from "./cron/payment-reconcile.cron";
 import { initNotificationCron } from "./cron/notification.cron";
-import { initBbpsRatioCron } from "./cron/bbpsRatio.cron";
+import { initBbpsRatioCron, initAutoBillFetchCron } from "./cron/bbpsRatio.cron";
 import { initSettlementCron } from "./cron/settlement.cron";
 import { initNotificationCampaignCron } from "./cron/notification-campaign.cron";
 import { installCronLeaderLock } from "./cron/leaderLock";
@@ -58,6 +58,7 @@ const server = app.listen(port, "0.0.0.0", () => {
     initNotificationCampaignCron();
     initPaymentHardeningCron();
     initBbpsRatioCron();
+    initAutoBillFetchCron();
     initNotificationCron();
     initAccountDeletionCron();
   }

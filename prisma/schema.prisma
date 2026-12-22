@@ -2000,6 +2000,8 @@ model CardBillCache {
   nextFetchAt     DateTime?
   lastPaidAt      DateTime?
   lastPaidTxnId   String?
+  /// User agreed to automatic once-per-cycle bill fetches for this card.
+  autoFetchConsent Boolean  @default(false)
   streakCount     Int       @default(0)
   lastStreakMonth String?
   createdAt       DateTime  @default(now())
@@ -2188,4 +2190,18 @@ model PaymentIntent {
 
   @@index([status, createdAt])
   @@map("payment_intents")
+}
+
+/// Card Art unlock (no tokenisation): first verified BIN6 per (user, last4) is locked; later attempts must match.
+model CardArtUnlock {
+  id        String   @id @default(uuid())
+  userId    String
+  last4     String
+  bin6      String
+  bankId    String
+  network   String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, last4])
+  @@map("card_art_unlocks")
 }

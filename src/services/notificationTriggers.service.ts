@@ -80,6 +80,24 @@ export async function syncAllBillNotifications(now = new Date()): Promise<number
   return rows.length;
 }
 
+/** A new bill cycle was picked up automatically: tell the user it is ready to pay. */
+export async function notifyBillFetched(p: { userId: string; cardKey: string }) {
+  await safe("notifyBillFetched", async () => {
+    const row = await prisma.cardBillCache.findUnique({ where: { userId_cardKey: { userId: p.userId, cardKey: p.cardKey } } });
+    if (!row || !row.dueDate || !(Number(row.billAmount) > 0)) return;
+    const bank = await bankLabel(row.billerId);
+    const amount = Number(row.billAmount);
+    const dueDay = istDayKey(row.dueDate);
+    await notify({
+      userId: p.userId, type: "BILL_FETCHED", priority: "P1", title: "Your new bill is ready",
+      body: `Your ${bank} bill of ₹${fmtRupees(amount)} is ready, due ${fmtDay(row.dueDate)}. Pay it on Cikka Pay and earn rewards.`,
+      url: links.bill(row.cardKey),
+      data: { cardKey: row.cardKey, billId: row.id, bank, amount: fmtRupees(amount), dueDay: fmtDay(row.dueDate) },
+      dedupeKey: `billfetched:${row.cardKey}:${dueDay}`,
+    });
+  });
+}
+
 // ── Events ───────────────────────────────────────────────────────────────────────────
 export async function notifyBillPaid(p: { userId: string; txnId: string; amount: number; biller: string; cashback?: number; points?: number }) {
   await safe("notifyBillPaid", async () => {
