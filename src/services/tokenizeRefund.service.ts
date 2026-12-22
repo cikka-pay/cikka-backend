@@ -23,6 +23,9 @@ export async function refundTokenizeCharge(paymentId: string, userId: string): P
 }
 
 async function attemptRefund(paymentId: string, prevAttempts: number): Promise<{ success: boolean; error?: string }> {
+  // Manual-capture accounts leave the Rs 1 "authorized"; a refund needs it captured. Failure here just
+  // falls through to the refund, whose error is recorded and retried.
+  await razorpayService.captureIfAuthorized(paymentId).catch((e: any) => console.warn(`[Tokenize] capture before refund failed: ${e?.error?.description || e?.message}`));
   const res = await razorpayService
     .refundPayment(paymentId, TOKENIZE_VERIFY_AMOUNT_PAISE, { purpose: "CARD_TOKENIZE_VERIFY" })
     .catch((e: any) => ({ success: false, error: e?.message as string | undefined } as any));

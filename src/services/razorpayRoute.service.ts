@@ -95,6 +95,22 @@ function getRazorpayAuthHeaders() {
 
 const RAZORPAY_BASE_URL = "https://api.razorpay.com/v1";
 
+/**
+ * A seller's Route linked-account id, or undefined when it cannot be used. Sandbox runs assign fake
+ * "acc_test_*" ids; with a live Razorpay key those do not exist, so a transfer to one can only fail.
+ * Treating them as "no account" lets the normal create-a-real-linked-account path run instead.
+ */
+export function usableLinkedAccountId(id?: string | null): string | undefined {
+  const v = (id || "").trim();
+  if (!v) return undefined;
+  const live = (process.env.RAZORPAY_KEY_ID || "").trim().startsWith("rzp_live");
+  if (live && v.startsWith("acc_test_")) {
+    console.warn(`[Razorpay Route] ignoring sandbox linked account ${v} under live keys; the seller needs a real linked account`);
+    return undefined;
+  }
+  return v;
+}
+
 export const razorpayRouteService = {
   /**
    * 1. Create or link a sub-merchant Linked Account on Razorpay Route

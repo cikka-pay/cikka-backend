@@ -337,6 +337,19 @@ export const razorpayService = {
    * Refund an authenticated customer payment
    * Endpoint: POST /v1/payments/{payment_id}/refund
    */
+  /**
+   * Razorpay can only refund a CAPTURED payment. When the account is on manual capture a payment
+   * stays "authorized" (and is auto-voided days later), so capture it first. No-op when already captured.
+   */
+  async captureIfAuthorized(paymentId: string): Promise<void> {
+    if (!paymentId || /^pay_(dev_|s2s_|test)/.test(paymentId)) return;
+    const { client } = getRazorpayClient();
+    const payment: any = await client.payments.fetch(paymentId);
+    if (payment?.status === "authorized") {
+      await client.payments.capture(paymentId, Number(payment.amount), String(payment.currency || "INR"));
+    }
+  },
+
   async refundPayment(
     paymentId: string,
     amountInPaise?: number,

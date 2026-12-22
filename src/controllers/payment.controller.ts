@@ -19,7 +19,7 @@ import { NotificationType, OnboardingStatus, OrderStatus } from "../generated/pr
 import { jobQueue } from "../jobs";
 import { razorpayService } from "../services/razorpay.service";
 import { recordOrderPayCard } from "../services/orderPayCard.service";
-import { razorpayRouteService } from "../services/razorpayRoute.service";
+import { razorpayRouteService, usableLinkedAccountId } from "../services/razorpayRoute.service";
 import { razorpayTokenService } from "../services/razorpayToken.service";
 import { RewardsCalcService } from "../services/rewardsCalc.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
@@ -811,8 +811,9 @@ export async function executeOrderFulfillmentPipeline(params: OrderFulfillmentPa
       );
 
       // 5. Ensure Seller Razorpay Route Linked Account exists
-      let rzpAccountId =
-        seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
+      let rzpAccountId = usableLinkedAccountId(
+        seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId
+      );
 
       const sellerEmail = (seller.email || (seller.onboarding as any)?.signatoryEmail || "").trim();
       if (!rzpAccountId && sellerEmail) {

@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { Request, Response } from "express";
 import { razorpayService } from "../services/razorpay.service";
 import { recordOrderPayCard } from "../services/orderPayCard.service";
-import { razorpayRouteService } from "../services/razorpayRoute.service";
+import { razorpayRouteService, usableLinkedAccountId } from "../services/razorpayRoute.service";
 import { calculateSettlementBreakdown } from "../services/settlementCalculator.service";
 import { getSellerSettlementProfile } from "../services/settlement.service";
 import { shipwayService } from "../services/shipway.service";
@@ -468,7 +468,7 @@ async function executeRedemptionFulfillment(params: {
       const netPaise = Math.round(netSellerPayout * 100);
 
       // 6. Resolve Seller Razorpay Linked Account
-      let rzpAccountId = seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId;
+      let rzpAccountId = usableLinkedAccountId(seller.razorpayAccountId || (seller.onboarding as any)?.razorpayAccountId);
       const sellerEmail = (seller.email || (seller.onboarding as any)?.signatoryEmail || "").trim();
       if (!rzpAccountId && sellerEmail) {
         try {

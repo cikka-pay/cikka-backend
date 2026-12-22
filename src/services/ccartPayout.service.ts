@@ -1,6 +1,6 @@
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
-import { razorpayRouteService } from "./razorpayRoute.service";
+import { razorpayRouteService, usableLinkedAccountId } from "./razorpayRoute.service";
 import { RewardsCalcService } from "./rewardsCalc.service";
 
 export const CCART_CATEGORY = "Rewards Store Redemption";
@@ -175,7 +175,7 @@ export async function retryPendingCcartPayouts(now = new Date()) {
       if (/CANCEL|RETURN|RTO|REFUND/.test(String((ord as any)?.status || "").toUpperCase())) { summary.skipped++; continue; }
       summary.checked++;
 
-      const rzpAccountId = s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId;
+      const rzpAccountId = usableLinkedAccountId(s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId);
       let outcome: PayoutOutcome;
       if (!rzpAccountId) {
         outcome = { transferStatus: "FAILED", error: "Seller has no Razorpay linked account" };
@@ -257,7 +257,7 @@ export async function retryPendingMallPayouts(now = new Date()) {
     if (/CANCEL|RETURN|RTO|REFUND/.test(st)) { summary.skipped++; continue; }
     summary.checked++;
 
-    const rzpAccountId = s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId;
+    const rzpAccountId = usableLinkedAccountId(s.seller?.razorpayAccountId || s.seller?.onboarding?.razorpayAccountId);
     let outcome: PayoutOutcome;
     if (!rzpAccountId) {
       outcome = { transferStatus: "FAILED", error: "Seller has no Razorpay linked account" };

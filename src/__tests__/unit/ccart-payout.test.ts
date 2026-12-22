@@ -12,7 +12,7 @@ vi.mock("../../config/prisma", () => ({
   prisma: { settlement: { findMany: h.findMany, update: h.update }, notification: { create: h.notif } },
 }));
 vi.mock("../../config/env", () => ({ config: h.cfg }));
-vi.mock("../../services/razorpayRoute.service", () => ({ razorpayRouteService: { createDirectTransfer: h.direct } }));
+vi.mock("../../services/razorpayRoute.service", () => ({ razorpayRouteService: { createDirectTransfer: h.direct }, usableLinkedAccountId: (id?: string | null) => (id || "").trim() || undefined }));
 
 import {
   resolvePayoutOutcome, buildCostLedger, attemptCcartTransfer, retryPendingCcartPayouts, applyRetryOutcome, summarizeCostRows, ccartReferenceKey,

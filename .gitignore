@@ -12,3 +12,6 @@ uploads/
 # Postman
 .postman/
 postman/
+
+# account-deletion backups (personal data)
+deleted-accounts-*.json
