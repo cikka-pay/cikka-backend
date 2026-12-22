@@ -288,8 +288,9 @@ export async function fetchCardBillWithPolicy(
   const result = (await setuFetch(userId, body)) as FetchCardBillResult & Record<string, unknown>;
   console.log(`[BillPay] card bill fetch reason=${reason} biller=${body.billerId} status=${result.status}${result.code ? ` code=${result.code}` : ""}`);
 
-  // Link creation failed before any Setu fetch happened: give the attempt back.
-  if (result.code === "LINK_CREATION_FAILED") {
+  // Our own proxy / Setu setup failed before the issuer was ever asked (not configured, page blocked, no
+  // session secret): the user did nothing wrong, so give the attempt back.
+  if (result.status === "FAILED" && ["LINK_CREATION_FAILED", "SETU_PAGE_UNAVAILABLE", "NO_SECRET", "INTERNAL_ERROR", "FETCH_INIT_FAILED"].includes(String(result.code))) {
     await prisma.cardBillCache.updateMany({
       where: { userId, cardKey },
       data: { fetchCount: existing?.fetchCount ?? 0, nextFetchAt: existing?.nextFetchAt ?? null },

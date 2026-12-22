@@ -143,7 +143,12 @@ export async function fetchCardBillService(
     // (reading them only from the final response gave Setu's "invalid-cookie-error" page and no TOTP secret).
     const { cookieHeader, html } = await openSetuHostedPage(link);
     const buildIdMatch = html.match(/"buildId":"([^"]+)"/);
-    const buildId = buildIdMatch ? buildIdMatch[1] : "EOTivP8xDYTyvWRNMSqAo";
+    if (!buildIdMatch) {
+      // Not the real Setu page (blocked / error / changed). Never guess a stale build id.
+      console.error(`[BillPay] Setu hosted page had no buildId (cookies=${cookieHeader ? cookieHeader.split(";").length : 0}, html="${html.slice(0, 160).replace(/\s+/g, " ")}")`);
+      return { status: "FAILED", code: "SETU_PAGE_UNAVAILABLE", message: "Bill service is temporarily unavailable. Please try again.", link, sessionId };
+    }
+    const buildId = buildIdMatch[1];
 
     // 4. Fetch biller-form Next.js page data to retrieve TOTP secret and agent context
     const encodedParams = encodeURIComponent(JSON.stringify(billParams));
@@ -154,7 +159,14 @@ export async function fetchCardBillService(
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
       },
     });
-    const formData = (await formRes.json()) as any;
+    const formText = await formRes.text();
+    let formData: any;
+    try {
+      formData = JSON.parse(formText);
+    } catch {
+      console.error(`[BillPay] biller-form was not JSON (HTTP ${formRes.status}): ${formText.slice(0, 160).replace(/\s+/g, " ")}`);
+      return { status: "FAILED", code: "SETU_PAGE_UNAVAILABLE", message: "Bill service is temporarily unavailable. Please try again.", link, sessionId };
+    }
     const pageSecret = formData?.pageProps?.secret;
     const pageAgent = formData?.pageProps?.agent || {
       id: "AS01AS03MOBBBN846791",
@@ -165,8 +177,9 @@ export async function fetchCardBillService(
       os: "Android",
     };
 
+    if (!formData?.pageProps?.agent) console.warn("[BillPay] biller-form had no agent block; using the built-in agent identity");
     if (!pageSecret) {
-      console.warn(`[BillPay] No TOTP secret in biller-form, returning fallback link`);
+      console.error(`[BillPay] No TOTP secret in biller-form (HTTP ${formRes.status}, keys=${Object.keys(formData?.pageProps || {}).join(",")})`);
       return {
         status: "FAILED",
         code: "NO_SECRET",
@@ -206,6 +219,7 @@ export async function fetchCardBillService(
     const refId = bfData?.data?.refId || bfData?.refId;
 
     if (!refId) {
+      console.error(`[BillPay] fetch/request gave no refId (HTTP ${bfRes.status}): ${JSON.stringify(bfData)?.slice(0, 200)}`);
       return {
         status: "FAILED",
         code: bfData?.error?.code || "FETCH_INIT_FAILED",
