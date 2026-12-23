@@ -69,12 +69,12 @@ export async function getProfileCompletion(userId: string) {
       state: (user.alternatePhoneVerifiedAt ? "done" : "missing") as ItemState,
       value: user.alternatePhoneVerifiedAt ? maskPhone(user.alternatePhone) : null,
       // Full number for the owner only (used by the card-add number picker).
-      phone: user.alternatePhoneVerifiedAt ? user.alternatePhone : null,      optional: false,
+      phone: user.alternatePhoneVerifiedAt ? user.alternatePhone : null,      optional: true,
     },
   };
 
-  // Email + Address + Alt Phone.
-  const required = ["email", "address", "alternatePhone"] as const;
+  // Email + Address. The alternate phone is optional and never gates the bonus.
+  const required = ["email", "address"] as const;
   const userPartDone = required.every((k) => items[k].state === "done");
   const all = ["name", ...required] as const;
   const doneCount = all.filter((k) => items[k].state === "done").length;

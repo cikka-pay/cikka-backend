@@ -77,11 +77,11 @@ describe("joiner bonus (paid once when the profile is complete)", () => {
     await updateProfileDetails("u1", { email: "a@b.com" });
   };
 
-  it("does not count the profile as complete without a verified alternate phone", async () => {
+  it("completes the profile without an alternate phone (it is optional)", async () => {
     db.addresses.push({ userId: "u1" });
     await updateProfileDetails("u1", { email: "a@b.com" });
-    expect(db.users[0].profileCompletedAt).toBeFalsy();
-    expect(walletService.creditCash).not.toHaveBeenCalled();
+    expect(db.users[0].profileCompletedAt).toBeTruthy();
+    expect(walletService.creditCash).toHaveBeenCalledTimes(1);
   });
 
   it("does not pay before the profile is complete", async () => {
@@ -140,10 +140,10 @@ describe("alternate number", () => {
 });
 
 describe("checklist", () => {
-  it("counts name + email + address + alternate phone", async () => {
+  it("counts name + email + address (alternate phone is optional)", async () => {
     const s = await getProfileCompletion("u1");
-    expect(s?.progress).toEqual({ done: 0, total: 4 });
-    expect(s?.items.alternatePhone.optional).toBe(false);
+    expect(s?.progress).toEqual({ done: 0, total: 3 });
+    expect(s?.items.alternatePhone.optional).toBe(true);
     expect(s?.boost.label).toBe("1.3X");
   });
 });
