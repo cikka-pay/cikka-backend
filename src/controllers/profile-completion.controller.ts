@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import {
   getProfileCompletion,
+  onProfileChanged,
   ProfileError,
   removeAlternatePhone,
   sendAlternatePhoneOtp,
@@ -33,7 +34,12 @@ const wrap = (fn: (req: Request, res: Response, userId: string) => Promise<void>
 
 /** GET /api/user/profile-completion — checklist, bonus & boost status. */
 export const getStatus = wrap(async (_req, res, userId) => {
-  const data = await getProfileCompletion(userId);
+  let data = await getProfileCompletion(userId);
+  // Self-heal: profile complete but the joining bonus never landed (e.g. completed before the trigger existed, or the credit failed once).
+  if (data?.profileComplete && !data.bonus?.credited) {
+    await onProfileChanged(userId).catch((e: any) => console.error(`[Profile] self-heal failed for ${userId}: ${e?.message}`));
+    data = await getProfileCompletion(userId);
+  }
   if (!data) {
     res.status(404).json({ success: false, message: "Account not found." });
     return;

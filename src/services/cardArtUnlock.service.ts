@@ -62,7 +62,7 @@ export async function billGateBypassed(userId: string): Promise<boolean> {
   return process.env.REVIEWER_LOGIN_ENABLED === "true" && !!reviewer && reviewer === last10;
 }
 
-export const allowedArtIdsFor = (bankId: string): string[] => CARD_ART_IDS.filter((id) => id.startsWith(`${bankId}_`));
+export const allowedArtIdsFor = (bankId: string): string[] => bankId === "*" ? [...CARD_ART_IDS] : CARD_ART_IDS.filter((id) => id.startsWith(`${bankId}_`));
 
 export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unknown): Promise<UnlockResult> {
   if (typeof bin6 !== "string" || !/^\d{6}$/.test(bin6) || typeof last4 !== "string" || !/^\d{4}$/.test(last4)) {
@@ -82,14 +82,16 @@ export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unkn
   const info = r.info;
 
   // 3. credit cards only
-  if (String(info.type || "").toLowerCase() !== "credit") return { ok: false, status: 422, code: "NOT_CREDIT_CARD" };
+  if (!bypass && String(info.type || "").toLowerCase() !== "credit") return { ok: false, status: 422, code: "NOT_CREDIT_CARD" };
 
   // 2. issuer must match the bank of the card whose bill was fetched
-  const bankId = mapIssuerToBankId(info.issuerCode, info.issuerName);
+  // Exempt (test / reviewer) accounts often use sandbox BINs from unmapped issuers: fall back to the bill bank, else any art.
+  const mappedBankId = mapIssuerToBankId(info.issuerCode, info.issuerName);
   const billerName = bill ? CC_BILLERS_MAP[bill.billerId]?.name : undefined;
   const billBank = billerName ? mapIssuerToBankId(null, billerName) : null;
+  const bankId = mappedBankId ?? (bypass ? billBank ?? "*" : null);
   if (!bankId) return { ok: false, status: 422, code: "BANK_UNSUPPORTED" };
-  if (billBank && billBank !== bankId) return { ok: false, status: 422, code: "BANK_MISMATCH" };
+  if (!bypass && billBank && billBank !== bankId) return { ok: false, status: 422, code: "BANK_MISMATCH" };
 
   // 4. lock to the first verified BIN6
   const locked = await prisma.cardArtUnlock.findUnique({ where: { userId_last4: { userId, last4 } } });
