@@ -40,6 +40,12 @@ export const AIRTEL_DLT_TEMPLATES = {
     dltTemplateId: "",
     header: "CKACLB",
   },
+  // Account deletion (cikka.club/delete-account). Template id comes from MSG91_TEMPLATE_ID_DELETE_ACCOUNT.
+  delete_account: {
+    templateName: "Cikka_App_Delete_Account_Otp",
+    dltTemplateId: "",
+    header: "CKACLB",
+  },
 } as const;
 
 export const otpReal: OtpService = {
@@ -61,6 +67,12 @@ export const otpReal: OtpService = {
 
     const dltConfig = AIRTEL_DLT_TEMPLATES[templateType] || AIRTEL_DLT_TEMPLATES.app_login;
 
+    // The delete-account SMS must use its own approved template. Never fall back to the login template:
+    // that would send "your login OTP" text for an account deletion.
+    if (templateType === "delete_account" && !process.env.MSG91_TEMPLATE_ID_DELETE_ACCOUNT && process.env.MSG91_AUTH_KEY) {
+      throw new Error("MSG91_TEMPLATE_ID_DELETE_ACCOUNT is not configured");
+    }
+
     // Resolve template ID: specific env var -> general env var -> DLT Template ID
     const envTemplateId =
       (templateType === "app_signup" && process.env.MSG91_TEMPLATE_ID_APP_SIGNUP) ||
@@ -68,6 +80,7 @@ export const otpReal: OtpService = {
       (templateType === "seller_signup" && process.env.MSG91_TEMPLATE_ID_SELLER_SIGNUP) ||
       (templateType === "seller_login" && process.env.MSG91_TEMPLATE_ID_SELLER_LOGIN) ||
       (templateType === "team_invite" && process.env.MSG91_TEMPLATE_ID_TEAM_INVITE) ||
+      (templateType === "delete_account" && process.env.MSG91_TEMPLATE_ID_DELETE_ACCOUNT) ||
       (templateType === "alt_phone" && (process.env.MSG91_TEMPLATE_ID_ALT_PHONE || process.env.MSG91_TEMPLATE_ID_APP_LOGIN)) ||
       process.env.MSG91_TEMPLATE_ID ||
       dltConfig.dltTemplateId;
@@ -88,6 +101,8 @@ export const otpReal: OtpService = {
             Param1: code,
             num: code,
             otp: code,
+            // The delete-account template is written with ##var## (MSG91 maps body keys to template variables).
+            var: code,
           }),
         });
 
@@ -105,7 +120,7 @@ export const otpReal: OtpService = {
       } catch (err: any) {
         // Fallback to default approved template if specific template fails
         const fallbackId = process.env.MSG91_TEMPLATE_ID || "6ad258ba61d7b186370091e2";
-        if (envTemplateId !== fallbackId) {
+        if (templateType !== "delete_account" && envTemplateId !== fallbackId) {
           console.warn(`[MSG91 Warning] Template ${envTemplateId} failed (${redactPii(err.message)}). Retrying with approved fallback template ${fallbackId}...`);
           const resData = await sendViaMsg91(fallbackId);
           console.log(`[MSG91 OTP Fallback Success] Sent OTP to +91******${rawNumber.slice(-4)} via fallback template ${fallbackId} (Request ID: ${resData.request_id || "N/A"})`);
