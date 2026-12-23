@@ -159,11 +159,17 @@ function takeUpstreamQuota(userId?: string): boolean {
   return true;
 }
 
+/** 8-digit IIN first (issuers now use 8-digit BINs); if that exact BIN is unknown, fall back to the 6-digit one. */
 export async function lookupIin(iin: string, userId?: string): Promise<IinResult> {
+  const r = await lookupIinKey(iin.slice(0, 8), userId);
+  if (r.status === "not_found" && iin.length >= 8) return lookupIinKey(iin.slice(0, 6), userId);
+  return r;
+}
+
+async function lookupIinKey(iin: string, userId?: string): Promise<IinResult> {
   const mock = devMock(iin);
   if (mock) return mock;
-  // Real BINs are keyed by the first 6 digits (we only ever need 6).
-  const key = iin.slice(0, 6);
+  const key = iin;
 
   const mem = lruGet(key);
   if (mem) return mem;
@@ -230,7 +236,7 @@ export { mapIssuerToBankId };
 export async function getSuggestions(iin: string): Promise<Array<{ artId: string; count: number }>> {
   try {
     const rows = await prisma.cardVariantChoice.findMany({
-      where: { iin: iin.slice(0, 6), count: { gte: SUGGESTION_MIN_COUNT } },
+      where: { iin: iin.slice(0, 8), count: { gte: SUGGESTION_MIN_COUNT } },
       orderBy: { count: "desc" },
       take: 3,
     });
@@ -242,7 +248,7 @@ export async function getSuggestions(iin: string): Promise<Array<{ artId: string
 
 /** One choice per (user, iin): first pick +1; changing pick moves the vote; same pick is a no-op. */
 export async function recordVariantChoice(userId: string, iin: string, artId: string): Promise<void> {
-  const key = iin.slice(0, 6);
+  const key = iin.slice(0, 8);
   await prisma.$transaction(async (tx) => {
     const prev = await tx.cardVariantChoiceUser.findUnique({ where: { userId_iin: { userId, iin: key } } });
     if (prev && prev.artId === artId) return;
