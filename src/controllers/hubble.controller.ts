@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import { parseHubbleValidTill } from "../utils/voucherExpiry";
 import { Request, Response } from 'express';
 import { HubbleService } from '../services/hubble.service';
 import { HubbleRestClient } from '../services/hubble-rest.service';
@@ -7,7 +6,7 @@ import { walletService } from '../services/wallet.service';
 import { RewardsCalcService } from '../services/rewardsCalc.service';
 import { prisma } from '../config/prisma';
 import { WalletTxType } from '../generated/prisma/client';
-import { notifyVoucherRedeemed } from '../services/notificationTriggers.service';
+import { persistHubbleVouchers } from '../services/hubbleReconcile.service';
 import { requirePhone, cleanIndianMobile } from '../utils/buyerPhone';
 import { config } from '../config/env';
 
@@ -57,10 +56,18 @@ export function validateHubbleOrder(
   return { ok: true, denomination, quantity, totalRupees, points: Math.ceil(RewardsCalcService.calculateCouponPointsRequired(totalRupees)) };
 }
 
-/** Definite partner rejection (safe to refund). Timeouts / network / unknown errors are NOT definite. */
+/**
+ * Definite partner rejection (safe to refund): Hubble answered with a clear client error
+ * (400/401/403/404/422) or reported the order failed / cancelled / reversed.
+ * 408, 409, 429, 5xx, timeouts, network errors and anything unknown are NOT definite: the partner
+ * may still have issued the voucher, so those orders go to reconcile instead of being refunded.
+ */
+const DEFINITE_HTTP = new Set([400, 401, 403, 404, 422]);
 export function isDefiniteHubbleFailure(err: any): boolean {
+  if (typeof err?.httpStatus === 'number') return DEFINITE_HTTP.has(err.httpStatus);
   const m = String(err?.message || '');
-  if (/Hubble order API error \(4\d\d\)/.test(m)) return true;
+  const http = /Hubble order API error \((\d{3})\)/.exec(m);
+  if (http) return DEFINITE_HTTP.has(Number(http[1]));
   if (/^Hubble order (failed|cancelled|reversed)/i.test(m)) return true;
   return false;
 }
@@ -642,53 +649,34 @@ export class HubbleController {
           },
         });
 
-        // 3b. Persist vouchers to PostgreSQL UserVoucher vault
-        if (Array.isArray(orderResult.vouchers) && orderResult.vouchers.length > 0) {
-          try {
-            const { data: brand } = await HubbleRestClient.getBrandById(productId).catch(() => ({ data: null }));
-            const brandTitle = brand?.title || req.body.brandTitle || "Brand Voucher";
-            const brandCategory = (brand?.category && brand.category[0]) || "GENERAL";
-            const brandLogo = brand?.logoUrl || null;
-
-            for (let i = 0; i < orderResult.vouchers.length; i++) {
-              const v = orderResult.vouchers[i];
-              const vRef = v.id ? `${orderReference}_${v.id}` : `${orderReference}_${i}`;
-
-              // Real expiry comes from the Hubble API response. A locally generated (mock/catalog) voucher has no real expiry, so it is never stamped.
-              try {
-                const existing = await prisma.userVoucher.findFirst({ where: { userId: authUserId, orderReference: vRef }, select: { id: true } });
-                const createdVoucher = existing ?? await prisma.userVoucher.create({
-                  data: {
-                    userId: authUserId,
-                    orderReference: vRef,
-                    productId,
-                    brandTitle,
-                    brandCategory,
-                    brandLogo,
-                    cardNumber: v.cardNumber || `VCHR-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
-                    cardPin: v.cardPin || null,
-                    denomination: Number(v.amount) || denomNum,
-                    pointsBurned: RewardsCalcService.calculateCouponPointsRequired(Number(v.amount) || denomNum),
-                    validTill: orderResult.source === 'hubble_api' ? parseHubbleValidTill(v.validTill) : null,
-                    cardType: v.cardType || brand?.cardType || "CARD_AND_PIN_NO_SECURED",
-                    status: "ACTIVE",
-                  },
-                });
-                if (!existing) {
-                  await notifyVoucherRedeemed({ userId: authUserId, voucherId: createdVoucher.id, value: Number(v.amount) || denomNum, brand: brandTitle })
-                    .catch((e: any) => console.warn('[HubbleController] voucher notification failed:', e?.message));
-                }
-              } catch (oneErr: any) {
-                // The user was already charged; never lose the card silently.
-                console.error(`[HubbleController][ALERT] voucher NOT saved to My Coupons ref=${vRef} user=${authUserId} brand=${brandTitle} cardNumber=${v.cardNumber ? '***' + String(v.cardNumber).slice(-4) : 'n/a'}: ${oneErr?.message}`);
-              }
-            }
-          } catch (persistErr: any) {
-            console.warn("[HubbleController] Failed to persist vouchers to UserVoucher:", persistErr.message);
-          }
+        // Hubble is still working on it: keep the points held, remember Hubble's id, and let the reconcile job finish it.
+        if (orderResult.status === 'PROCESSING' || !Array.isArray(orderResult.vouchers) || orderResult.vouchers.length === 0) {
+          console.error(`[HubbleController][ALERT] order still PROCESSING at Hubble, PENDING_RECONCILE ref=${orderReference} hubbleId=${orderResult.id} user=${authUserId}`);
+          await prisma.hubbleOrder.updateMany({
+            where: { orderReference },
+            data: { status: 'PENDING_RECONCILE', hubbleOrderId: orderResult.id ? String(orderResult.id) : null, failureReason: 'Hubble order still processing' },
+          }).catch(() => {});
+          res.status(202).json({
+            success: false,
+            pending: true,
+            status: 'PENDING_RECONCILE',
+            order_reference: orderReference,
+            error: 'Your voucher is being prepared. It will appear in My Coupons shortly. If it cannot be issued, your points are refunded automatically.',
+          });
+          return;
         }
 
-        await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'PLACED' } }).catch(() => {});
+        // 3b. Persist vouchers to PostgreSQL UserVoucher vault
+        await persistHubbleVouchers({
+          userId: authUserId,
+          orderReference,
+          productId: String(productId),
+          denomination: denomNum,
+          order: orderResult,
+          fallbackBrandTitle: req.body.brandTitle,
+        });
+
+        await prisma.hubbleOrder.updateMany({ where: { orderReference }, data: { status: 'PLACED', hubbleOrderId: orderResult.id ? String(orderResult.id) : null } }).catch(() => {});
         res.status(201).json({
           success: true,
           message: 'Gift card vouchers created successfully',
@@ -710,7 +698,7 @@ export class HubbleController {
             pending: true,
             status: 'PENDING_RECONCILE',
             order_reference: orderReference,
-            error: 'Your order is being confirmed with the partner. Points are held and will be refunded automatically if it fails.',
+            error: 'Your order is being confirmed with the partner. Your points are held. If the voucher cannot be issued, our team settles it with the partner.',
           });
           return;
         }

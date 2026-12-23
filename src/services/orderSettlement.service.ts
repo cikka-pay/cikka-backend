@@ -491,7 +491,7 @@ export async function retryPendingRtoReversals(): Promise<number> {
     try {
       if (kind === "CANCEL") {
         if (order.status !== OrderStatus.CANCELLED) continue;
-        await settleOrderCancellation(order, "Cancelled via Shipway (retry)");
+        await settleOrderCancellation(order, "Order cancelled (refund retry)");
       } else {
         if (order.status !== OrderStatus.RETURNED) continue;
         await settleRtoReversal(order);

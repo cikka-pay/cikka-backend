@@ -393,3 +393,13 @@ describe("summary", () => {
     expect(sum.referrals.map((r) => r.status).sort()).toEqual(["RELEASED", "REVERSED"]);
   });
 });
+
+describe("referral velocity limits", () => {
+  it("blocks a referrer collecting too many accounts per day and one IP creating many accounts", async () => {
+    const { velocityVerdict } = await import("../../services/referral.service");
+    expect(velocityVerdict(0, 0, true)).toBe("OK");
+    expect(velocityVerdict(5, 0, true)).toBe("REFERRER_VELOCITY");
+    expect(velocityVerdict(0, 4, true)).toBe("IP_VELOCITY");
+    expect(velocityVerdict(0, 9, false)).toBe("OK"); // shared / private address is never a signal
+  });
+});

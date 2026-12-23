@@ -123,6 +123,18 @@ function subnet(ip: string): string {
 
 export const ABUSE_SAME_SUBNET_WINDOW_MS = 10 * 60_000;
 
+/** Velocity limits (per 24 h) that make mass fake accounts expensive. Tunable through env. */
+const num = (v: string | undefined, d: number) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
+export const REFERRER_MAX_NEW_REFEREES_PER_DAY = () => num(process.env.REFERRAL_MAX_NEW_PER_REFERRER_DAY, 5);
+export const MAX_SIGNUPS_PER_IP_PER_DAY = () => num(process.env.REFERRAL_MAX_SIGNUPS_PER_IP_DAY, 4);
+
+/** Pure decision for the velocity rules (unit tested). */
+export function velocityVerdict(referrerNewToday: number, sameIpSignupsToday: number, ipIsReal: boolean): "OK" | "REFERRER_VELOCITY" | "IP_VELOCITY" {
+  if (referrerNewToday >= REFERRER_MAX_NEW_REFEREES_PER_DAY()) return "REFERRER_VELOCITY";
+  if (ipIsReal && sameIpSignupsToday >= MAX_SIGNUPS_PER_IP_PER_DAY()) return "IP_VELOCITY";
+  return "OK";
+}
+
 /**
  * Device ids decide: same device id => BLOCK; both present and different => OK (IP ignored).
  * IP is only a weak signal: it never blocks on its own. Without device ids on either side, BLOCK only
@@ -250,6 +262,20 @@ export async function applyReferralCode(
   );
   if (verdict === "BLOCK") return { status: "SUSPECTED_ABUSE" };
   if (verdict === "REVIEW") console.warn(`[Referral] review: weak IP/subnet match between referee ${me.id} and referrer ${referrer.id}`);
+
+  // Velocity: one referrer cannot collect unlimited new accounts per day, and one public IP cannot create many accounts.
+  const since = new Date(Date.now() - 24 * 3600_000);
+  const ipNow = normIp(ctx.ip || me.signupIp);
+  const ipReal = !!ipNow && !isSharedOrProxyIp(ipNow);
+  const [referrerNewToday, sameIpToday] = await Promise.all([
+    prisma.user.count({ where: { referredById: referrer.id, createdAt: { gte: since } } }),
+    ipReal ? prisma.user.count({ where: { signupIp: ipNow, createdAt: { gte: since } } }) : Promise.resolve(0),
+  ]);
+  const vv = velocityVerdict(referrerNewToday, sameIpToday, ipReal);
+  if (vv !== "OK") {
+    console.warn(`[Referral] ${vv}: apply blocked for referee ${me.id} / referrer ${referrer.id}`);
+    return { status: "SUSPECTED_ABUSE", reason: vv };
+  }
 
   const cycle = await createsReferralCycle(me.id, referrer.id, async (id) => {
     const u = await prisma.user.findUnique({ where: { id }, select: { referredById: true } });

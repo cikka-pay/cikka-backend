@@ -157,6 +157,11 @@ describe("Hubble order validation (flag 68)", () => {
     expect(isDefiniteHubbleFailure(new Error("Hubble order failed"))).toBe(true);
     expect(isDefiniteHubbleFailure(new Error("request timeout"))).toBe(false);
     expect(isDefiniteHubbleFailure(new Error("Hubble order API error (503)"))).toBe(false);
+    expect(isDefiniteHubbleFailure(new Error("Hubble order API error (409)"))).toBe(false);
+    expect(isDefiniteHubbleFailure(new Error("Hubble order API error (408)"))).toBe(false);
+    expect(isDefiniteHubbleFailure(Object.assign(new Error("denomination not allowed"), { httpStatus: 422 }))).toBe(true);
+    expect(isDefiniteHubbleFailure(Object.assign(new Error("conflict"), { httpStatus: 409 }))).toBe(false);
+    expect(isDefiniteHubbleFailure(Object.assign(new Error("upstream"), { httpStatus: 500 }))).toBe(false);
     expect(isDefiniteHubbleFailure(new Error("fetch failed ECONNRESET"))).toBe(false);
   });
 });

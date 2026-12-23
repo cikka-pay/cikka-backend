@@ -1,4 +1,3 @@
-import { triggerReferralSafely } from "./referral.service";
 import { BbpsTxnStatus } from "../generated/prisma/client";
 import { prisma } from "../config/prisma";
 import { previewBbpsReward } from "./billpayRewards.service";
@@ -137,12 +136,9 @@ export async function createBbpsRewardHold(
   // A hold is only created from a pending BBPS transaction that already exists server-side for this
   // session (never from what the client claims).
   if (!settled) return none;
-  // Referral: a payment in flight creates the referrer's HELD reward (released on Setu SUCCESS).
-  await triggerReferralSafely(userId, {
-    type: "BBPS",
-    ref: input.sessionId,
-    amountRupees: settled.billAmount == null ? null : Number(settled.billAmount), // billAmount only (never fees)
-  });
+  // Referral rewards are NOT created here: a PENDING payment can be abandoned, and fake accounts could use it to
+  // occupy the referrer's slots. The reward is created (and released) only when Setu confirms SUCCESS
+  // (billpayWebhook -> onBbpsReferralOutcome).
   const amount = Number(settled.billAmount ?? settled.amountPaid ?? 0);
   if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_HOLD_AMOUNT_RUPEES) return none;
 

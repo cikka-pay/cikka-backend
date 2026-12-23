@@ -747,7 +747,9 @@ export async function cancelOrderBySeller(
     await settleOrderCancellation(order, reason);
   } catch (err: any) {
     refundPending = true;
-    console.error(`[cancelOrderBySeller] Refund pending for #${order.orderNumber}: ${err.message}`);
+    console.error(`[cancelOrderBySeller][ALERT] Refund pending for #${order.orderNumber}: ${err.message}. Flagged for the retry sweep.`);
+    // The retry sweep (retryPendingRtoReversals) re-runs the idempotent cancellation refund for this order.
+    await markRtoReversalPending(order, "CANCEL").catch(() => {});
   }
 
   if (order.userId) {
@@ -757,7 +759,7 @@ export async function cancelOrderBySeller(
   const strikes = await applySellerStrike(order.sellerId, order.orderNumber, "Seller cancelled a paid order");
 
   if (refundPending) {
-    return { ok: false, httpStatus: 502, code: "CANCEL_REFUND_PENDING", error: "Order is cancelled, but the buyer refund could not be completed yet. Retry from the order page." };
+    return { ok: false, httpStatus: 502, code: "CANCEL_REFUND_PENDING", error: "Order is cancelled, but the buyer refund could not be completed yet. We will retry it automatically." };
   }
   const updated = await prisma.order.findUnique({ where: { id: order.id } });
   return { ok: true, order: updated, strikes };
@@ -848,7 +850,8 @@ export const cancelUserOrder = asyncHandler(async (req: Request, res: Response) 
   try {
     result = await settleOrderCancellation(order, reasonLabel);
   } catch (err: any) {
-    console.error(`[cancelUserOrder] Refund step failed for #${order.orderNumber}: ${err.message}`);
+    console.error(`[cancelUserOrder][ALERT] Refund step failed for #${order.orderNumber}: ${err.message}. Flagged for the retry sweep.`);
+    await markRtoReversalPending(order, "CANCEL").catch(() => {});
     // The order stays CANCELLED; calling this endpoint again retries the remaining steps safely.
     res.status(502).json({
       success: false,

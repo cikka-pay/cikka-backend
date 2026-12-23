@@ -49,6 +49,8 @@ RUN addgroup --system --gid 1001 cikka && \
 WORKDIR /app
 
 ENV NODE_ENV=production
+# Real SMS / payments in production (the boot check refuses to start with stubs). Cloud Run env vars still override.
+ENV EXTERNAL_SERVICES_MODE=real
 
 # Copy prod deps from deps stage (owned by cikka)
 COPY --from=deps    --chown=cikka:cikka /app/node_modules ./node_modules

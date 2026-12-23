@@ -2128,6 +2128,19 @@ export class HubbleRestClient {
     return { data: localMatch || null, source: 'local_catalog', isLiveApi: false };
   }
 
+  /** GET /v1/partners/orders/:id — the final state of an order (used to reconcile PROCESSING orders). */
+  static async getOrderById(id: string): Promise<HubbleOrderResponse | null> {
+    const token = await this.getAccessToken();
+    if (!token) return null;
+    const res = await this.hubbleFetch(`/v1/partners/orders/${encodeURIComponent(id)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+      timeoutMs: 8000,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as HubbleOrderResponse;
+  }
+
   /**
    * Place an Order / Generate Gift Card Voucher
    * POST /v1/partners/orders
@@ -2217,7 +2230,9 @@ export class HubbleRestClient {
           } catch {
             if (errText) errMsg = `${errMsg}: ${errText}`;
           }
-          throw new Error(errMsg);
+          const httpErr: any = new Error(errMsg);
+          httpErr.httpStatus = response.status; // lets the caller tell a definite rejection from an unknown outcome
+          throw httpErr;
         }
       }
     } catch (err: any) {
