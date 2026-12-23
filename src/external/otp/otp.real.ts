@@ -90,7 +90,7 @@ export const otpReal: OtpService = {
     // 1. MSG91 Gateway Integration (Official v5 DLT OTP API)
     if (process.env.MSG91_AUTH_KEY) {
       const sendViaMsg91 = async (tplId: string) => {
-        const msg91Url = `https://control.msg91.com/api/v5/otp?template_id=${tplId}&mobile=91${rawNumber}&otp=${code}&otp_expiry=10`;
+        const msg91Url = `https://control.msg91.com/api/v5/otp?template_id=${tplId}&mobile=91${rawNumber}&otp=${code}&otp_expiry=10&realTimeResponse=1`;
         const response = await fetch(msg91Url, {
           method: "POST",
           headers: {
@@ -115,6 +115,8 @@ export const otpReal: OtpService = {
 
       try {
         const resData = await sendViaMsg91(envTemplateId);
+        // Full gateway answer (no OTP in it) so "sent but never arrived" can be traced in MSG91's logs.
+        console.log(`[MSG91 OTP Response] template=${envTemplateId} to=+91******${rawNumber.slice(-4)} body=${JSON.stringify(resData)}`);
         console.log(`[MSG91 OTP Success] Sent OTP to +91******${rawNumber.slice(-4)} via ${dltConfig.templateName} (Template ID: ${envTemplateId}) (Request ID: ${resData.request_id || "N/A"})`);
         return;
       } catch (err: any) {
