@@ -74,7 +74,18 @@ export async function listBillpayHistory(userId: string): Promise<BillpayHistory
     orderBy: { createdAt: "desc" },
     take: BILLPAY_HISTORY_LIMIT,
   });
-  return rows.map(toBillpayHistoryItem);
+  // One payment must show once: collapse rows that carry the same Bharat Connect transaction id
+  // (keep the one that already has a reward decision, otherwise the newest).
+  const byTxn = new Map<string, BbpsTransaction>();
+  const unique: BbpsTransaction[] = [];
+  for (const r of rows) {
+    if (!r.bbpsTxnId) { unique.push(r); continue; }
+    const k = `${r.bbpsTxnId}:${r.status}`;
+    const prev = byTxn.get(k);
+    if (!prev) { byTxn.set(k, r); unique.push(r); continue; }
+    if (!prev.rewardTier && r.rewardTier) { unique[unique.indexOf(prev)] = r; byTxn.set(k, r); }
+  }
+  return unique.map(toBillpayHistoryItem);
 }
 
 /** One bill payment, only if it belongs to this user; otherwise null (→ 404). */

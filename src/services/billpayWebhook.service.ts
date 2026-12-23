@@ -243,10 +243,16 @@ async function resolveUserId(customerId: unknown): Promise<string | null> {
   return user?.id ?? null;
 }
 
-async function findTransaction(orderId: string | null, refId: string | null): Promise<BbpsTransaction | null> {
+async function findTransaction(orderId: string | null, refId: string | null, txnId: string | null = null): Promise<BbpsTransaction | null> {
   if (orderId) {
     const byOrder = await prisma.bbpsTransaction.findUnique({ where: { setuOrderId: orderId } });
     if (byOrder) return byOrder;
+  }
+  // Same Bharat Connect transaction id = same payment, even when Setu sends it under a different orderId
+  // (otherwise one payment shows twice in history and is counted twice by the reward rules).
+  if (txnId) {
+    const byTxn = await prisma.bbpsTransaction.findFirst({ where: { bbpsTxnId: txnId }, orderBy: { createdAt: "asc" } });
+    if (byTxn) return byTxn;
   }
   if (refId) {
     return prisma.bbpsTransaction.findFirst({
@@ -399,7 +405,7 @@ async function applyPaymentEvent(event: string, target: BbpsTxnStatus, p: Record
   const rawPayload = p as Prisma.InputJsonValue;
 
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
-    const existing = await findTransaction(orderId, refId);
+    const existing = await findTransaction(orderId, refId, str(p.txnId));
 
     if (!existing) {
       try {

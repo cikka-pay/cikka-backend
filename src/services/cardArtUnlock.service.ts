@@ -56,7 +56,7 @@ export async function billGateBypassed(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { phone: true } }).catch(() => null);
   const last10 = String(user?.phone || "").replace(/\D/g, "").slice(-10);
   if (!last10) return false;
-  const list = (process.env.ART_UNLOCK_BILL_GATE_BYPASS_PHONES ?? "9407358891,7990318345,8989693739,8488885653").split(",").map((x) => x.replace(/\D/g, "").slice(-10)).filter(Boolean);
+  const list = (process.env.ART_UNLOCK_BILL_GATE_BYPASS_PHONES ?? "9407358891,7990318345,8989693739,8488885653,9000090001").split(",").map((x) => x.replace(/\D/g, "").slice(-10)).filter(Boolean);
   if (list.includes(last10)) return true;
   const reviewer = String(process.env.REVIEWER_LOGIN_PHONE || "").replace(/\D/g, "").slice(-10);
   return process.env.REVIEWER_LOGIN_ENABLED === "true" && !!reviewer && reviewer === last10;

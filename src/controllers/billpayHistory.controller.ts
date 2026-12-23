@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { createBbpsRewardHold } from "../services/rewardHold.service";
+import { healUndecidedBillpayRewards } from "../services/billpayRewardHeal.service";
 import { getBillpayBySession, getBillpayHistoryItem, listBillpayHistory } from "../services/billpayHistory.service";
 
 // GET /api/bbps/history — last 50 bill payments of the caller
@@ -10,6 +11,7 @@ export const getBillpayHistory = asyncHandler(async (req: Request, res: Response
     res.status(401).json({ success: false, error: "Authentication required" });
     return;
   }
+  await healUndecidedBillpayRewards(userId);
   const history = await listBillpayHistory(userId);
   res.status(200).json({ success: true, history });
 });
