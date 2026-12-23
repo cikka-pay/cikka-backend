@@ -47,9 +47,10 @@ export function validateEnvironment(): void {
   requireVar("MSG91_TEMPLATE_ID", "login OTP SMS");
   requireVar("CORS_ORIGIN", "allowed browser origins");
   requireVar("RAZORPAY_WEBHOOK_SECRET", "verifies Razorpay webhooks (payout / refund / settlement events)");
+  if (missing("MSG91_TEMPLATE_ID_DELETE_ACCOUNT")) warnings.push("MSG91_TEMPLATE_ID_DELETE_ACCOUNT is not set: the cikka.club/delete-account OTP SMS cannot be sent until it is");
 
   if (!(process.env.SHOPIFY_API_KEY && process.env.SHOPIFY_API_SECRET && (process.env.SHOPIFY_APP_URL || process.env.API_PUBLIC_URL))) warnings.push("SHOPIFY_API_KEY / SHOPIFY_API_SECRET / SHOPIFY_APP_URL are not set (the Shopify store link is unavailable)");
-  // (Razorpay webhook secret is now required below.)
+  // (Razorpay webhook secret is required above.)
   // Not a boot blocker while Razorpay is not live: the webhook handler rejects every call without it (safe),
   // and payment fulfilment does not depend on webhooks (verify-payment + the reconcile sweep). Must be set,
   // and the webhook created in Razorpay, before real money flows: see FLAGS.final.local.md (F-103).

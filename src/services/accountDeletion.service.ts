@@ -118,7 +118,14 @@ export async function sendDeletionOtp(phoneRaw: string): Promise<void> {
     .deleteMany({ where: { phone, OR: [{ expiresAt: { lt: new Date() } }, { usedAt: { not: null } }] } })
     .catch(() => {});
 
-  await otpService.sendSms(phone, code, "app_login");
+  try {
+    await otpService.sendSms(phone, code, "delete_account");
+  } catch (err: any) {
+    // Don't leave a live code behind that the user never received, and don't leak gateway details.
+    await prisma.accountDeletionOtp.deleteMany({ where: { phone, codeHash: hashCode(phone, code) } }).catch(() => {});
+    console.error("[account-deletion] OTP SMS failed:", redactPii(err?.message || err));
+    throw new DeletionError("We couldn't send the OTP right now. Please try again in a few minutes.", 502);
+  }
 }
 
 export async function verifyDeletionOtp(phoneRaw: string, code: string) {
