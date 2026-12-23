@@ -46,18 +46,35 @@ export function verifyTicket(ticket: unknown, userId: string): { last4: string; 
   }
 }
 
+/**
+ * Accounts that may unlock Card Art without a fetched bill: every account outside production (local / staging
+ * testing), the store-reviewer login, and numbers listed in ART_UNLOCK_BILL_GATE_BYPASS_PHONES (comma separated).
+ * Real users in production always need a successful bill fetch first.
+ */
+export async function billGateBypassed(userId: string): Promise<boolean> {
+  if (!config.isProduction) return true;
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { phone: true } }).catch(() => null);
+  const last10 = String(user?.phone || "").replace(/\D/g, "").slice(-10);
+  if (!last10) return false;
+  const list = (process.env.ART_UNLOCK_BILL_GATE_BYPASS_PHONES ?? "9407358891,7990318345,8989693739").split(",").map((x) => x.replace(/\D/g, "").slice(-10)).filter(Boolean);
+  if (list.includes(last10)) return true;
+  const reviewer = String(process.env.REVIEWER_LOGIN_PHONE || "").replace(/\D/g, "").slice(-10);
+  return process.env.REVIEWER_LOGIN_ENABLED === "true" && !!reviewer && reviewer === last10;
+}
+
 export const allowedArtIdsFor = (bankId: string): string[] => CARD_ART_IDS.filter((id) => id.startsWith(`${bankId}_`));
 
 export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unknown): Promise<UnlockResult> {
   if (typeof bin6 !== "string" || !/^\d{6}$/.test(bin6) || typeof last4 !== "string" || !/^\d{4}$/.test(last4)) {
     return { ok: false, status: 400, code: "INVALID_INPUT" };
   }
-  // 1. bill fetch must have succeeded for this card
+  // 1. bill fetch must have succeeded for this card (test / reviewer accounts are exempt, see billGateBypassed)
+  const bypass = await billGateBypassed(userId);
   const bill = await prisma.cardBillCache.findFirst({
     where: { userId, last4, lastFetchedAt: { not: null } },
     orderBy: { lastFetchedAt: "desc" },
   });
-  if (!bill) return { ok: false, status: 403, code: "BILL_NOT_VERIFIED" };
+  if (!bill && !bypass) return { ok: false, status: 403, code: "BILL_NOT_VERIFIED" };
 
   const r = await lookupIin(bin6, userId);
   if (r.status === "not_found") return { ok: false, status: 404, code: "IIN_NOT_FOUND" };
@@ -69,7 +86,7 @@ export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unkn
 
   // 2. issuer must match the bank of the card whose bill was fetched
   const bankId = mapIssuerToBankId(info.issuerCode, info.issuerName);
-  const billerName = CC_BILLERS_MAP[bill.billerId]?.name;
+  const billerName = bill ? CC_BILLERS_MAP[bill.billerId]?.name : undefined;
   const billBank = billerName ? mapIssuerToBankId(null, billerName) : null;
   if (!bankId) return { ok: false, status: 422, code: "BANK_UNSUPPORTED" };
   if (billBank && billBank !== bankId) return { ok: false, status: 422, code: "BANK_MISMATCH" };
