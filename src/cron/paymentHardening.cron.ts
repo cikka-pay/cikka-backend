@@ -2,6 +2,7 @@ import cron from "node-cron";
 import { prisma } from "../config/prisma";
 import { sweepPendingBbpsRewards } from "../services/billpayWebhook.service";
 import { reconcilePendingHubbleOrders } from "../services/hubbleReconcile.service";
+import { sweepUnpaidJoinerBonuses } from "../services/profileCompletion.service";
 import { sweepExpiredMallCashbackReservations } from "../services/mallCashback.service";
 
 /** Every 10 min: restore never-captured Mall cashback reservations, alert on stuck Hubble orders. */
@@ -11,6 +12,8 @@ export function initPaymentHardeningCron() {
       const restored = await sweepExpiredMallCashbackReservations(120);
       if (restored) console.log(`[PaymentHardening Cron] restored ${restored} expired cashback reservations`);
       await sweepPendingBbpsRewards();
+      const bonus = await sweepUnpaidJoinerBonuses();
+      if (bonus) console.log(`[PaymentHardening Cron] paid ${bonus} missed joining bonuses`);
       const hub = await reconcilePendingHubbleOrders();
       if (hub.checked) console.log(`[PaymentHardening Cron] hubble reconcile checked=${hub.checked} placed=${hub.placed} refunded=${hub.refunded}`);
       const stuck = await prisma.hubbleOrder.findMany({

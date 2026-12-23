@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { healJoinerBonus } from "../services/profileCompletion.service";
 import { Request, Response } from "express";
 import { razorpayService } from "../services/razorpay.service";
 import { recordOrderPayCard } from "../services/orderPayCard.service";
@@ -181,6 +182,7 @@ function redemptionFeePaise(): number {
  */
 export const getUserRewardBalance = asyncHandler(async (req: Request, res: Response) => {
   // Authenticated user's real wallet only (never a ?phone= lookup or a default balance).
+  await healJoinerBonus(req.user!.id);
   const balance = await walletService.getBalance(req.user!.id);
   // Spendable balances live in the Main Account; Rewards Wallet balances must be withdrawn first.
   const ciPoints = balance.mainCiPoints;

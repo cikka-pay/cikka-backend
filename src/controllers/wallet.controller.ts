@@ -6,6 +6,7 @@
  */
 
 import { Request, Response } from "express";
+import { healJoinerBonus } from "../services/profileCompletion.service";
 import { getFreeWithdrawable } from "../services/orderRewardLock.service";
 import { InsufficientBalanceError } from "../services/wallet.service";
 import { RewardLockAckRequiredError, withdrawToMain } from "../services/mainAccount.service";
@@ -31,6 +32,8 @@ export const getWalletBalance = asyncHandler(async (req: Request, res: Response)
     res.status(401).json({ success: false, error: "Authentication required" });
     return;
   }
+
+  await healJoinerBonus(userId); // pays a completed-but-unpaid joining bonus before balances are read
 
   const [balance, ratingRewardEntry, held] = await Promise.all([
     walletService.getBalance(userId),

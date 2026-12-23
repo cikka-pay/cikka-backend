@@ -147,6 +147,37 @@ export async function onProfileChanged(userId: string): Promise<void> {
   await triggerReferralOnProfileComplete(userId);
 }
 
+/**
+ * Cheap self-heal for the wallet screens: if the bonus is still unpaid, re-check completion (which pays it when due).
+ * One small query for everyone who was already paid. Never throws.
+ */
+export async function healJoinerBonus(userId: string): Promise<void> {
+  try {
+    const u = await prisma.user.findUnique({ where: { id: userId }, select: { joinerBonusCreditedAt: true, profileCompletedAt: true } });
+    if (!u || u.joinerBonusCreditedAt) return;
+    // Already marked complete earlier: pay it even if today's checklist rules differ (never take a granted bonus away).
+    if (u.profileCompletedAt) await creditJoinerBonus(userId);
+    else await onProfileChanged(userId);
+  } catch (e: any) {
+    console.error(`[Profile] joiner bonus heal failed for ${userId}: ${e?.message}`);
+  }
+}
+
+/** Cron sweep: every account already marked profile-complete that never received the joining bonus. */
+export async function sweepUnpaidJoinerBonuses(limit = 100): Promise<number> {
+  const rows = await prisma.user.findMany({
+    where: { profileCompletedAt: { not: null }, joinerBonusCreditedAt: null },
+    select: { id: true },
+    orderBy: { profileCompletedAt: "asc" },
+    take: limit,
+  });
+  let paid = 0;
+  for (const r of rows) {
+    if (await creditJoinerBonus(r.id).catch((e: any) => { console.error(`[Profile] sweep failed for ${r.id}: ${e?.message}`); return false; })) paid++;
+  }
+  return paid;
+}
+
 /* ─────────────── joiner bonus ─────────────── */
 
 /**
