@@ -49,12 +49,16 @@ export async function receiveBillpayWebhook(req: Request, res: Response): Promis
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
-  if (!verifyBillpayWebhookApiKey(req.get("X-BILL-WEBHOOK-API-KEY"))) {
+  const providedKey = req.get("X-BILL-WEBHOOK-API-KEY");
+  if (!verifyBillpayWebhookApiKey(providedKey)) {
+    // Never log the key itself: only whether one was sent.
+    console.warn(`[BillPay webhook] Rejected: X-BILL-WEBHOOK-API-KEY ${providedKey ? "does not match" : "missing"}`);
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
   if (!verifyBillpayWebhookSignature(req)) {
+    console.warn("[BillPay webhook] Rejected: body signature or timestamp check failed");
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
