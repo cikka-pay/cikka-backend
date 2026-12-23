@@ -65,7 +65,7 @@ export async function billGateBypassed(userId: string): Promise<boolean> {
 export const allowedArtIdsFor = (bankId: string): string[] => bankId === "*" ? [...CARD_ART_IDS] : CARD_ART_IDS.filter((id) => id.startsWith(`${bankId}_`));
 
 export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unknown): Promise<UnlockResult> {
-  if (typeof bin6 !== "string" || !/^\d{6}$/.test(bin6) || typeof last4 !== "string" || !/^\d{4}$/.test(last4)) {
+  if (typeof bin6 !== "string" || !/^\d{6,8}$/.test(bin6) || typeof last4 !== "string" || !/^\d{4}$/.test(last4)) {
     return { ok: false, status: 400, code: "INVALID_INPUT" };
   }
   // 1. bill fetch must have succeeded for this card (test / reviewer accounts are exempt, see billGateBypassed)
@@ -95,7 +95,7 @@ export async function verifyArtUnlock(userId: string, bin6: unknown, last4: unkn
 
   // 4. lock to the first verified BIN6
   const locked = await prisma.cardArtUnlock.findUnique({ where: { userId_last4: { userId, last4 } } });
-  if (locked && locked.bin6 !== bin6) return { ok: false, status: 409, code: "BIN_MISMATCH" };
+  if (locked && !(locked.bin6.startsWith(bin6) || bin6.startsWith(locked.bin6))) return { ok: false, status: 409, code: "BIN_MISMATCH" };
   if (!locked) {
     await prisma.cardArtUnlock.create({ data: { userId, last4, bin6, bankId, network: String(info.network) } });
   }
