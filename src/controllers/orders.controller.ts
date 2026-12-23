@@ -191,7 +191,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
         customerName: customerName || "Cikka Customer",
         customerEmail: customerEmail || null,
         customerPhone: customerPhone || null,
-        customerCity: customerCity || "Mumbai",
+        customerCity: customerCity || null,
         shippingAddress: deliveryAddress || null,
         pincode: pincode || null,
         totalAmount: finalAmount,

@@ -13,6 +13,9 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { WalletTxType } from "../generated/prisma/client";
 import { normalizePhone } from "../utils/phone";
+import { otpService } from "../external";
+import { generateOtp } from "./auth.service";
+import { consumeLoginOtp, issueLoginOtp } from "./loginOtp.store";
 import { notifyProfileBonus } from "./notificationTriggers.service";
 import { walletService } from "./wallet.service";
 import { triggerReferralOnProfileComplete } from "./referral.service";
@@ -219,10 +222,13 @@ export async function attachNameFromCardBill(userId: string, customerName?: stri
 /* ─────────────── alternate number ─────────────── */
 
 /**
- * OTP for verifying the alternate number. Real SMS is not wired yet, so the code is the fixed
- * mock "111111". That is only accepted when ALT_PHONE_MOCK_OTP is on (default: on outside
- * production, off in production) — otherwise anyone could claim someone else's number.
+ * OTP for verifying the alternate number. In production a random 6-digit code is texted to that number
+ * (DLT template "alt_phone") and only its hash is stored in the database (survives restarts / several
+ * instances, 5 attempts, single use, 10 minutes). The fixed mock "111111" exists only when
+ * ALT_PHONE_MOCK_OTP is on (default: on outside production, off in production).
  */
+const ALT_SENDS_PER_HOUR = 5;
+const altOtpKey = (userId: string, phone: string) => `alt:${userId}:${phone}`;
 const MOCK_OTP = "111111";
 export const altPhoneMockOtpEnabled = () =>
   String(process.env.ALT_PHONE_MOCK_OTP ?? (config.isProduction ? "false" : "true")).toLowerCase() === "true";
@@ -244,27 +250,53 @@ export async function sendAlternatePhoneOtp(userId: string, raw: string) {
     select: { id: true },
   });
   if (taken) throw new ProfileError(409, "PHONE_TAKEN", "This number is already linked to another Cikka account.", "phone");
-  if (!altPhoneMockOtpEnabled()) {
-    throw new ProfileError(503, "OTP_UNAVAILABLE", "Adding an alternate number isn't available yet. Please try again later.");
+  if (altPhoneMockOtpEnabled()) {
+    pendingAltOtps.set(userId, { phone, code: MOCK_OTP, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 });
+    return { sentTo: maskPhone(phone), mock: true };
   }
-  pendingAltOtps.set(userId, { phone, code: MOCK_OTP, expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 });
-  return { sentTo: maskPhone(phone), mock: true };
+  if (config.isProduction && process.env.EXTERNAL_SERVICES_MODE !== "real") {
+    throw new ProfileError(503, "OTP_UNAVAILABLE", "Adding an alternate number isn't available right now. Please try again later.");
+  }
+  // Per-user hourly cap: the endpoint must not be usable to spam other people's phones.
+  const recent = await prisma.loginOtp.count({
+    where: { phone: { startsWith: `alt:${userId}:` }, createdAt: { gt: new Date(Date.now() - 3600_000) } },
+  });
+  if (recent >= ALT_SENDS_PER_HOUR) {
+    throw new ProfileError(429, "TOO_MANY_REQUESTS", "Too many codes requested. Please try again in an hour.", "phone");
+  }
+  const code = generateOtp(6);
+  try {
+    await issueLoginOtp(altOtpKey(userId, phone), code);
+  } catch (e: any) {
+    throw new ProfileError(429, "TOO_MANY_REQUESTS", e?.message || "Please wait a few seconds before requesting another code.", "phone");
+  }
+  try {
+    await otpService.sendSms(phone, code, "alt_phone");
+  } catch (e: any) {
+    console.error(`[alt-phone] SMS send failed: ${e?.message}`);
+    throw new ProfileError(502, "OTP_SEND_FAILED", "We couldn't send the code. Please try again.", "phone");
+  }
+  return { sentTo: maskPhone(phone), mock: false };
 }
 
 export async function verifyAlternatePhoneOtp(userId: string, raw: string, otp: string) {
   const { phone } = normalizePhone(raw);
-  const pending = pendingAltOtps.get(userId);
-  if (!pending || pending.phone !== phone || pending.expiresAt < Date.now()) {
-    throw new ProfileError(400, "OTP_EXPIRED", "Your code expired. Please request a new one.", "otp");
-  }
-  if (++pending.attempts > 5) {
+  if (altPhoneMockOtpEnabled()) {
+    const pending = pendingAltOtps.get(userId);
+    if (!pending || pending.phone !== phone || pending.expiresAt < Date.now()) {
+      throw new ProfileError(400, "OTP_EXPIRED", "Your code expired. Please request a new one.", "otp");
+    }
+    if (++pending.attempts > 5) {
+      pendingAltOtps.delete(userId);
+      throw new ProfileError(429, "TOO_MANY_ATTEMPTS", "Too many attempts. Please request a new code.", "otp");
+    }
+    if (String(otp || "").trim() !== pending.code) {
+      throw new ProfileError(400, "INVALID_OTP", "That code is incorrect.", "otp");
+    }
     pendingAltOtps.delete(userId);
-    throw new ProfileError(429, "TOO_MANY_ATTEMPTS", "Too many attempts. Please request a new code.", "otp");
+  } else if (!(await consumeLoginOtp(altOtpKey(userId, phone), String(otp || "")))) {
+    throw new ProfileError(400, "INVALID_OTP", "That code is incorrect or expired. Please request a new one.", "otp");
   }
-  if (String(otp || "").trim() !== pending.code) {
-    throw new ProfileError(400, "INVALID_OTP", "That code is incorrect.", "otp");
-  }
-  pendingAltOtps.delete(userId);
   try {
     await prisma.user.update({
       where: { id: userId },

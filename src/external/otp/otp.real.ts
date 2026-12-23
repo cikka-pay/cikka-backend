@@ -34,6 +34,12 @@ export const AIRTEL_DLT_TEMPLATES = {
     dltTemplateId: "1077099760010302811",
     header: "CKASLR",
   },
+  // Alternate-number verification (profile page). MSG91 template id comes from MSG91_TEMPLATE_ID_ALT_PHONE.
+  alt_phone: {
+    templateName: "Cikka_App_Alternate_Number_Otp",
+    dltTemplateId: "",
+    header: "CKACLB",
+  },
 } as const;
 
 export const otpReal: OtpService = {
@@ -62,6 +68,7 @@ export const otpReal: OtpService = {
       (templateType === "seller_signup" && process.env.MSG91_TEMPLATE_ID_SELLER_SIGNUP) ||
       (templateType === "seller_login" && process.env.MSG91_TEMPLATE_ID_SELLER_LOGIN) ||
       (templateType === "team_invite" && process.env.MSG91_TEMPLATE_ID_TEAM_INVITE) ||
+      (templateType === "alt_phone" && (process.env.MSG91_TEMPLATE_ID_ALT_PHONE || process.env.MSG91_TEMPLATE_ID_APP_LOGIN)) ||
       process.env.MSG91_TEMPLATE_ID ||
       dltConfig.dltTemplateId;
 

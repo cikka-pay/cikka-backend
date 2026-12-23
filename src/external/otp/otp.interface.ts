@@ -6,7 +6,8 @@ export type OtpTemplateType =
   | "app_login"
   | "seller_signup"
   | "seller_login"
-  | "team_invite";
+  | "team_invite"
+  | "alt_phone";
 
 export interface OtpService {
   /**

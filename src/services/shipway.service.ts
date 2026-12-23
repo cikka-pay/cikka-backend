@@ -154,6 +154,7 @@ export function inferIndianStateFromPincode(pincode?: string | null, city?: stri
     if (p2 >= 20 && p2 <= 28) return "Uttar Pradesh";
     if (p2 >= 30 && p2 <= 34) return "Rajasthan";
     if (p2 >= 36 && p2 <= 39) return "Gujarat";
+    if (p3 === 403) return "Goa";
     if (p2 >= 40 && p2 <= 44) return "Maharashtra";
     if (p2 >= 45 && p2 <= 48) return "Madhya Pradesh";
     if (p2 === 49) return "Chhattisgarh";

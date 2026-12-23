@@ -2,6 +2,14 @@ import { Request, Response } from "express";
 import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 import { onProfileChanged } from "../services/profileCompletion.service";
+import { inferIndianStateFromPincode } from "../services/shipway.service";
+
+/** State from the pincode when we can tell; otherwise what was stored/sent (never a hard-coded default). */
+function resolveState(pincode: unknown, stored: unknown, city?: unknown): string {
+  const derived = inferIndianStateFromPincode(String(pincode || ""), String(city || ""));
+  if (derived && derived !== "India") return derived;
+  return String(stored || "").trim();
+}
 
 /**
  * Helper to format full address string
@@ -53,9 +61,9 @@ export const getUserAddress = asyncHandler(async (req: Request, res: Response) =
     street: a.street || "",
     landmark: a.landmark || "",
     city: a.city,
-    state: a.state || "",
+    state: resolveState(a.pincode, a.state, a.city),
     pincode: a.pincode,
-    fullAddr: formatFullAddress(a),
+    fullAddr: formatFullAddress({ ...a, state: resolveState(a.pincode, a.state, a.city) }),
     isDefault: a.isDefault,
   }));
 
@@ -81,12 +89,13 @@ export const saveUserAddress = asyncHandler(async (req: Request, res: Response) 
     houseNo,
     street,
     landmark,
-    city = "Mumbai",
-    state = "Maharashtra",
+    city = "",
+    state: bodyState = "",
     pincode,
     isDefault = true,
   } = req.body;
 
+  const state = resolveState(pincode, bodyState, city);
   const scope = await ownerScope(req);
   const phone = String(bodyPhone || scope.phone || "");
 

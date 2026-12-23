@@ -37,6 +37,8 @@ vi.mock("../../config/prisma", () => ({
     },
   },
 }));
+vi.mock("../../services/loginOtp.store", () => ({ issueLoginOtp: vi.fn(async () => {}), consumeLoginOtp: vi.fn(async () => false) }));
+vi.mock("../../external", () => ({ otpService: { sendSms: vi.fn(async () => {}) } }));
 vi.mock("../../services/wallet.service", () => ({
   walletService: { creditPoints: vi.fn(async () => ({})), creditCash: vi.fn(async () => ({})) },
 }));
@@ -130,9 +132,10 @@ describe("alternate number", () => {
     db.users.push(user({ id: "u2", phone: "+919876543210" }));
     await expect(sendAlternatePhoneOtp("u1", "9876543210")).rejects.toMatchObject({ code: "PHONE_TAKEN" });
   });
-  it("is disabled when the mock OTP is off (production default)", async () => {
+  it("never accepts the fixed 111111 code when the mock OTP is off (production default)", async () => {
     process.env.ALT_PHONE_MOCK_OTP = "false";
-    await expect(sendAlternatePhoneOtp("u1", "9876543210")).rejects.toMatchObject({ code: "OTP_UNAVAILABLE" });
+    await expect(verifyAlternatePhoneOtp("u1", "9876543210", "111111")).rejects.toMatchObject({ code: "INVALID_OTP" });
+    expect(db.users[0].alternatePhone).toBeNull();
   });
 });
 
