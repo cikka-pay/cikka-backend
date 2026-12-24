@@ -127,8 +127,9 @@ export const listProducts = asyncHandler(async (req: Request, res: Response) => 
     prisma.product.count({ where }),
   ]);
 
+  const stats = await reviewStatsFor(data.map((p) => p.id));
   res.json({
-    data,
+    data: data.map((p) => ({ ...p, ratingAvg: stats.get(p.id)?.ratingAvg ?? null, reviewCount: stats.get(p.id)?.reviewCount ?? 0 })),
     meta: {
       total,
       page: pageNum,
@@ -137,6 +138,22 @@ export const listProducts = asyncHandler(async (req: Request, res: Response) => 
     },
   });
 });
+
+/** Real review aggregates (ratingAvg is null when a product has no reviews). */
+async function reviewStatsFor(productIds: string[]): Promise<Map<string, { ratingAvg: number | null; reviewCount: number }>> {
+  const out = new Map<string, { ratingAvg: number | null; reviewCount: number }>();
+  if (productIds.length === 0) return out;
+  const rows = await prisma.productReview.groupBy({
+    by: ["productId"],
+    where: { productId: { in: productIds } },
+    _avg: { rating: true },
+    _count: { _all: true },
+  });
+  for (const r of rows) {
+    out.set(r.productId, { ratingAvg: r._avg.rating == null ? null : Math.round(r._avg.rating * 10) / 10, reviewCount: r._count._all });
+  }
+  return out;
+}
 
 export const getProduct = asyncHandler(async (req: Request, res: Response) => {
   const where: Prisma.ProductWhereInput = { id: req.params.id };
@@ -170,7 +187,8 @@ export const getProduct = asyncHandler(async (req: Request, res: Response) => {
     res.status(404).json({ error: "Product not found" });
     return;
   }
-  res.json(product);
+  const stats = (await reviewStatsFor([product.id])).get(product.id);
+  res.json({ ...product, ratingAvg: stats?.ratingAvg ?? null, reviewCount: stats?.reviewCount ?? 0 });
 });
 
 export const createProduct = asyncHandler(async (req: Request, res: Response) => {

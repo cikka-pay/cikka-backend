@@ -10,9 +10,9 @@ import { normalizePhone } from "../utils/phone";
  * Only that one phone number can use it. Turn the flag off after the review is approved.
  */
 function cfg(): { phone: string; otp: string } | null {
-  if (process.env.REVIEWER_LOGIN_ENABLED !== "true") return null;
-  const rawPhone = process.env.REVIEWER_LOGIN_PHONE || "";
-  const otp = process.env.REVIEWER_LOGIN_OTP || "";
+  if ((process.env.REVIEWER_LOGIN_ENABLED || "").trim() !== "true") return null;
+  const rawPhone = (process.env.REVIEWER_LOGIN_PHONE || "").trim();
+  const otp = (process.env.REVIEWER_LOGIN_OTP || "").trim();
   if (!rawPhone || otp.length < 6) return null;
   try {
     return { phone: normalizePhone(rawPhone).phone, otp };

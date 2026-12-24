@@ -53,7 +53,7 @@ export const getProductReviews = asyncHandler(async (req: Request, res: Response
 
   // Aggregate metrics
   const totalReviews = allRatings.length;
-  let avgRating = 4.9; // Base benchmark if no user reviews yet
+  let avgRating: number | null = null; // no reviews yet -> no rating
   let fiveStarCount = 0;
   let fourStarCount = 0;
   let threeStarCount = 0;
@@ -78,9 +78,21 @@ export const getProductReviews = asyncHandler(async (req: Request, res: Response
     avgRating = parseFloat((sum / totalReviews).toFixed(1));
   }
 
+  // Only a buyer with a delivered order for this product who has not reviewed it yet may post one.
+  const viewerId = req.user?.id || null;
+  let canReview = false;
+  if (viewerId) {
+    const [bought, already] = await Promise.all([
+      prisma.orderItem.count({ where: { productId, order: { userId: viewerId, status: "DELIVERED" } } }),
+      prisma.productReview.count({ where: { productId, userId: viewerId } }),
+    ]);
+    canReview = bought > 0 && already === 0;
+  }
+
   res.status(200).json({
     success: true,
     data: {
+      canReview,
       reviews: reviews.map((r) => ({
         id: r.id,
         name: r.userName || "Verified Buyer",
@@ -151,6 +163,10 @@ export const createProductReview = asyncHandler(async (req: Request, res: Respon
         where: { productId: product.id, order: { userId, status: "DELIVERED" } },
       })) > 0
     : false;
+  if (!hasDelivered) {
+    res.status(403).json({ success: false, code: "PURCHASE_REQUIRED", error: "Only customers who received this product can review it." });
+    return;
+  }
   // One review per user per product.
   if (userId) {
     const dup = await prisma.productReview.findFirst({ where: { productId: product.id, userId }, select: { id: true } });
