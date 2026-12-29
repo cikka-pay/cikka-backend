@@ -341,6 +341,7 @@ export async function listCampaigns(opts: { status?: string; q?: string; limit?:
 const MAX_TITLE = 65;
 const MAX_BODY = 240;
 const ALLOWED_SCREENS = new Set([
+  "mall", "rewards", "home",
   "wallet", "complete-profile", "orders", "my-coupons", "payment-history", "mall-product",
   "reward-product", "security-settings", "profile", "notifications", "pay",
 ]);
@@ -444,6 +445,9 @@ async function sentToday(): Promise<number> {
 
 function screenToUrl(screen: string | null): string | undefined {
   switch (screen) {
+    case "mall": return "cikka://mall";
+    case "rewards": return "cikka://rewards";
+    case "home": return "cikka://home";
     case "wallet": return "cikka://wallet/main";
     case "orders": return "cikka://orders";
     case "my-coupons": return "cikka://wallet/vouchers";

@@ -191,7 +191,7 @@ export const TEMPLATE_CATALOG: CatalogEntry[] = [
     description: "Defaults for broadcasts sent from the Campaigns tab. Disable to block all admin campaigns.",
     defaultTitle: "{{campaignTitle}}", defaultBody: "{{campaignBody}}",
     variables: [v("campaignTitle", "Weekend Fashion Drop"), v("campaignBody", "Flat 25% off on curated picks.")],
-    screen: "notifications", actionLabel: null,
+    screen: "mall", actionLabel: null,
   },
 ];
 
