@@ -6,6 +6,7 @@ import {
   tokenizeOrderHandler,
   tokenizeCompleteHandler,
   updateCardNetworkHandler,
+  updateCardArtHandler,
 } from "../controllers/cards.controller";
 import { iinLookupHandler, variantChoiceHandler, artUnlockVerifyHandler } from "../controllers/cardIin.controller";
 import { createRateLimiter } from "../middleware/rateLimit.middleware";
@@ -33,6 +34,9 @@ const iinIpLimiter = createRateLimiter({
 router.post("/iin-lookup", iinIpLimiter, iinLimiter, iinLookupHandler);
 router.post("/art-unlock/verify", iinIpLimiter, iinLimiter, artUnlockVerifyHandler);
 router.post("/variant-choice", iinLimiter, variantChoiceHandler);
+
+// Card Art follows the account (design only, owner-scoped). Before /:id routes.
+router.patch("/art", updateCardArtHandler);
 
 // Card Art: store the network detected from the IIN (owner-scoped by card id + user id).
 router.patch("/:id/network", updateCardNetworkHandler);

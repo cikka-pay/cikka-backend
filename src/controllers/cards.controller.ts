@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { refundTokenizeCharge } from "../services/tokenizeRefund.service";
 import { config } from "../config/env";
 import { prisma } from "../config/prisma";
+import { Prisma } from "../generated/prisma/client";
 import { isRealRazorpayToken, razorpayTokenService, DebitNotAllowedInPayError, normalizeCardType } from "../services/razorpayToken.service";
 import { razorpayService } from "../services/razorpay.service";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -66,6 +67,8 @@ export const getSavedCardsHandler = asyncHandler(async (req: Request, res: Respo
       expiryYear: c.expiryYear,
       isDefault: c.isDefault,
       status: c.status,
+      artId: (c as any).artId ?? null,
+      customArt: (c as any).customArt ?? null,
     })),
   });
 });
@@ -337,4 +340,48 @@ export const tokenizeCompleteHandler = asyncHandler(async (req: Request, res: Re
       last4: saved.last4,
     },
   });
+});
+
+const ART_ID_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+
+/**
+ * PATCH /api/cards/art  { last4, bankName, artId?, customArt? }
+ * Card Art follows the account. The card is found by last4 + bank (the app's local id and the server id can differ).
+ * artId / customArt: a value sets it, null clears it, omitted leaves it. Nothing here is card data - only a design.
+ */
+export const updateCardArtHandler = asyncHandler(async (req: Request, res: Response) => {
+  const body = (req.body || {}) as any;
+  const last4 = String(body.last4 || "").replace(/\D/g, "").slice(-4);
+  const bankName = typeof body.bankName === "string" ? body.bankName.trim() : "";
+  if (last4.length !== 4 || !bankName) {
+    res.status(400).json({ success: false, error: "last4 and bankName are required" });
+    return;
+  }
+  const data: Record<string, unknown> = {};
+  if ("artId" in body) {
+    if (body.artId === null) data.artId = null;
+    else if (typeof body.artId === "string" && ART_ID_RE.test(body.artId)) data.artId = body.artId;
+    else {
+      res.status(400).json({ success: false, error: "Invalid artId" });
+      return;
+    }
+  }
+  if ("customArt" in body) {
+    if (body.customArt === null) data.customArt = Prisma.DbNull;
+    else if (typeof body.customArt === "object" && !Array.isArray(body.customArt) && JSON.stringify(body.customArt).length <= 4000) {
+      data.customArt = body.customArt;
+    } else {
+      res.status(400).json({ success: false, error: "Invalid customArt" });
+      return;
+    }
+  }
+  if (Object.keys(data).length === 0) {
+    res.status(400).json({ success: false, error: "Nothing to update" });
+    return;
+  }
+  const r = await prisma.userSavedCard.updateMany({
+    where: { userId: req.user!.id, status: "ACTIVE", last4, bankName: { equals: bankName, mode: "insensitive" } },
+    data: data as any,
+  });
+  res.status(200).json({ success: true, updated: r.count });
 });

@@ -802,6 +802,10 @@ model UserSavedCard {
   isDefault Boolean @default(false)
   status    String  @default("ACTIVE") // ACTIVE | REVOKED
 
+  /// Card Art the user picked (library art id) and/or the custom studio design; both follow the account.
+  artId     String?
+  customArt Json?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
