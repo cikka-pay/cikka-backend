@@ -1,8 +1,8 @@
-import { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { prisma } from "../config/prisma";
+import { NextFunction, Request, Response } from "express";
 import { config } from "../config/env";
+import { prisma } from "../config/prisma";
 import { asyncHandler } from "../utils/asyncHandler";
 import { signAdminToken } from "../utils/jwt";
 import {
@@ -19,23 +19,7 @@ import {
   subscribePanelSupportEvents,
   subscribeUserSupportEvents,
 } from "../utils/supportBus";
-
-/**
- * In-app notifications for ticket replies/resolution. The UserNotification
- * table is not on main yet, so this records the event in logs only; the
- * customer is still informed by email. Swap for the real helper once the
- * notifications module lands on main.
- */
-async function createUserNotificationSafely(input: {
-  userId: string;
-  category: string;
-  title: string;
-  body: string;
-  actionLabel?: string;
-  metadata?: Record<string, unknown>;
-}): Promise<void> {
-  console.log(`[support] notification (in-app pending) user=${input.userId} title="${input.title}"`);
-}
+import { createUserNotificationSafely } from "../utils/userNotifications";
 
 /**
  * Verify a Resend (Svix) webhook signature.
@@ -334,7 +318,7 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
         where: { id: userId },
         data: { email: cleanEmail },
       })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   const cleanAttachments = Array.isArray(attachments)
@@ -378,7 +362,7 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
         metadata: { ticketNumber, category: ticket.category, subject: ticket.subject },
       },
     })
-    .catch(() => {});
+    .catch(() => { });
 
   const recipientEmail = (isValidTicketEmail ? cleanEmail : "") || user?.email || "";
   if (recipientEmail) {
@@ -416,13 +400,13 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
     updatedAt: ticket.updatedAt.toISOString(),
     message: firstMsg
       ? {
-          id: firstMsg.id,
-          senderType: firstMsg.senderType,
-          senderId: firstMsg.senderId,
-          senderName: firstMsg.senderName,
-          body: firstMsg.body,
-          createdAt: firstMsg.createdAt.toISOString(),
-        }
+        id: firstMsg.id,
+        senderType: firstMsg.senderType,
+        senderId: firstMsg.senderId,
+        senderName: firstMsg.senderName,
+        body: firstMsg.body,
+        createdAt: firstMsg.createdAt.toISOString(),
+      }
       : undefined,
   });
 
@@ -768,8 +752,8 @@ export const listSupportTickets = asyncHandler(async (req: Request, res: Respons
     prisma.supportTicket.count({ where: { status: "RESOLVED" } }),
     req.admin?.id
       ? prisma.supportTicket.count({
-          where: { assignedToId: req.admin.id, status: { in: ["OPEN", "IN_PROGRESS"] } },
-        })
+        where: { assignedToId: req.admin.id, status: { in: ["OPEN", "IN_PROGRESS"] } },
+      })
       : Promise.resolve(0),
   ]);
 
@@ -940,7 +924,7 @@ export const replyToSupportTicket = asyncHandler(async (req: Request, res: Respo
     body: resolvedBody.slice(0, 140),
     actionLabel: "View Ticket",
     metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
-  }).catch(() => {});
+  }).catch(() => { });
 
   emitSupportEvent({
     type: "ticket_reply",
@@ -1006,7 +990,7 @@ export const resolveSupportTicket = asyncHandler(async (req: Request, res: Respo
     body: resolutionNote || `Your support request "${ticket.subject}" has been marked resolved.`,
     actionLabel: "View",
     metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
-  }).catch(() => {});
+  }).catch(() => { });
 
   emitSupportEvent({
     type: "ticket_status",
@@ -1017,13 +1001,13 @@ export const resolveSupportTicket = asyncHandler(async (req: Request, res: Respo
     updatedAt: updated.updatedAt.toISOString(),
     message: createdNote
       ? {
-          id: createdNote.id,
-          senderType: createdNote.senderType,
-          senderId: createdNote.senderId,
-          senderName: createdNote.senderName,
-          body: createdNote.body,
-          createdAt: createdNote.createdAt.toISOString(),
-        }
+        id: createdNote.id,
+        senderType: createdNote.senderType,
+        senderId: createdNote.senderId,
+        senderName: createdNote.senderName,
+        body: createdNote.body,
+        createdAt: createdNote.createdAt.toISOString(),
+      }
       : undefined,
   });
 
@@ -1061,6 +1045,23 @@ export const updateSupportTicketStatus = asyncHandler(async (req: Request, res: 
     },
   });
 
+  const statusLabelMap: Record<string, string> = {
+    OPEN: "Reopened",
+    IN_PROGRESS: "In Progress",
+    RESOLVED: "Resolved",
+    CLOSED: "Closed",
+  };
+  const label = statusLabelMap[updated.status] || updated.status;
+
+  await createUserNotificationSafely({
+    userId: updated.userId,
+    category: "system",
+    title: `Ticket ${label} · ${updated.ticketNumber}`,
+    body: `Your support request "${ticket.subject}" is now ${label.toLowerCase()}.`,
+    actionLabel: "View",
+    metadata: { ticketId: updated.id, ticketNumber: updated.ticketNumber, status: updated.status, actionScreen: "help-center" },
+  }).catch(() => { });
+
   emitSupportEvent({
     type: "ticket_status",
     ticketId: updated.id,
@@ -1079,12 +1080,12 @@ export const listSupportUsers = asyncHandler(async (req: Request, res: Response)
   const search = String(req.query.search || "").trim();
   const where: any = search
     ? {
-        OR: [
-          { name: { contains: search, mode: "insensitive" } },
-          { phone: { contains: search, mode: "insensitive" } },
-          { email: { contains: search, mode: "insensitive" } },
-        ],
-      }
+      OR: [
+        { name: { contains: search, mode: "insensitive" } },
+        { phone: { contains: search, mode: "insensitive" } },
+        { email: { contains: search, mode: "insensitive" } },
+      ],
+    }
     : {};
 
   const users = await prisma.user.findMany({
@@ -1596,17 +1597,17 @@ export const listEmailPreviews = asyncHandler(async (_req: Request, res: Respons
       subject: resolvedSubject,
       html: isStatus
         ? buildSupportReplyHtml({
-            userName: sampleVars.firstName,
-            ticketNumber: sampleVars.ticketNumber,
-            subject: resolvedSubject,
-            body: resolvedBody,
-          })
+          userName: sampleVars.firstName,
+          ticketNumber: sampleVars.ticketNumber,
+          subject: resolvedSubject,
+          body: resolvedBody,
+        })
         : buildSupportAutoAckHtml({
-            ticketNumber: sampleVars.ticketNumber,
-            topicTitle: tpl.title,
-            subject: resolvedSubject,
-            body: resolvedBody,
-          }),
+          ticketNumber: sampleVars.ticketNumber,
+          topicTitle: tpl.title,
+          subject: resolvedSubject,
+          body: resolvedBody,
+        }),
     };
   });
 
