@@ -1,5 +1,7 @@
 import { Router } from "express";
 import * as c from "../controllers/admin-notifications.controller";
+import { uploadNotificationImageHandler } from "../controllers/files.controller";
+import { createUpload, handleMulterError, IMAGE_MIMES } from "../middleware/upload.middleware";
 
 // Mounted at /api/admin/notifications — admin JWT is enforced by the parent admin router.
 const router = Router();
@@ -21,5 +23,10 @@ router.put("/settings", c.putSettings);
 router.get("/campaigns", c.campaigns);
 router.post("/campaigns", c.postCampaign);
 router.post("/campaigns/:id/cancel", c.postCancelCampaign);
+
+// Campaign photo (multipart field "file"). /uploads/* only accepts seller and app-user tokens.
+const campaignImage = createUpload({ field: "file", maxSizeMB: 5, allowedMimes: IMAGE_MIMES }).single;
+router.post("/media", campaignImage, uploadNotificationImageHandler);
+router.use(handleMulterError);
 
 export default router;

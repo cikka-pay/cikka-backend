@@ -99,8 +99,20 @@ async function interestSignals(): Promise<SignalRow[]> {
 
 interface CatAudience { cat: string; interested: Set<string>; buyers: Set<string>; browsedOnly: Set<string>; prevInterested: number }
 
+/** Categories the Mall shows right now: at least one ACTIVE product from a seller who is not suspended. */
+async function liveMallCategories(): Promise<Set<string>> {
+  const rows = await prisma.product.findMany({
+    where: { status: "ACTIVE", seller: { isSuspended: false }, category: { not: null } },
+    select: { category: true },
+    distinct: ["category"],
+  });
+  return new Set(rows.map((r) => canonicalCategory(r.category)).filter((c): c is string => c !== null));
+}
+
 async function categoryAudiences(): Promise<{ engaged: Set<string>; cats: CatAudience[] }> {
-  const signals = await interestSignals();
+  const [allSignals, live] = await Promise.all([interestSignals(), liveMallCategories()]);
+  // Old views / purchases of categories the Mall no longer sells don't create segments or count as active shoppers.
+  const signals = allSignals.filter((s) => live.has(s.cat));
   const cut = Date.now() - INTEREST_WINDOW_DAYS * DAY_MS;
   const byCat = new Map<string, { cur: SignalRow[]; prev: Set<string> }>();
   const engaged = new Set<string>();
@@ -180,8 +192,8 @@ async function resolveSegmentUserIds(segmentId: string): Promise<{ name: string;
 
 /* ─────────────────────────── unpaid bills ─────────────────────────── */
 
-/** A bill is outstanding when an amount is due and nothing was paid since the bill was generated/fetched. */
-const UNPAID_SQL = Prisma.sql`(c."billAmount" > 0 AND (c."lastPaidAt" IS NULL OR c."lastPaidAt" < COALESCE(c."billDate", c."lastFetchedAt", c."createdAt")))`;
+/** Same rule as the app and the bill reminders: payments reduce billAmount, so anything left (part payment too) is unpaid. */
+const UNPAID_SQL = Prisma.sql`(c."billAmount" > 0)`;
 const BILL_WINDOW_DAYS = 30;
 export const BILL_BUCKETS = [
   { id: "bills:unpaid", label: "Unpaid bills · all", min: -99999, max: 99999 },
@@ -192,53 +204,63 @@ export const BILL_BUCKETS = [
 ];
 
 /**
- * Per user with a tracked credit-card bill (CardBillCache, due within the last 30 / next 45 days):
- * `paid` = nothing outstanding; otherwise `days` = days until (negative = past) the earliest unpaid due date.
+ * One row per user with a tracked credit-card bill (CardBillCache, due within the last 30 / next 45 days):
+ * `unpaid` = something outstanding; `days` = days until (negative = past) the earliest unpaid due date.
+ * CEIL matches the app's "days left", so a bill due today is not shown as overdue.
  */
-async function billTracking(): Promise<{ userId: string; days: number; paid: boolean }[]> {
-  const rows = await prisma.$queryRaw<{ userId: string; days: number | null; unpaid: boolean }[]>(Prisma.sql`
-    SELECT c."userId" AS "userId",
-           MIN(FLOOR(EXTRACT(EPOCH FROM (c."dueDate" - now())) / 86400)) FILTER (WHERE ${UNPAID_SQL})::int AS days,
-           COALESCE(bool_or(${UNPAID_SQL}), false) AS unpaid
-    FROM "card_bill_cache" c
-    WHERE c."dueDate" IS NOT NULL
-      AND c."dueDate" >= now() - (${BILL_WINDOW_DAYS} * interval '1 day')
-      AND c."dueDate" <= now() + interval '45 days'
-    GROUP BY c."userId"
-  `);
-  return rows.map((r) => ({ userId: r.userId, days: r.days ?? 0, paid: !r.unpaid }));
+const TRACKED_BILLS_SQL = Prisma.sql`
+  SELECT c."userId" AS "userId",
+         MIN(CEIL(EXTRACT(EPOCH FROM (c."dueDate" - now())) / 86400)) FILTER (WHERE ${UNPAID_SQL})::int AS days,
+         bool_or(${UNPAID_SQL}) AS unpaid
+  FROM "card_bill_cache" c
+  WHERE c."dueDate" IS NOT NULL
+    AND c."dueDate" >= now() - (${BILL_WINDOW_DAYS} * interval '1 day')
+    AND c."dueDate" <= now() + interval '45 days'
+  GROUP BY c."userId"
+`;
+
+/** Recipients of a bulk bill reminder. Only used when sending; the dashboard never receives these ids. */
+async function unpaidBillUsers(): Promise<{ userId: string; days: number }[]> {
+  return prisma.$queryRaw<{ userId: string; days: number }[]>(
+    Prisma.sql`SELECT t."userId", t.days FROM (${TRACKED_BILLS_SQL}) t WHERE t.unpaid`);
 }
 
-async function unpaidBillUsers() {
-  return (await billTracking()).filter((r) => !r.paid);
-}
-
+/** Totals only: the database does the counting and returns a single row, however many users there are. */
 export async function getBillsOverview() {
-  const [tracking, totalUsers, pushRows] = await Promise.all([
-    billTracking(),
+  const bucketCounts = BILL_BUCKETS.map((b, i) => {
+    const inBucket = Prisma.sql`t.unpaid AND t.days BETWEEN ${b.min} AND ${b.max}`;
+    return Prisma.sql`
+      COUNT(*) FILTER (WHERE ${inBucket})::int AS ${Prisma.raw(`n${i}`)},
+      COUNT(*) FILTER (WHERE ${inBucket} AND t.push)::int AS ${Prisma.raw(`p${i}`)}`;
+  });
+  const [rows, totalUsers] = await Promise.all([
+    prisma.$queryRaw<Record<string, number>[]>(Prisma.sql`
+      SELECT COUNT(*)::int AS tracked,
+             COUNT(*) FILTER (WHERE t.unpaid)::int AS unpaid,
+             COUNT(*) FILTER (WHERE t.unpaid AND t.push)::int AS "unpaidPush",
+             ${Prisma.join(bucketCounts)}
+      FROM (
+        SELECT b.*, EXISTS (SELECT 1 FROM "UserPushToken" k WHERE k."userId" = b."userId" AND k."isActive") AS push
+        FROM (${TRACKED_BILLS_SQL}) b
+      ) t`),
     prisma.user.count(),
-    prisma.userPushToken.groupBy({ by: ["userId"], where: { isActive: true } }),
   ]);
-  const hasPush = new Set(pushRows.map((r) => r.userId));
-  const unpaid = tracking.filter((r) => !r.paid);
+  const n = rows[0];
   return {
     windowDays: BILL_WINDOW_DAYS,
     // % of ALL users who have a bill being tracked (were sent a due reminder in the window)
-    trackedPercentOfUsers: pct(tracking.length, totalUsers),
+    trackedPercentOfUsers: pct(n.tracked, totalUsers),
     // Of users with a tracked bill:
-    paidPercent: pct(tracking.length - unpaid.length, tracking.length),
-    unpaidPercent: pct(unpaid.length, tracking.length),
-    unpaidReachPercent: pct(unpaid.filter((r) => hasPush.has(r.userId)).length, unpaid.length),
-    buckets: BILL_BUCKETS.map((b) => {
-      const inB = unpaid.filter((r) => r.days >= b.min && r.days <= b.max);
-      return {
-        id: b.id,
-        label: b.label,
-        percent: pct(inB.length, tracking.length),
-        reachPercent: pct(inB.filter((r) => hasPush.has(r.userId)).length, inB.length),
-        hasAudience: inB.length > 0,
-      };
-    }),
+    paidPercent: pct(n.tracked - n.unpaid, n.tracked),
+    unpaidPercent: pct(n.unpaid, n.tracked),
+    unpaidReachPercent: pct(n.unpaidPush, n.unpaid),
+    buckets: BILL_BUCKETS.map((b, i) => ({
+      id: b.id,
+      label: b.label,
+      percent: pct(n[`n${i}`], n.tracked),
+      reachPercent: pct(n[`p${i}`], n[`n${i}`]),
+      hasAudience: n[`n${i}`] > 0,
+    })),
     sampleTitle: "Your card bill is due soon",
     sampleBody: "Pay on time with Cikka Pay and earn CI Points + cashback on every bill.",
   };
@@ -341,6 +363,7 @@ export async function listCampaigns(opts: { status?: string; q?: string; limit?:
 const MAX_TITLE = 65;
 const MAX_BODY = 240;
 const ALLOWED_SCREENS = new Set([
+  "mall", "rewards", "home",
   "wallet", "complete-profile", "orders", "my-coupons", "payment-history", "mall-product",
   "reward-product", "security-settings", "profile", "notifications", "pay",
 ]);
@@ -444,6 +467,9 @@ async function sentToday(): Promise<number> {
 
 function screenToUrl(screen: string | null): string | undefined {
   switch (screen) {
+    case "mall": return "cikka://mall";
+    case "rewards": return "cikka://rewards";
+    case "home": return "cikka://home";
     case "wallet": return "cikka://wallet/main";
     case "orders": return "cikka://orders";
     case "my-coupons": return "cikka://wallet/vouchers";

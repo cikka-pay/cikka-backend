@@ -13,7 +13,8 @@ const IMAGE_FOLDERS = ["images", "products", "logos", "avatars", "reviews"] as c
  * "kyc/" or "documents/" folder) is never reachable through the public file routes.
  */
 // "returns" = damage-claim evidence photos (seller dashboard + buyer app render them via /files/returns/...).
-export const PUBLIC_FOLDERS: readonly string[] = [...IMAGE_FOLDERS, "returns"];
+// "notifications" = campaign photos (the phone fetches them with no token); only admins can upload there.
+export const PUBLIC_FOLDERS: readonly string[] = [...IMAGE_FOLDERS, "returns", "notifications"];
 export function isPublicKey(key: string): boolean {
   const first = String(key || "").replace(/^\/+/, "").split("/")[0];
   return PUBLIC_FOLDERS.includes(first);
@@ -76,6 +77,18 @@ export const uploadImageHandler = asyncHandler(async (req: Request, res: Respons
   const entityId = req.seller ? `seller-${req.seller.id}` : req.user ? `user-${req.user.id}` : 'guest';
 
   const result = await uploadFile({ file: req.file, folder: requested, entityId });
+  res.status(201).json({ url: result.url, key: result.key });
+});
+
+// POST /admin/notifications/media — multipart field "file"; notification admin only. Returns { url, key }.
+export const uploadNotificationImageHandler = asyncHandler(async (req: Request, res: Response) => {
+  const sniffed = req.file ? sniffImageMime(req.file.buffer) : null;
+  if (!req.file || !sniffed) {
+    res.status(400).json({ error: "Upload a JPEG, PNG, WebP or GIF image" });
+    return;
+  }
+  req.file.mimetype = sniffed;
+  const result = await uploadFile({ file: req.file, folder: "notifications", entityId: `admin-${req.admin!.id}` });
   res.status(201).json({ url: result.url, key: result.key });
 });
 
