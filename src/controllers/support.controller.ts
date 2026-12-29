@@ -919,11 +919,11 @@ export const replyToSupportTicket = asyncHandler(async (req: Request, res: Respo
 
   await createUserNotificationSafely({
     userId: ticket.userId,
-    category: "system",
+    category: "communication",
     title: `Support Reply · ${ticket.ticketNumber}`,
     body: resolvedBody.slice(0, 140),
     actionLabel: "View Ticket",
-    metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
+    metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-support" },
   }).catch(() => { });
 
   emitSupportEvent({
@@ -985,11 +985,11 @@ export const resolveSupportTicket = asyncHandler(async (req: Request, res: Respo
 
   await createUserNotificationSafely({
     userId: ticket.userId,
-    category: "system",
+    category: "communication",
     title: `Ticket Resolved · ${ticket.ticketNumber}`,
     body: resolutionNote || `Your support request "${ticket.subject}" has been marked resolved.`,
     actionLabel: "View",
-    metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
+    metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-support" },
   }).catch(() => { });
 
   emitSupportEvent({
@@ -1055,11 +1055,11 @@ export const updateSupportTicketStatus = asyncHandler(async (req: Request, res: 
 
   await createUserNotificationSafely({
     userId: updated.userId,
-    category: "system",
+    category: "communication",
     title: `Ticket ${label} · ${updated.ticketNumber}`,
     body: `Your support request "${ticket.subject}" is now ${label.toLowerCase()}.`,
     actionLabel: "View",
-    metadata: { ticketId: updated.id, ticketNumber: updated.ticketNumber, status: updated.status, actionScreen: "help-center" },
+    metadata: { ticketId: updated.id, ticketNumber: updated.ticketNumber, status: updated.status, actionScreen: "help-support" },
   }).catch(() => { });
 
   emitSupportEvent({
