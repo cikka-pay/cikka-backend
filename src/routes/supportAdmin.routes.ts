@@ -1,14 +1,16 @@
 import { staffLoginIpLimit, staffLoginIdentLimit } from "../middleware/apiLimits";
-import { Router } from "express";
+import { NextFunction, Request, Response, Router } from "express";
 import { requireAdminAuth } from "../middleware/auth.middleware";
 import {
   supportAdminLogin,
   getSupportAdminMe,
   requireSupportRole,
   listSupportTickets,
+  streamPanelSupportEvents,
   getSupportTicketDetail,
   replyToSupportTicket,
   resolveSupportTicket,
+  updateSupportTicketStatus,
   listSupportUsers,
   getSupportUserDetail,
   listUserMovements,
@@ -35,13 +37,28 @@ const ADMIN_ONLY_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD"];
 
 router.post("/login", staffLoginIpLimit, staffLoginIdentLimit, supportAdminLogin);
 
+// Allow ?token= query param on SSE stream for browser EventSource clients
+router.use((req: Request, _res: Response, next: NextFunction) => {
+  if (
+    req.path === "/tickets/stream" &&
+    !req.headers.authorization &&
+    typeof req.query.token === "string" &&
+    req.query.token.trim()
+  ) {
+    req.headers.authorization = `Bearer ${req.query.token.trim()}`;
+  }
+  next();
+});
+
 router.use(requireAdminAuth);
 
 router.get("/me", getSupportAdminMe);
 router.get("/tickets", requireSupportRole(ALL_SUPPORT_ROLES), listSupportTickets);
+router.get("/tickets/stream", requireSupportRole(ALL_SUPPORT_ROLES), streamPanelSupportEvents);
 router.get("/tickets/:id", requireSupportRole(ALL_SUPPORT_ROLES), getSupportTicketDetail);
 router.post("/tickets/:id/reply", requireSupportRole(AGENT_AND_LEAD_ROLES), replyToSupportTicket);
 router.patch("/tickets/:id/resolve", requireSupportRole(AGENT_AND_LEAD_ROLES), resolveSupportTicket);
+router.patch("/tickets/:id/status", requireSupportRole(AGENT_AND_LEAD_ROLES), updateSupportTicketStatus);
 
 router.get("/users", requireSupportRole(ALL_SUPPORT_ROLES), listSupportUsers);
 router.get("/users/:userId", requireSupportRole(ALL_SUPPORT_ROLES), getSupportUserDetail);

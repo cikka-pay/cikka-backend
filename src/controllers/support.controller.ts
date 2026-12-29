@@ -14,6 +14,11 @@ import {
   sendSupportReplyEmail,
   sendSupportTeamInviteEmail,
 } from "../utils/resend";
+import {
+  emitSupportEvent,
+  subscribePanelSupportEvents,
+  subscribeUserSupportEvents,
+} from "../utils/supportBus";
 
 /**
  * In-app notifications for ticket replies/resolution. The UserNotification
@@ -401,6 +406,26 @@ export const createUserTicket = asyncHandler(async (req: Request, res: Response)
     });
   }
 
+  const firstMsg = ticket.messages?.[0];
+  emitSupportEvent({
+    type: "ticket_created",
+    ticketId: ticket.id,
+    ticketNumber: ticket.ticketNumber,
+    userId,
+    status: ticket.status,
+    updatedAt: ticket.updatedAt.toISOString(),
+    message: firstMsg
+      ? {
+          id: firstMsg.id,
+          senderType: firstMsg.senderType,
+          senderId: firstMsg.senderId,
+          senderName: firstMsg.senderName,
+          body: firstMsg.body,
+          createdAt: firstMsg.createdAt.toISOString(),
+        }
+      : undefined,
+  });
+
   res.status(201).json({ success: true, ticket });
 });
 
@@ -411,8 +436,17 @@ export const getMyTickets = asyncHandler(async (req: Request, res: Response) => 
     return;
   }
 
+  const statusRaw = typeof req.query.status === "string" ? req.query.status.trim().toUpperCase() : "";
+  const allowedStatuses = new Set(["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"]);
+  const where: any = { userId };
+  if (statusRaw && statusRaw !== "ALL") {
+    const parts = statusRaw.split(",").map((s) => s.trim()).filter((s) => allowedStatuses.has(s));
+    if (parts.length === 1) where.status = parts[0];
+    else if (parts.length > 1) where.status = { in: parts };
+  }
+
   const tickets = await prisma.supportTicket.findMany({
-    where: { userId },
+    where,
     include: {
       messages: { orderBy: { createdAt: "asc" } },
     },
@@ -422,6 +456,155 @@ export const getMyTickets = asyncHandler(async (req: Request, res: Response) => 
 
   res.json({ success: true, tickets });
 });
+
+export const getMyTicketDetail = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Unauthorized" });
+    return;
+  }
+
+  const { id } = req.params;
+  const ticket = await prisma.supportTicket.findFirst({
+    where: { id, userId },
+    include: {
+      messages: { orderBy: { createdAt: "asc" } },
+    },
+  });
+
+  if (!ticket) {
+    res.status(404).json({ success: false, error: "Ticket not found" });
+    return;
+  }
+
+  res.json({ success: true, ticket });
+});
+
+export const replyToMyTicket = asyncHandler(async (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Unauthorized" });
+    return;
+  }
+
+  const { id } = req.params;
+  const body = String(req.body?.body || req.body?.message || "").trim();
+  if (!body) {
+    res.status(400).json({ success: false, error: "Reply message cannot be empty" });
+    return;
+  }
+  if (body.length > 4000) {
+    res.status(400).json({ success: false, error: "Reply message is too long" });
+    return;
+  }
+
+  const existing = await prisma.supportTicket.findFirst({
+    where: { id, userId },
+    include: { user: { select: { name: true } } },
+  });
+  if (!existing) {
+    res.status(404).json({ success: false, error: "Ticket not found" });
+    return;
+  }
+
+  const nextStatus =
+    existing.status === "RESOLVED" || existing.status === "CLOSED" ? "OPEN" : existing.status;
+
+  const [message, updatedTicket] = await prisma.$transaction([
+    prisma.supportTicketMessage.create({
+      data: {
+        ticketId: existing.id,
+        senderType: "USER",
+        senderId: userId,
+        senderName: existing.user?.name || "Cikka User",
+        body,
+      },
+    }),
+    prisma.supportTicket.update({
+      where: { id: existing.id },
+      data: { status: nextStatus, updatedAt: new Date() },
+      select: { id: true, ticketNumber: true, status: true, updatedAt: true },
+    }),
+  ]);
+
+  emitSupportEvent({
+    type: "ticket_reply",
+    ticketId: existing.id,
+    ticketNumber: existing.ticketNumber,
+    userId,
+    status: updatedTicket.status,
+    updatedAt: updatedTicket.updatedAt.toISOString(),
+    message: {
+      id: message.id,
+      senderType: message.senderType,
+      senderId: message.senderId,
+      senderName: message.senderName,
+      body: message.body,
+      createdAt: message.createdAt.toISOString(),
+    },
+  });
+
+  res.status(201).json({ success: true, message, ticket: updatedTicket });
+});
+
+export const streamUserSupportEvents = (req: Request, res: Response) => {
+  const userId = req.user?.id;
+  if (!userId) {
+    res.status(401).json({ success: false, error: "Unauthorized" });
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+  const unsubscribe = subscribeUserSupportEvents(userId, (payload) => {
+    res.write(`event: support\ndata: ${JSON.stringify(payload)}\n\n`);
+  });
+
+  const heartbeat = setInterval(() => {
+    res.write(`: ping\n\n`);
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    res.end();
+  });
+};
+
+export const streamPanelSupportEvents = (req: Request, res: Response) => {
+  if (!req.admin?.id) {
+    res.status(401).json({ success: false, error: "Unauthorized" });
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+  const unsubscribe = subscribePanelSupportEvents((payload) => {
+    res.write(`event: support\ndata: ${JSON.stringify(payload)}\n\n`);
+  });
+
+  const heartbeat = setInterval(() => {
+    res.write(`: ping\n\n`);
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    res.end();
+  });
+};
 
 export const trackUserActivity = asyncHandler(async (req: Request, res: Response) => {
   const userId = req.user?.id;
@@ -729,7 +912,7 @@ export const replyToSupportTicket = asyncHandler(async (req: Request, res: Respo
     emailed = Boolean((emailRes as any)?.success);
   }
 
-  const [message] = await prisma.$transaction([
+  const [message, updatedTicket] = await prisma.$transaction([
     prisma.supportTicketMessage.create({
       data: {
         ticketId: ticket.id,
@@ -759,6 +942,23 @@ export const replyToSupportTicket = asyncHandler(async (req: Request, res: Respo
     metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
   }).catch(() => {});
 
+  emitSupportEvent({
+    type: "ticket_reply",
+    ticketId: ticket.id,
+    ticketNumber: ticket.ticketNumber,
+    userId: ticket.userId,
+    status: updatedTicket.status,
+    updatedAt: updatedTicket.updatedAt.toISOString(),
+    message: {
+      id: message.id,
+      senderType: message.senderType,
+      senderId: message.senderId,
+      senderName: message.senderName,
+      body: message.body,
+      createdAt: message.createdAt.toISOString(),
+    },
+  });
+
   res.status(201).json({
     success: true,
     message,
@@ -786,8 +986,9 @@ export const resolveSupportTicket = asyncHandler(async (req: Request, res: Respo
     },
   });
 
+  let createdNote: any = null;
   if (resolutionNote) {
-    await prisma.supportTicketMessage.create({
+    createdNote = await prisma.supportTicketMessage.create({
       data: {
         ticketId: id,
         senderType: "AGENT",
@@ -806,6 +1007,68 @@ export const resolveSupportTicket = asyncHandler(async (req: Request, res: Respo
     actionLabel: "View",
     metadata: { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, actionScreen: "help-center" },
   }).catch(() => {});
+
+  emitSupportEvent({
+    type: "ticket_status",
+    ticketId: ticket.id,
+    ticketNumber: ticket.ticketNumber,
+    userId: ticket.userId,
+    status: updated.status,
+    updatedAt: updated.updatedAt.toISOString(),
+    message: createdNote
+      ? {
+          id: createdNote.id,
+          senderType: createdNote.senderType,
+          senderId: createdNote.senderId,
+          senderName: createdNote.senderName,
+          body: createdNote.body,
+          createdAt: createdNote.createdAt.toISOString(),
+        }
+      : undefined,
+  });
+
+  res.json({ success: true, ticket: updated });
+});
+
+export const updateSupportTicketStatus = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const adminId = req.admin?.id || "support-agent";
+  const nextStatus = String(req.body?.status || "").trim().toUpperCase();
+  const allowed = new Set(["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"]);
+
+  if (!allowed.has(nextStatus)) {
+    res.status(400).json({
+      success: false,
+      error: "Invalid status. Allowed: OPEN, IN_PROGRESS, RESOLVED, CLOSED",
+    });
+    return;
+  }
+
+  const ticket = await prisma.supportTicket.findUnique({ where: { id } });
+  if (!ticket) {
+    res.status(404).json({ success: false, error: "Ticket not found" });
+    return;
+  }
+
+  const isClosing = nextStatus === "RESOLVED" || nextStatus === "CLOSED";
+  const updated = await prisma.supportTicket.update({
+    where: { id },
+    data: {
+      status: nextStatus,
+      resolvedBy: isClosing ? adminId : null,
+      resolvedAt: isClosing ? ticket.resolvedAt || new Date() : null,
+      assignedToId: ticket.assignedToId || adminId,
+    },
+  });
+
+  emitSupportEvent({
+    type: "ticket_status",
+    ticketId: updated.id,
+    ticketNumber: updated.ticketNumber,
+    userId: updated.userId,
+    status: updated.status,
+    updatedAt: updated.updatedAt.toISOString(),
+  });
 
   res.json({ success: true, ticket: updated });
 });
@@ -1281,7 +1544,16 @@ export const assignSupportTicket = asyncHandler(async (req: Request, res: Respon
   const ticket = await prisma.supportTicket.update({
     where: { id },
     data: { assignedToId: assignedToId ? String(assignedToId) : null },
-    select: { id: true, ticketNumber: true, assignedToId: true, status: true },
+    select: { id: true, ticketNumber: true, userId: true, assignedToId: true, status: true, updatedAt: true },
+  });
+
+  emitSupportEvent({
+    type: "ticket_status",
+    ticketId: ticket.id,
+    ticketNumber: ticket.ticketNumber,
+    userId: ticket.userId,
+    status: ticket.status,
+    updatedAt: ticket.updatedAt.toISOString(),
   });
 
   res.json({ success: true, ticket });
@@ -1400,7 +1672,7 @@ export const handleInboundSupportEmail = asyncHandler(async (req: Request, res: 
   }
 
   const cleanBody = stripQuotedEmailReply(rawText) || "(Empty email reply)";
-  const [message] = await prisma.$transaction([
+  const [message, updatedTicket] = await prisma.$transaction([
     prisma.supportTicketMessage.create({
       data: {
         ticketId: ticket.id,
