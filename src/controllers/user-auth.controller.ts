@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { ensureReferralCode } from "../services/referral.service";
 import { asyncHandler } from "../utils/asyncHandler";
 import { AUTH_ERRORS } from "../constants/errors";
+import { ACCOUNT_LOCKED_MESSAGE } from "../services/accountDeletion.service";
 import {
   sendUserOtpService,
   resendUserOtpService,
@@ -10,12 +11,24 @@ import {
   updateUserProfileService,
 } from "../services/user-auth.service";
 
+/** Account in its deletion grace period: a clear 403 instead of a generic 500. */
+function sendAccountLocked(res: Response) {
+  res.status(403).json({ error: ACCOUNT_LOCKED_MESSAGE, code: "ACCOUNT_PENDING_DELETION" });
+}
+const isLocked = (err: any) => err?.message === ACCOUNT_LOCKED_MESSAGE;
+
 /**
  * Mobile App Auth: Send OTP to user phone
  */
 export const userSendOtp = asyncHandler(async (req: Request, res: Response) => {
   const { phone: phoneRaw } = req.body;
-  const result: any = await sendUserOtpService(phoneRaw);
+  let result: any;
+  try {
+    result = await sendUserOtpService(phoneRaw);
+  } catch (err: any) {
+    if (isLocked(err)) return sendAccountLocked(res);
+    throw err;
+  }
   const { otp, isDev, isExistingUser, isVerified } = result;
 
   res.status(200).json({
@@ -35,7 +48,14 @@ export const userSendOtp = asyncHandler(async (req: Request, res: Response) => {
  */
 export const userResendOtp = asyncHandler(async (req: Request, res: Response) => {
   const { phone: phoneRaw, retryType } = req.body;
-  const { otp, isDev, message } = await resendUserOtpService(phoneRaw, retryType);
+  let resent: any;
+  try {
+    resent = await resendUserOtpService(phoneRaw, retryType);
+  } catch (err: any) {
+    if (isLocked(err)) return sendAccountLocked(res);
+    throw err;
+  }
+  const { otp, isDev, message } = resent;
 
   res.status(200).json({
     message,
@@ -65,6 +85,7 @@ export const userVerifyOtp = asyncHandler(async (req: Request, res: Response) =>
       referralStatus: result.referralStatus,
     });
   } catch (err: any) {
+    if (isLocked(err)) return sendAccountLocked(res);
     res.status(400).json({ error: err.message || AUTH_ERRORS.INVALID_OTP });
   }
 });

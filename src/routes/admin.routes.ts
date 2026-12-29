@@ -39,8 +39,10 @@ router.get("/onboarding/applications/:sellerId", adminOnboarding.getApplicationB
 router.patch("/onboarding/applications/:sellerId/status", adminOnboarding.updateApplicationStatus);
 router.patch("/onboarding/applications/:sellerId/verify-pan", adminOnboarding.verifyPanManually);
 router.post("/onboarding/applications/:sellerId/notify-missing-doc", adminOnboarding.notifyMissingDocument);
-router.delete("/onboarding/applications/:sellerId", adminOnboarding.deleteApplication);
-router.delete("/sellers/:sellerId", adminOnboarding.deleteApplication);
+router.delete("/onboarding/applications/:sellerId", requireSellerAdmin, adminOnboarding.deleteApplication);
+router.delete("/sellers/:sellerId", requireSellerAdmin, adminOnboarding.deleteApplication);
+router.post("/sellers/:sellerId/deactivate", requireSellerAdmin, adminOnboarding.deactivateSeller);
+router.delete("/products/:id", requireSellerAdmin, adminOnboarding.deleteProduct);
 
 // Approved Sellers
 router.get("/sellers/approved", adminOnboarding.getApprovedSellers);

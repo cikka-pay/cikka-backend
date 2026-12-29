@@ -330,29 +330,92 @@ export const notifyMissingDocument = asyncHandler(async (req: Request, res: Resp
 export const deleteApplication = asyncHandler(async (req: Request, res: Response) => {
   const { sellerId } = req.params;
 
-  const seller = await prisma.seller.findUnique({
-    where: { id: sellerId },
-  });
-
+  const seller = await prisma.seller.findUnique({ where: { id: sellerId } });
   if (!seller) {
     res.status(404).json({ error: "Seller application not found" });
     return;
   }
 
-  // Safely delete all associated seller records in transaction
-  await prisma.$transaction([
-    prisma.notification.deleteMany({ where: { sellerId } }),
-    prisma.sellerAgreementConfig.deleteMany({ where: { sellerId } }),
-    prisma.sellerCommissionConfig.deleteMany({ where: { sellerId } }),
-    prisma.sellerSettings.deleteMany({ where: { sellerId } }),
-    prisma.sellerOnboarding.deleteMany({ where: { sellerId } }),
-    prisma.settlement.deleteMany({ where: { sellerId } }),
-    prisma.order.deleteMany({ where: { sellerId } }),
-    prisma.product.deleteMany({ where: { sellerId } }),
-    prisma.seller.delete({ where: { id: sellerId } }),
+  // A company with real trading history (orders / settlements) must never be erased: orders, returns and
+  // payouts are financial + legal records. The admin can deactivate it instead (POST /sellers/:id/deactivate).
+  const [orders, settlements] = await Promise.all([
+    prisma.order.count({ where: { sellerId } }),
+    prisma.settlement.count({ where: { sellerId } }),
   ]);
+  if (orders > 0 || settlements > 0) {
+    res.status(409).json({
+      error: `This company has ${orders} order(s) and ${settlements} settlement(s) on record, so it cannot be permanently deleted. Deactivate it instead: it is hidden from the Mall and blocked from selling, and its records stay intact.`,
+      code: "HAS_HISTORY",
+      orders,
+      settlements,
+    });
+    return;
+  }
 
-  res.json({ message: "Seller application permanently deleted", sellerId });
+  try {
+    // Products have no orders/returns here (checked above), so they and their variants can go with the company.
+    await prisma.$transaction([
+      prisma.notification.deleteMany({ where: { sellerId } }),
+      prisma.sellerAgreementConfig.deleteMany({ where: { sellerId } }),
+      prisma.sellerCommissionConfig.deleteMany({ where: { sellerId } }),
+      prisma.sellerSettings.deleteMany({ where: { sellerId } }),
+      prisma.sellerOnboarding.deleteMany({ where: { sellerId } }),
+      prisma.product.deleteMany({ where: { sellerId } }),
+      prisma.seller.delete({ where: { id: sellerId } }),
+    ]);
+  } catch (err: any) {
+    if (err?.code === "P2003") {
+      res.status(409).json({ error: "This company is still referenced by other records and cannot be deleted. Deactivate it instead.", code: "HAS_HISTORY" });
+      return;
+    }
+    throw err;
+  }
+
+  console.warn(`[admin] seller ${sellerId} (${seller.businessName || seller.phone}) permanently deleted by admin ${req.admin?.id ?? "?"}`);
+  res.json({ message: "Company permanently deleted", sellerId });
+});
+
+/** Take a company off the platform without destroying its records: suspended + all its products delisted. */
+export const deactivateSeller = asyncHandler(async (req: Request, res: Response) => {
+  const { sellerId } = req.params;
+  const reason = String(req.body?.reason || "Removed by Cikka admin").slice(0, 300);
+  const seller = await prisma.seller.findUnique({ where: { id: sellerId }, select: { id: true, businessName: true } });
+  if (!seller) {
+    res.status(404).json({ error: "Seller not found" });
+    return;
+  }
+  const [, delisted] = await prisma.$transaction([
+    prisma.seller.update({ where: { id: sellerId }, data: { isSuspended: true, suspendedAt: new Date(), suspensionReason: reason } }),
+    prisma.product.updateMany({ where: { sellerId, status: { not: "INACTIVE" } }, data: { status: "INACTIVE" } }),
+  ]);
+  console.warn(`[admin] seller ${sellerId} deactivated by admin ${req.admin?.id ?? "?"}: ${reason}`);
+  res.json({ message: "Company deactivated", sellerId, productsDelisted: delisted.count });
+});
+
+/**
+ * Admin removes a product. Never-sold products are deleted outright; a product that appears in any order or
+ * return is only delisted (INACTIVE) so order history, invoices and refunds keep working.
+ */
+export const deleteProduct = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const product = await prisma.product.findUnique({ where: { id }, select: { id: true, name: true, sellerId: true } });
+  if (!product) {
+    res.status(404).json({ error: "Product not found" });
+    return;
+  }
+  const [orderItems, returns] = await Promise.all([
+    prisma.orderItem.count({ where: { productId: id } }),
+    prisma.return.count({ where: { productId: id } }),
+  ]);
+  if (orderItems > 0 || returns > 0) {
+    await prisma.product.update({ where: { id }, data: { status: "INACTIVE" } });
+    console.warn(`[admin] product ${id} delisted (has order history) by admin ${req.admin?.id ?? "?"}`);
+    res.json({ action: "delisted", message: "This product has order history, so it was delisted (hidden from the Mall) instead of deleted.", productId: id });
+    return;
+  }
+  await prisma.product.delete({ where: { id } }); // variants cascade
+  console.warn(`[admin] product ${id} (${product.name}) deleted by admin ${req.admin?.id ?? "?"}`);
+  res.json({ action: "deleted", message: "Product deleted", productId: id });
 });
 
 export const getApprovedSellers = asyncHandler(async (req: Request, res: Response) => {
