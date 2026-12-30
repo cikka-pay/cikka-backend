@@ -173,7 +173,7 @@ const DEFAULT_TEMPLATES = [
     title: "Status: Closed – No Response",
     category: "STATUS_CLOSED",
     subject: "Ticket closed due to no response ({{ticketNumber}})",
-    body: "Hi [Customer Name],\n\nThanks for following up (Ticket ID: [Ticket ID]). As we haven't received a response, this ticket has been closed for now.\n\nWe can quickly re-check partner status upon your reply. Please share your issue details to re-open the request. We will assist you within 24 hours.\n\nWarm regards,\nTeam Cikka",
+    body: "Hi [Customer Name],\n\nThanks for following up (Ticket ID: [Ticket ID]). As we haven't received a response, this ticket has been closed for now.\n\nIf you still need help, please raise a new ticket from the Cikka app and mention this Ticket ID. We will assist you within 24 hours.\n\nWarm regards,\nTeam Cikka",
   },
 ];
 
@@ -285,6 +285,9 @@ async function pickAutoAssigneeId(): Promise<string | null> {
 
   return sorted[0].id;
 }
+
+const isTicketClosed = (status: string) => status === "RESOLVED" || status === "CLOSED";
+const CLOSED_TICKET_MESSAGE = "This ticket is resolved. Please raise a new ticket if you need more help.";
 
 // ── Mobile User Endpoints ─────────────────────────────────────────────────────
 
@@ -491,8 +494,11 @@ export const replyToMyTicket = asyncHandler(async (req: Request, res: Response) 
     return;
   }
 
-  const nextStatus =
-    existing.status === "RESOLVED" || existing.status === "CLOSED" ? "OPEN" : existing.status;
+  // A resolved ticket is final: a further problem needs a new ticket.
+  if (isTicketClosed(existing.status)) {
+    res.status(409).json({ success: false, error: CLOSED_TICKET_MESSAGE });
+    return;
+  }
 
   const [message, updatedTicket] = await prisma.$transaction([
     prisma.supportTicketMessage.create({
@@ -506,7 +512,7 @@ export const replyToMyTicket = asyncHandler(async (req: Request, res: Response) 
     }),
     prisma.supportTicket.update({
       where: { id: existing.id },
-      data: { status: nextStatus, updatedAt: new Date() },
+      data: { updatedAt: new Date() },
       select: { id: true, ticketNumber: true, status: true, updatedAt: true },
     }),
   ]);
@@ -1669,6 +1675,11 @@ export const handleInboundSupportEmail = asyncHandler(async (req: Request, res: 
 
   if (!ticket) {
     res.status(200).json({ success: true, ignored: true, reason: "Ticket not found" });
+    return;
+  }
+
+  if (isTicketClosed(ticket.status)) {
+    res.status(200).json({ success: true, ignored: true, reason: "Ticket is closed" });
     return;
   }
 
