@@ -312,15 +312,23 @@ export function shopifyProductToRow(p: ShopifyProductNode, rowNumber: number): N
 }
 
 /**
- * Values the seller picks on the preview screen for products whose Shopify data Cikka cannot use.
- * They fill only the gaps: a category or weight that is already fine is never replaced.
+ * Values the seller picks on the preview screen for products whose Shopify data Cikka cannot use:
+ * one per product (`overrides`, keyed by SKU), else the default for all. They fill only the gaps:
+ * a category or weight that is already fine is never replaced.
  */
-export function applyImportDefaults(rows: NormalizedRow[], input: { defaultCategory?: unknown; defaultWeightGrams?: unknown }): NormalizedRow[] {
-  const category = ALLOWED_CATEGORIES.find((c) => c === input?.defaultCategory);
-  const grams = Math.round(Number(input?.defaultWeightGrams));
-  const weight = grams > 0 && grams <= 100_000 ? String(grams) : "";
-  if (!category && !weight) return rows;
+export function applyImportDefaults(rows: NormalizedRow[], input: { defaultCategory?: unknown; defaultWeightGrams?: unknown; overrides?: unknown }): NormalizedRow[] {
+  const pickCategory = (v: unknown) => ALLOWED_CATEGORIES.find((c) => c === v);
+  const pickWeight = (v: unknown) => { const g = Math.round(Number(v)); return g > 0 && g <= 100_000 ? String(g) : ""; };
+  const own = new Map<string, { category?: unknown; weightGrams?: unknown }>(
+    Object.entries((input?.overrides ?? {}) as Record<string, any>).map(([sku, v]) => [sku.toUpperCase(), v ?? {}]),
+  );
+  const defaultCategory = pickCategory(input?.defaultCategory);
+  const defaultWeight = pickWeight(input?.defaultWeightGrams);
+  if (!defaultCategory && !defaultWeight && own.size === 0) return rows;
   return rows.map((row) => {
+    const o = own.get(String(row.fields.sku || "").trim().toUpperCase());
+    const category = pickCategory(o?.category) ?? defaultCategory;
+    const weight = pickWeight(o?.weightGrams) || defaultWeight;
     const bad = new Set(parseRowFields(row.fields).errors.map((e) => e.column));
     const fields = { ...row.fields };
     const warnings = [...row.warnings];
@@ -328,6 +336,30 @@ export function applyImportDefaults(rows: NormalizedRow[], input: { defaultCateg
     if (weight && !fields.weight_grams) { fields.weight_grams = weight; warnings.push(`Weight set to ${weight} g (your choice)`); }
     return { ...row, fields, warnings };
   });
+}
+
+// Onboarding offers its own category names; map them to the product categories.
+const ONBOARDING_CATEGORIES: Record<string, string> = {
+  cosmetics: "Beauty", perfumes: "Beauty", skincare: "Beauty", makeup: "Beauty", beauty: "Beauty",
+  fashion: "Fashion", bags: "Fashion", shoeswear: "Fashion", footwear: "Fashion", jewelry: "Fashion",
+  electronics: "Electronics", lifestyle: "Lifestyle", home: "Home", "home & living": "Home",
+};
+
+/** Product categories this seller sells in, from onboarding. All of them when nothing usable is recorded. */
+export function sellerImportCategories(onboarding?: { productCategories?: unknown; businessCategory?: string | null } | null): string[] {
+  let list: unknown = onboarding?.productCategories;
+  if (typeof list === "string") { try { list = JSON.parse(list); } catch { list = [list]; } }
+  const picked = Array.isArray(list) && list.length ? list : [onboarding?.businessCategory];
+  const mapped = picked.map((c) => ONBOARDING_CATEGORIES[String(c ?? "").trim().toLowerCase()]).filter(Boolean);
+  return mapped.length ? [...new Set(mapped)] : [...ALLOWED_CATEGORIES];
+}
+
+/** Which of category / weight a store row is missing, keyed by row number. */
+export function importGaps(rows: NormalizedRow[]): Map<number, { category: boolean; weight: boolean }> {
+  return new Map(rows.map((row) => {
+    const bad = new Set(parseRowFields(row.fields).errors.map((e) => e.column));
+    return [row.rowNumber, { category: bad.has("category"), weight: bad.has("weight_grams") && !row.fields.weight_grams }];
+  }));
 }
 
 export async function loadStoreRows(sellerId: string): Promise<{ shop: string; rows: NormalizedRow[] }> {

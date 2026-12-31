@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import axios from "axios";
 import { prisma } from "../../config/prisma";
 import { encryptString } from "../../utils/fieldEncryption";
-import { applyImportDefaults,
+import { applyImportDefaults, sellerImportCategories,
   normalizeShop, makeState, readState, verifyOAuthHmac, verifyWebhookHmac, shopifyProductToRow, weightToGrams, buildInstallUrl,
   mapShopifyCategory, fetchShopifyProducts, getAccessToken,
 } from "../../services/shopify.service";
@@ -223,6 +223,15 @@ describe("Shopify live API handling", () => {
   });
 });
 
+describe("Shopify seller categories", () => {
+  it("maps onboarding names to product categories", () => {
+    expect(sellerImportCategories({ productCategories: ["Cosmetics", "Perfumes"] })).toEqual(["Beauty"]);
+    expect(sellerImportCategories({ productCategories: ["Cosmetics", "Bags"] })).toEqual(["Beauty", "Fashion"]);
+    expect(sellerImportCategories({ businessCategory: "Fashion" })).toEqual(["Fashion"]);
+    expect(sellerImportCategories(null)).toHaveLength(5);
+  });
+});
+
 describe("Shopify import defaults", () => {
   const rows = [
     { rowNumber: 2, warnings: [], fields: { sku: "A", name: "A", category: "snowboard", price: "10", weight_grams: "", return_policy: "7_DAY_RETURN" } },
@@ -234,6 +243,13 @@ describe("Shopify import defaults", () => {
     expect(a.fields.category).toBe("Lifestyle");
     expect(a.fields.weight_grams).toBe("500");
     expect(b.fields.category).toBe("Beauty");
+    expect(b.fields.weight_grams).toBe("200");
+  });
+
+  it("lets a per-product value win over the default, still only for gaps", () => {
+    const [a, b] = applyImportDefaults(rows, { defaultWeightGrams: 500, overrides: { a: { weightGrams: 3200, category: "Home" }, B: { weightGrams: 9 } } });
+    expect(a.fields.weight_grams).toBe("3200");
+    expect(a.fields.category).toBe("Home");
     expect(b.fields.weight_grams).toBe("200");
   });
 

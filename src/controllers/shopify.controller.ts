@@ -3,7 +3,7 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { asyncHandler } from "../utils/asyncHandler";
 import {
-  ShopifyError, applyImportDefaults, buildInstallUrl, completeInstall, getConnection, loadStoreRows, shopifyConfigured, verifyWebhookHmac,
+  ShopifyError, applyImportDefaults, importGaps, sellerImportCategories, buildInstallUrl, completeInstall, getConnection, loadStoreRows, shopifyConfigured, verifyWebhookHmac,
 } from "../services/shopify.service";
 import { commitRows, publicRow, validateRows } from "../services/productBulkImport.service";
 import { scheduleImageRehost } from "../services/imageRehost.service";
@@ -15,8 +15,11 @@ async function loadSellerContext(req: Request, res: Response) {
   if (!seller) { res.status(404).json({ error: "Seller not found" }); return null; }
   if (seller.isSuspended) { res.status(403).json({ error: "Your seller account is suspended. You can't add or update products." }); return null; }
   if (seller.onboardingStatus !== "VERIFIED") { res.status(403).json({ error: "Complete KYB verification before adding products." }); return null; }
-  return { sellerId, brandName: seller.businessName || seller.onboarding?.businessName || null };
+  return { sellerId, brandName: seller.businessName || seller.onboarding?.businessName || null, categories: sellerImportCategories(seller.onboarding) };
 }
+
+/** A seller with a single category is never asked for it. */
+const importInput = (body: any, categories: string[]) => (categories.length === 1 ? { ...body, defaultCategory: categories[0] } : body ?? {});
 
 const fail = (res: Response, e: unknown) => {
   if (e instanceof ShopifyError) { res.status(e.status).json({ error: e.message }); return true; }
@@ -56,8 +59,9 @@ export const shopifyPreview = asyncHandler(async (req: Request, res: Response) =
   if (!ctx) return;
   try {
     const { shop, rows } = await loadStoreRows(ctx.sellerId);
-    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, req.body ?? {}));
-    res.json({ shop, format: v.format, totalRows: v.totalRows, validRows: v.validRows, errorRows: v.errorRows, createCount: v.createCount, updateCount: v.updateCount, rows: v.rows.map(publicRow) });
+    const gaps = importGaps(rows);
+    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, importInput(req.body, ctx.categories)));
+    res.json({ shop, categories: ctx.categories, format: v.format, totalRows: v.totalRows, validRows: v.validRows, errorRows: v.errorRows, createCount: v.createCount, updateCount: v.updateCount, rows: v.rows.map((r) => ({ ...publicRow(r), needs: gaps.get(publicRow(r).row) })) });
   } catch (e) { if (!fail(res, e)) throw e; }
 });
 
@@ -68,7 +72,7 @@ export const shopifyImport = asyncHandler(async (req: Request, res: Response) =>
   try {
     // Always re-read and re-validate on the server; never trust an earlier preview.
     const { rows } = await loadStoreRows(ctx.sellerId);
-    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, req.body ?? {}));
+    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, importInput(req.body, ctx.categories)));
     if (v.errorRows > 0 && !skipInvalid) {
       res.status(400).json({ error: `${v.errorRows} product(s) have errors. Fix them or import valid products only.`, errorRows: v.errorRows, rows: v.rows.map(publicRow) });
       return;
