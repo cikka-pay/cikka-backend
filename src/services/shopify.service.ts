@@ -3,7 +3,7 @@ import axios from "axios";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { decryptValue, encryptString } from "../utils/fieldEncryption";
-import { applyDerivedVariants, stripHtml, type NormalizedRow } from "./productBulkImport.service";
+import { ALLOWED_CATEGORIES, applyDerivedVariants, stripHtml, type NormalizedRow } from "./productBulkImport.service";
 import type { RawVariant } from "./productVariantsImport";
 
 /**
@@ -94,12 +94,66 @@ export async function completeInstall(query: Record<string, any>): Promise<{ sel
   const st = readState(String(query.state || ""));
   if (!shop || !st || st.shop !== shop) throw new ShopifyError(400, "This connection link has expired. Please try again");
   const c = shopifyConfig();
-  const res = await axios.post(`https://${shop}/admin/oauth/access_token`, { client_id: c.apiKey, client_secret: c.apiSecret, code: query.code }, { timeout: 15_000, validateStatus: () => true });
-  const token = res.data?.access_token;
-  if (res.status !== 200 || !token) throw new ShopifyError(502, "Shopify did not accept the connection. Please try again");
-  const data = { shop, accessToken: encryptString(String(token)), scope: String(res.data?.scope || "") };
-  await prisma.shopifyConnection.upsert({ where: { sellerId: st.sellerId }, update: data, create: { sellerId: st.sellerId, ...data } });
+  // expiring=1: Shopify rejects permanent offline tokens from new public apps.
+  const res = await axios.post(`https://${shop}/admin/oauth/access_token`, { client_id: c.apiKey, client_secret: c.apiSecret, code: query.code, expiring: 1 }, { timeout: 15_000, validateStatus: () => true });
+  if (res.status !== 200 || !res.data?.access_token) throw new ShopifyError(502, "Shopify did not accept the connection. Please try again");
+  const data = { shop, ...tokenFields(res.data), scope: String(res.data?.scope || "") };
+  try {
+    await prisma.shopifyConnection.upsert({ where: { sellerId: st.sellerId }, update: data, create: { sellerId: st.sellerId, ...data } });
+  } catch (e: any) {
+    if (e?.code === "P2002") throw new ShopifyError(409, "This Shopify store is already connected to another Cikka seller account");
+    throw e;
+  }
   return { sellerId: st.sellerId, shop };
+}
+
+// ── tokens ────────────────────────────────────────────────────────────────────
+const RENEW_EARLY_MS = 5 * 60_000;
+const RECONNECT = "Please reconnect your Shopify store";
+
+/** Token response -> the encrypted columns we store. */
+function tokenFields(d: any, now = Date.now()) {
+  const at = (sec: unknown) => (Number(sec) > 0 ? new Date(now + Number(sec) * 1000) : null);
+  return {
+    accessToken: encryptString(String(d.access_token)),
+    refreshToken: d.refresh_token ? encryptString(String(d.refresh_token)) : null,
+    accessTokenExpiresAt: at(d.expires_in),
+    refreshTokenExpiresAt: at(d.refresh_token_expires_in),
+  };
+}
+
+const decrypt = (v: string) => {
+  try { return String(decryptValue(v)); } catch { throw new ShopifyError(409, RECONNECT); }
+};
+
+type Connection = NonNullable<Awaited<ReturnType<typeof getConnection>>>;
+const renewing = new Map<string, Promise<string>>();
+
+/** A usable access token, renewed first when it is about to expire. */
+export async function getAccessToken(conn: Connection): Promise<string> {
+  const expires = conn.accessTokenExpiresAt?.getTime();
+  if (!expires || expires - Date.now() > RENEW_EARLY_MS) return decrypt(conn.accessToken);
+  // One renewal at a time per seller: each refresh replaces the token pair.
+  let job = renewing.get(conn.sellerId);
+  if (!job) {
+    job = renewToken(conn).finally(() => renewing.delete(conn.sellerId));
+    renewing.set(conn.sellerId, job);
+  }
+  return job;
+}
+
+async function renewToken(conn: Connection): Promise<string> {
+  if (!conn.refreshToken) throw new ShopifyError(409, RECONNECT);
+  const c = shopifyConfig();
+  const res = await axios.post(
+    `https://${conn.shop}/admin/oauth/access_token`,
+    new URLSearchParams({ client_id: c.apiKey, client_secret: c.apiSecret, grant_type: "refresh_token", refresh_token: decrypt(conn.refreshToken) }).toString(),
+    { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 15_000, validateStatus: () => true },
+  );
+  if (res.status === 400 || res.status === 401) throw new ShopifyError(409, RECONNECT);
+  if (res.status !== 200 || !res.data?.access_token) throw new ShopifyError(502, "Could not reach Shopify. Please try again");
+  await prisma.shopifyConnection.updateMany({ where: { sellerId: conn.sellerId }, data: tokenFields(res.data) });
+  return String(res.data.access_token);
 }
 
 export async function getConnection(sellerId: string) {
@@ -107,51 +161,115 @@ export async function getConnection(sellerId: string) {
 }
 
 // ── product fetch (GraphQL) ───────────────────────────────────────────────────
+// Shopify rejects a query costing more than 1,000 points, so the nested page sizes stay small and
+// products with more variants are completed with follow-up pages.
+const VARIANT_FIELDS = `
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    sku price compareAtPrice inventoryQuantity
+    selectedOptions { name value }
+    inventoryItem { measurement { weight { unit value } } }
+  }`;
+
 const PRODUCTS_QUERY = `query Products($cursor: String) {
-  products(first: 50, after: $cursor, sortKey: ID) {
+  products(first: 5, after: $cursor, sortKey: ID) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      handle title descriptionHtml vendor productType status
+      id handle title descriptionHtml vendor productType status
+      category { fullName }
       options { name }
       images(first: 8) { nodes { url } }
-      variants(first: 100) { nodes {
-        sku price compareAtPrice inventoryQuantity
-        selectedOptions { name value }
-        inventoryItem { measurement { weight { unit value } } }
-      } }
+      variants(first: 20) {${VARIANT_FIELDS} }
     }
   }
 }`;
 
+const VARIANTS_QUERY = `query Variants($id: ID!, $cursor: String) {
+  product(id: $id) { variants(first: 100, after: $cursor) {${VARIANT_FIELDS} } }
+}`;
+
+type PageInfo = { hasNextPage?: boolean; endCursor?: string | null };
+
 export interface ShopifyProductNode {
+  id?: string;
   handle: string; title: string; descriptionHtml?: string; vendor?: string; productType?: string; status?: string;
+  category?: { fullName?: string } | null;
   options?: { name: string }[];
   images?: { nodes: { url: string }[] };
-  variants?: { nodes: Array<{
+  variants?: { pageInfo?: PageInfo; nodes: Array<{
     sku?: string; price?: string; compareAtPrice?: string | null; inventoryQuantity?: number | null;
     selectedOptions?: { name: string; value: string }[];
     inventoryItem?: { measurement?: { weight?: { unit?: string; value?: number } | null } | null } | null;
   }> };
 }
 
-export async function fetchShopifyProducts(shop: string, accessToken: string, max = 500): Promise<ShopifyProductNode[]> {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const MAX_THROTTLE_RETRIES = 6;
+
+/** One GraphQL call; waits and retries while Shopify says we are going too fast. */
+async function graphql(shop: string, accessToken: string, query: string, variables: Record<string, unknown>): Promise<any> {
   const c = shopifyConfig();
-  const out: ShopifyProductNode[] = [];
-  let cursor: string | null = null;
-  while (out.length < max) {
+  for (let attempt = 0; ; attempt++) {
     const res: any = await axios.post(
       `https://${shop}/admin/api/${c.apiVersion}/graphql.json`,
-      { query: PRODUCTS_QUERY, variables: { cursor } },
+      { query, variables },
       { headers: { "X-Shopify-Access-Token": accessToken, "Content-Type": "application/json" }, timeout: 30_000, validateStatus: () => true },
     );
     if (res.status === 401 || res.status === 403) throw new ShopifyError(401, "Shopify no longer allows access. Please reconnect your store");
-    if (res.status !== 200 || res.data?.errors) throw new ShopifyError(502, "Could not read products from Shopify. Please try again");
-    const page = res.data?.data?.products;
-    out.push(...(page?.nodes || []));
+    const errors: any[] = Array.isArray(res.data?.errors) ? res.data.errors : [];
+    const throttled = res.status === 429 || errors.some((e) => e?.extensions?.code === "THROTTLED");
+    if (throttled && attempt < MAX_THROTTLE_RETRIES) { await sleep(1000 * (attempt + 1)); continue; }
+    if (res.status !== 200 || res.data?.errors) {
+      console.warn(`[Shopify] GraphQL failed for ${shop}: HTTP ${res.status} ${errors.map((e) => e?.message).join("; ")}`);
+      throw new ShopifyError(502, "Could not read products from Shopify. Please try again");
+    }
+    return res.data?.data;
+  }
+}
+
+export async function fetchShopifyProducts(shop: string, accessToken: string, max = 500): Promise<ShopifyProductNode[]> {
+  const out: ShopifyProductNode[] = [];
+  let cursor: string | null = null;
+  while (out.length < max) {
+    const page: any = (await graphql(shop, accessToken, PRODUCTS_QUERY, { cursor }))?.products;
+    for (const p of (page?.nodes || []) as ShopifyProductNode[]) {
+      let info = p.variants?.pageInfo;
+      while (p.id && info?.hasNextPage) {
+        const more: any = (await graphql(shop, accessToken, VARIANTS_QUERY, { id: p.id, cursor: info.endCursor }))?.product?.variants;
+        p.variants!.nodes.push(...(more?.nodes || []));
+        info = more?.pageInfo;
+      }
+      out.push(p);
+    }
     if (!page?.pageInfo?.hasNextPage) break;
     cursor = page.pageInfo.endCursor;
   }
   return out.slice(0, max);
+}
+
+// ── category ──────────────────────────────────────────────────────────────────
+const TAXONOMY_ROOTS: Record<string, string> = {
+  "apparel & accessories": "Fashion", "luggage & bags": "Fashion", "health & beauty": "Beauty",
+  electronics: "Electronics", "home & garden": "Home", furniture: "Home",
+};
+const TYPE_KEYWORDS: Array<[string, RegExp]> = [
+  ["Beauty", /\b(beauty|cosmetic|skin ?care|hair ?care|makeup|perfume|fragrance|lipstick|serum|moisturi[sz]er|shampoo)s?\b/i],
+  ["Electronics", /\b(electronic|earbud|earphone|headphone|speaker|charger|smart ?watch|mobile|phone|laptop|camera)s?\b/i],
+  ["Home", /\b(home|kitchen|furniture|decor|bedding|bedsheet|cookware|lamp)s?\b/i],
+  ["Fashion", /\b(shirt|t-?shirt|tee|hoodie|sweatshirt|dress|jeans?|trouser|pant|kurta|saree|shoe|sneaker|footwear|apparel|clothing|jewell?ery|watch|bag|wallet|sunglass|sunglasses)(e?s)?\b/i],
+];
+
+/**
+ * Cikka has a fixed category list; Shopify "product type" is free text. Order: an exact Cikka name, then
+ * Shopify's standard category, then keywords. Unknown types are returned unchanged so the row is flagged.
+ */
+export function mapShopifyCategory(productType?: string, taxonomy?: string): string {
+  const type = (productType || "").trim();
+  const exact = ALLOWED_CATEGORIES.find((a) => a.toLowerCase() === type.toLowerCase());
+  if (exact) return exact;
+  const root = TAXONOMY_ROOTS[(taxonomy || "").split(">")[0].trim().toLowerCase()];
+  if (root) return root;
+  return TYPE_KEYWORDS.find(([, re]) => re.test(type))?.[0] ?? type;
 }
 
 const GRAMS: Record<string, number> = { GRAMS: 1, KILOGRAMS: 1000, POUNDS: 453.592, OUNCES: 28.3495 };
@@ -181,7 +299,7 @@ export function shopifyProductToRow(p: ShopifyProductNode, rowNumber: number): N
   const row: NormalizedRow = {
     rowNumber, warnings,
     fields: {
-      sku, name: p.title, brand: p.vendor || "", category: p.productType || "",
+      sku, name: p.title, brand: p.vendor || "", category: mapShopifyCategory(p.productType, p.category?.fullName),
       description: stripHtml(p.descriptionHtml || ""), mrp, price: money(first?.price),
       stock_qty: String(first?.inventoryQuantity ?? ""),
       weight_grams: weightToGrams(first?.inventoryItem?.measurement?.weight),
@@ -196,8 +314,7 @@ export function shopifyProductToRow(p: ShopifyProductNode, rowNumber: number): N
 export async function loadStoreRows(sellerId: string): Promise<{ shop: string; rows: NormalizedRow[] }> {
   const conn = await getConnection(sellerId);
   if (!conn) throw new ShopifyError(409, "Connect your Shopify store first");
-  let token: string;
-  try { token = String(decryptValue(conn.accessToken)); } catch { throw new ShopifyError(409, "Please reconnect your Shopify store"); }
+  const token = await getAccessToken(conn);
   const products = await fetchShopifyProducts(conn.shop, token, 500);
   if (products.length === 0) throw new ShopifyError(404, "No products were found in this Shopify store");
   return { shop: conn.shop, rows: products.map((p, i) => shopifyProductToRow(p, i + 2)) };

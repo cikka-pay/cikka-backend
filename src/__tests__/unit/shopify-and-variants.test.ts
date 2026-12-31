@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import crypto from "node:crypto";
 import axios from "axios";
+import { prisma } from "../../config/prisma";
+import { encryptString } from "../../utils/fieldEncryption";
 import {
   normalizeShop, makeState, readState, verifyOAuthHmac, verifyWebhookHmac, shopifyProductToRow, weightToGrams, buildInstallUrl,
+  mapShopifyCategory, fetchShopifyProducts, getAccessToken,
 } from "../../services/shopify.service";
 import { deriveVariants, sanitizeVariants } from "../../services/productVariantsImport";
 import { isPrivateAddress } from "../../utils/ssrf";
@@ -171,4 +174,51 @@ describe("variants through plan + commit", () => {
     expect(tx.productVariant.update).toHaveBeenCalledWith({ where: { id: "v1" }, data: { stockQty: 0 } }); // no longer listed -> stock 0, not deleted
   });
   it("parseRowFields still validates the base row", () => { expect(parseRowFields(f({ price: "" })).errors.length).toBeGreaterThan(0); });
+});
+
+describe("Shopify live API handling", () => {
+  beforeEach(() => vi.restoreAllMocks());
+  const node = (sku: string) => ({ sku, price: "10" });
+
+  it("maps free-text product types to Cikka categories", () => {
+    expect(mapShopifyCategory("fashion")).toBe("Fashion");
+    expect(mapShopifyCategory("T-Shirts")).toBe("Fashion");
+    expect(mapShopifyCategory("", "Health & Beauty > Personal Care")).toBe("Beauty");
+    expect(mapShopifyCategory("Wireless Earbuds")).toBe("Electronics");
+    expect(mapShopifyCategory("Gift Card")).toBe("Gift Card");
+  });
+
+  it("fetches the remaining variant pages and retries when throttled", async () => {
+    const post = vi.spyOn(axios, "post")
+      .mockResolvedValueOnce({ status: 200, data: { errors: [{ extensions: { code: "THROTTLED" } }] } } as any)
+      .mockResolvedValueOnce({ status: 200, data: { data: { products: { pageInfo: { hasNextPage: false }, nodes: [
+        { id: "gid://1", handle: "a", title: "A", variants: { pageInfo: { hasNextPage: true, endCursor: "c" }, nodes: [node("1")] } },
+      ] } } } } as any)
+      .mockResolvedValueOnce({ status: 200, data: { data: { product: { variants: { pageInfo: { hasNextPage: false }, nodes: [node("2")] } } } } } as any);
+    const out = await fetchShopifyProducts("a.myshopify.com", "t");
+    expect(out[0].variants!.nodes.map((v) => v.sku)).toEqual(["1", "2"]);
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  const conn = (expiresInMs: number) => ({
+    id: "c", sellerId: "s1", shop: "a.myshopify.com", accessToken: encryptString("old"), refreshToken: encryptString("r1"),
+    accessTokenExpiresAt: new Date(Date.now() + expiresInMs), refreshTokenExpiresAt: null,
+  }) as any;
+
+  it("reuses a fresh token and renews an expired one, saving the new pair", async () => {
+    const post = vi.spyOn(axios, "post").mockResolvedValue({ status: 200, data: { access_token: "new", refresh_token: "r2", expires_in: 3600 } } as any);
+    const save = vi.spyOn(prisma.shopifyConnection, "updateMany").mockResolvedValue({ count: 1 } as any);
+    expect(await getAccessToken(conn(30 * 60_000))).toBe("old");
+    expect(post).not.toHaveBeenCalled();
+    const [x, y] = await Promise.all([getAccessToken(conn(-1)), getAccessToken(conn(-1))]);
+    expect([x, y]).toEqual(["new", "new"]);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(String(post.mock.calls[0][1])).toContain("grant_type=refresh_token");
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the seller to reconnect when the refresh token is dead", async () => {
+    vi.spyOn(axios, "post").mockResolvedValue({ status: 401, data: { error: "invalid_grant" } } as any);
+    await expect(getAccessToken(conn(-1))).rejects.toThrow(/reconnect/);
+  });
 });

@@ -2171,6 +2171,10 @@ model ShopifyConnection {
   seller      Seller    @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   shop        String    @unique // e.g. my-store.myshopify.com
   accessToken String // encrypted (utils/fieldEncryption)
+  /// Expiring offline tokens: access lasts about an hour and is renewed with the (rotating) refresh token.
+  refreshToken          String? // encrypted
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
   scope       String    @default("")
   lastSyncAt  DateTime?
   createdAt   DateTime  @default(now())
