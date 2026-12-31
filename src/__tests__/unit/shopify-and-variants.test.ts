@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import axios from "axios";
 import { prisma } from "../../config/prisma";
 import { encryptString } from "../../utils/fieldEncryption";
-import {
+import { applyImportDefaults,
   normalizeShop, makeState, readState, verifyOAuthHmac, verifyWebhookHmac, shopifyProductToRow, weightToGrams, buildInstallUrl,
   mapShopifyCategory, fetchShopifyProducts, getAccessToken,
 } from "../../services/shopify.service";
@@ -220,5 +220,24 @@ describe("Shopify live API handling", () => {
   it("asks the seller to reconnect when the refresh token is dead", async () => {
     vi.spyOn(axios, "post").mockResolvedValue({ status: 401, data: { error: "invalid_grant" } } as any);
     await expect(getAccessToken(conn(-1))).rejects.toThrow(/reconnect/);
+  });
+});
+
+describe("Shopify import defaults", () => {
+  const rows = [
+    { rowNumber: 2, warnings: [], fields: { sku: "A", name: "A", category: "snowboard", price: "10", weight_grams: "", return_policy: "7_DAY_RETURN" } },
+    { rowNumber: 3, warnings: [], fields: { sku: "B", name: "B", category: "Beauty", price: "10", weight_grams: "200", return_policy: "7_DAY_RETURN" } },
+  ];
+
+  it("fills only the missing category and weight", () => {
+    const [a, b] = applyImportDefaults(rows, { defaultCategory: "Lifestyle", defaultWeightGrams: 500 });
+    expect(a.fields.category).toBe("Lifestyle");
+    expect(a.fields.weight_grams).toBe("500");
+    expect(b.fields.category).toBe("Beauty");
+    expect(b.fields.weight_grams).toBe("200");
+  });
+
+  it("ignores values Cikka does not accept", () => {
+    expect(applyImportDefaults(rows, { defaultCategory: "Snow", defaultWeightGrams: -1 })).toEqual(rows);
   });
 });

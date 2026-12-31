@@ -3,7 +3,7 @@ import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { asyncHandler } from "../utils/asyncHandler";
 import {
-  ShopifyError, buildInstallUrl, completeInstall, getConnection, loadStoreRows, shopifyConfigured, verifyWebhookHmac,
+  ShopifyError, applyImportDefaults, buildInstallUrl, completeInstall, getConnection, loadStoreRows, shopifyConfigured, verifyWebhookHmac,
 } from "../services/shopify.service";
 import { commitRows, publicRow, validateRows } from "../services/productBulkImport.service";
 import { scheduleImageRehost } from "../services/imageRehost.service";
@@ -56,7 +56,7 @@ export const shopifyPreview = asyncHandler(async (req: Request, res: Response) =
   if (!ctx) return;
   try {
     const { shop, rows } = await loadStoreRows(ctx.sellerId);
-    const v = await validateRows(prisma as any, ctx, "shopify-api", rows);
+    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, req.body ?? {}));
     res.json({ shop, format: v.format, totalRows: v.totalRows, validRows: v.validRows, errorRows: v.errorRows, createCount: v.createCount, updateCount: v.updateCount, rows: v.rows.map(publicRow) });
   } catch (e) { if (!fail(res, e)) throw e; }
 });
@@ -68,7 +68,7 @@ export const shopifyImport = asyncHandler(async (req: Request, res: Response) =>
   try {
     // Always re-read and re-validate on the server; never trust an earlier preview.
     const { rows } = await loadStoreRows(ctx.sellerId);
-    const v = await validateRows(prisma as any, ctx, "shopify-api", rows);
+    const v = await validateRows(prisma as any, ctx, "shopify-api", applyImportDefaults(rows, req.body ?? {}));
     if (v.errorRows > 0 && !skipInvalid) {
       res.status(400).json({ error: `${v.errorRows} product(s) have errors. Fix them or import valid products only.`, errorRows: v.errorRows, rows: v.rows.map(publicRow) });
       return;

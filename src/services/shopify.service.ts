@@ -3,7 +3,7 @@ import axios from "axios";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { decryptValue, encryptString } from "../utils/fieldEncryption";
-import { ALLOWED_CATEGORIES, applyDerivedVariants, stripHtml, type NormalizedRow } from "./productBulkImport.service";
+import { ALLOWED_CATEGORIES, applyDerivedVariants, parseRowFields, stripHtml, type NormalizedRow } from "./productBulkImport.service";
 import type { RawVariant } from "./productVariantsImport";
 
 /**
@@ -309,6 +309,25 @@ export function shopifyProductToRow(p: ShopifyProductNode, rowNumber: number): N
   };
   applyDerivedVariants(row, optionNames, raws);
   return row;
+}
+
+/**
+ * Values the seller picks on the preview screen for products whose Shopify data Cikka cannot use.
+ * They fill only the gaps: a category or weight that is already fine is never replaced.
+ */
+export function applyImportDefaults(rows: NormalizedRow[], input: { defaultCategory?: unknown; defaultWeightGrams?: unknown }): NormalizedRow[] {
+  const category = ALLOWED_CATEGORIES.find((c) => c === input?.defaultCategory);
+  const grams = Math.round(Number(input?.defaultWeightGrams));
+  const weight = grams > 0 && grams <= 100_000 ? String(grams) : "";
+  if (!category && !weight) return rows;
+  return rows.map((row) => {
+    const bad = new Set(parseRowFields(row.fields).errors.map((e) => e.column));
+    const fields = { ...row.fields };
+    const warnings = [...row.warnings];
+    if (category && bad.has("category")) { fields.category = category; warnings.push(`Category set to ${category} (your choice)`); }
+    if (weight && !fields.weight_grams) { fields.weight_grams = weight; warnings.push(`Weight set to ${weight} g (your choice)`); }
+    return { ...row, fields, warnings };
+  });
 }
 
 export async function loadStoreRows(sellerId: string): Promise<{ shop: string; rows: NormalizedRow[] }> {
