@@ -1,15 +1,15 @@
-import profileCompletionRoutes from "./profile-completion.routes";
 import { Router } from "express";
 import { paymentIpLimit, walletIpLimit } from "../middleware/apiLimits";
-import { optionalUserAuth, requireBackOfficeAdmin, requireSellerAuth, requireSuperAdmin, requireUserAuth } from "../middleware/auth.middleware";
+import { optionalUserAuth, requireSellerAuth, requireSuperAdmin, requireUserAuth } from "../middleware/auth.middleware";
 import adminRoutes from "./admin.routes";
 import authRoutes from "./auth.routes";
-import userAuthRoutes from "./user-auth.routes";
 import billpayRoutes from "./billpay.routes";
 import billpayHistoryRoutes from "./billpayHistory.routes";
 import billpayWebhookRoutes from "./billpayWebhook.routes";
 import instantpayRoutes from "./instantpay.routes";
 import onboardingRoutes from "./onboarding.routes";
+import profileCompletionRoutes from "./profile-completion.routes";
+import userAuthRoutes from "./user-auth.routes";
 
 import dashboardRoutes from "./dashboard.routes";
 import inventoryRoutes from "./inventory.routes";
@@ -21,24 +21,24 @@ import settingsRoutes from "./settings.routes";
 import settlementsRoutes from "./settlements.routes";
 import teamRoutes from "./team.routes";
 
+import accountDeletionRoutes from "./accountDeletion.routes";
+import adminRewardsRoutes from "./adminRewards.routes";
 import cardsRoutes from "./cards.routes";
 import paymentRoutes from "./payment.routes";
+import referralRoutes from "./referral.routes";
 import reviewsRoutes from "./reviews.routes";
-import shopifyRoutes from "./shopify.routes";
 import rewardsRoutes from "./rewards.routes";
-import adminRewardsRoutes from "./adminRewards.routes";
 import shipwayRoutes from "./shipway.routes";
-import whatsappRoutes from "./whatsapp.routes";
-import userAddressRoutes from "./user-address.routes";
-import userNotificationRoutes from "./user-notification.routes";
-import userInterestRoutes from "./user-interest.routes";
-import userOrdersRoutes from "./user-orders.routes";
+import shopifyRoutes from "./shopify.routes";
 import supportRoutes from "./support.routes";
 import supportAdminRoutes from "./supportAdmin.routes";
+import userAddressRoutes from "./user-address.routes";
+import userInterestRoutes from "./user-interest.routes";
+import userNotificationRoutes from "./user-notification.routes";
+import userOrdersRoutes from "./user-orders.routes";
 import userVoucherRoutes from "./user-voucher.routes";
 import walletRoutes from "./wallet.routes";
-import referralRoutes from "./referral.routes";
-import accountDeletionRoutes from "./accountDeletion.routes";
+import whatsappRoutes from "./whatsapp.routes";
 
 import hubbleRoutes from "./hubble.routes";
 import razorpayRouteRoutes from "./razorpay-route.routes";
@@ -128,9 +128,12 @@ router.post("/returns/exchange", requireUserAuth, createExchange);
 router.get("/returns/exchange/eligibility", requireUserAuth, getExchangeEligibility);
 
 // Public Cikka Mall Catalog (Product exploration & single-loop exchanges)
+import { getLiveMallBranding, trackBannerEvent } from "../controllers/mallBranding.controller";
 import { createOrder } from "../controllers/orders.controller";
-import { listMallCatalogProducts, getMallQuote } from "../controllers/products.controller";
+import { getMallQuote, listMallCatalogProducts } from "../controllers/products.controller";
 router.get("/mall/products", listMallCatalogProducts);
+router.get("/mall/branding", getLiveMallBranding);
+router.post("/mall/banners/:id/track", trackBannerEvent);
 router.get("/products/mall", listMallCatalogProducts);
 router.post("/mall/quote", optionalUserAuth, getMallQuote);
 // Order simulation endpoint (customer app / Postman testing)

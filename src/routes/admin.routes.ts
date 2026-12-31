@@ -23,6 +23,10 @@ router.use(requireBackOfficeAdmin);
 // Notification Management Dashboard (cikka-notification)
 router.use("/notifications", adminNotificationsRoutes);
 
+// Cikka Mall Branding Dashboard (cikka-mall-branding)
+import adminMallRoutes from "./adminMall.routes";
+router.use("/mall", adminMallRoutes);
+
 // BBPS Fetches:Payments (5:1) monitor — rolling 30 days.
 router.get("/bbps/ratio", requireSuperAdmin, async (_req, res, next) => {
   try {

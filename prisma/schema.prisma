@@ -2215,3 +2215,51 @@ model CardArtUnlock {
   @@unique([userId, last4])
   @@map("card_art_unlocks")
 }
+
+/// Cikka Mall Hero & Festival Banners managed from the Cikka Mall Branding dashboard.
+model MallBanner {
+  id               String    @id @default(uuid())
+  title            String
+  eyebrow          String    @default("")
+  titleAccent      String    @default("")
+  subtitle         String    @default("")
+  badgeText        String    @default("")
+  ctaText          String    @default("Shop Now ->")
+  imageUrl         String    @default("")
+  animationPreset  String    @default("none") // santa-scooter | confetti | shimmer | none
+  gradientColors   Json      // string[]
+  accentColor      String    @default("#EAB308")
+  ctaBgColor       String    @default("#EAB308")
+  ctaTextColor     String    @default("#000000")
+  badgeBorderColor String    @default("rgba(234, 179, 8, 0.45)")
+  badgeTextColor   String    @default("#EAB308")
+  targetCategory   String    @default("all")
+  festivalTag      String    @default("Default") // Christmas | Diwali | Holi | Valentines | Sale | Beauty | Default
+  startDate        DateTime?
+  endDate          DateTime?
+  priority         Int       @default(0)
+  isActive         Boolean   @default(true)
+  isDefault        Boolean   @default(false)
+  impressions      Int       @default(0)
+  clicks           Int       @default(0)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([isActive, startDate, endDate, priority])
+  @@map("mall_banners")
+}
+
+/// Global Cikka Mall Branding & Category Stripe Themes (including Beauty section & background colors).
+model MallBrandingConfig {
+  id                       String   @id @default("default")
+  mallBgColor              String   @default("#F8F9FA")
+  headerBgColor            String   @default("#FFFFFF")
+  categoryThemes           Json     // Record<string, CategoryStripeTheme>
+  featuredBeautyProductIds Json     // string[]
+  beautySectionTitle       String   @default("Beauty")
+  beautySectionSubtitle    String   @default("Up to 35% Rewards")
+  updatedBy                String?
+  updatedAt                DateTime @updatedAt
+
+  @@map("mall_branding_configs")
+}
