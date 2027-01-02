@@ -69,6 +69,7 @@ export const templates = wrap(async (_req, res) => {
 });
 
 const SCREENS = new Set([
+  "mall", "rewards", "home",
   "wallet", "complete-profile", "orders", "my-coupons", "payment-history", "mall-product",
   "reward-product", "security-settings", "profile", "notifications", "pay",
 ]);

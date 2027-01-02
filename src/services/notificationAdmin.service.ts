@@ -170,9 +170,11 @@ export async function getSegments(): Promise<{ totalEngaged: number; segments: S
 }
 
 async function resolveSegmentUserIds(segmentId: string): Promise<{ name: string; userIds: string[] }> {
-  if (segmentId === "all") {
+  // "bills:all" (Cikka Pay notice) and "rewards:all" (Rewards Store) are everyone too; the prefix keeps their history separate.
+  if (segmentId === "all" || segmentId === "bills:all" || segmentId === "rewards:all") {
     const users = await prisma.user.findMany({ select: { id: true } });
-    return { name: "All users", userIds: users.map((u) => u.id) };
+    const name = segmentId === "bills:all" ? "All users · Cikka Pay" : segmentId === "rewards:all" ? "All users · Rewards Store" : "All users";
+    return { name, userIds: users.map((u) => u.id) };
   }
   if (segmentId.startsWith("bills:")) {
     const b = BILL_BUCKETS.find((x) => x.id === segmentId);
@@ -340,7 +342,8 @@ function toDto(c: CampaignRow, reads: number): CampaignDto {
 export async function listCampaigns(opts: { status?: string; q?: string; limit?: number; kind?: string }): Promise<CampaignDto[]> {
   const where: Prisma.NotificationCampaignWhereInput = {};
   if (opts.kind === "bills") where.segmentId = { startsWith: "bills:" };
-  else if (opts.kind === "ads") where.NOT = { segmentId: { startsWith: "bills:" } };
+  else if (opts.kind === "rewards") where.segmentId = { startsWith: "rewards:" };
+  else if (opts.kind === "ads") where.NOT = [{ segmentId: { startsWith: "bills:" } }, { segmentId: { startsWith: "rewards:" } }];
   if (opts.status && opts.status !== "All") where.status = opts.status;
   const q = opts.q?.trim();
   if (q) {

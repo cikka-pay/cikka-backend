@@ -185,6 +185,116 @@ export const TEMPLATE_CATALOG: CatalogEntry[] = [
     "🔥 Just Dropped on Cikka Mall: {{brand}} {{product}} is live! Use your Main Account cashback for an instant discount.", [v("brand", "Aeraa"), v("product", "Linen Co-ord Set")]),
   E("PROMO_EVENT", "Mall event (promo)", "deals", "Admin event broadcast.", "{{name}}",
     "⚡ {{name}} is LIVE on Cikka Mall! Earn extra CI Points & cashback on every order today.", [v("name", "Weekend Fashion Fest")]),
+  // ── Rewards Store (sent from the dashboard's Rewards Store page) ──
+  {
+    key: "REWARD_UNLOCK_PAY", name: "Reward unlock · Cikka Pay", category: "deals",
+    description: "Rewards Store message: Cikka Pay.",
+    defaultTitle: "🎁 A reward is waiting for you", defaultBody: "Pay with Cikka Pay and unlock your {{reward}}. One payment is all it takes to get started!",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_MALL", name: "Reward unlock · Cikka Mall", category: "deals",
+    description: "Rewards Store message: Cikka Mall.",
+    defaultTitle: "🛍️ Shop it. Unlock it.", defaultBody: "Your {{reward}} is waiting at Cikka Mall. Pick something you love and make it yours.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_ANY", name: "Reward unlock · Pay or Mall", category: "deals",
+    description: "Rewards Store message: Pay or Mall.",
+    defaultTitle: "✨ Your next reward is one step away", defaultBody: "Pay with Cikka Pay or shop on Cikka Mall to unlock your {{reward}}.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "rewards", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_BILL", name: "Reward unlock · Bill day", category: "deals",
+    description: "Rewards Store message: Bill day.",
+    defaultTitle: "💡 Bill due? Make it rewarding", defaultBody: "Pay your bill on Cikka Pay and unlock {{reward}}. Same bill, a little extra joy.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_WEEKEND", name: "Reward unlock · Weekend treat", category: "deals",
+    description: "Rewards Store message: Weekend treat.",
+    defaultTitle: "🎉 Weekend treat unlocked soon", defaultBody: "Make your weekend sweeter: pay or shop on Cikka and unlock your {{reward}}.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "rewards", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_FIRST", name: "Reward unlock · First payment", category: "deals",
+    description: "Rewards Store message: First payment.",
+    defaultTitle: "🚀 Make your first move", defaultBody: "Complete your first Cikka Pay payment and unlock your {{reward}}.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_COMEBACK", name: "Reward unlock · We miss you", category: "deals",
+    description: "Rewards Store message: We miss you.",
+    defaultTitle: "👋 We saved something for you", defaultBody: "Come back to Cikka! Pay or shop once to unlock your {{reward}}.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "rewards", actionLabel: null,
+  },
+  {
+    key: "REWARD_UNLOCK_FESTIVE", name: "Reward unlock · Festive gift", category: "deals",
+    description: "Rewards Store message: Festive gift.",
+    defaultTitle: "🪔 Festive gifting starts here", defaultBody: "Celebrate with Cikka. Pay or shop and unlock your {{reward}}.",
+    variables: [v("reward", "₹100 Amazon voucher")], screen: "rewards", actionLabel: null,
+  },
+  // ── Ready-made messages listed on the dashboard's Mall Ads and Bills pages ──
+  {
+    key: "MALL_MSG_NEW", name: "Mall message · New arrivals", category: "deals",
+    description: "Ready-made mall message.",
+    defaultTitle: "🆕 Fresh drops on Cikka Mall", defaultBody: "New styles have just landed. Take a look and find your next favourite.",
+    variables: [], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "MALL_MSG_PICKS", name: "Mall message · Handpicked", category: "deals",
+    description: "Ready-made mall message.",
+    defaultTitle: "🛍️ Picked for you", defaultBody: "We think you'll like these. Browse the latest picks on Cikka Mall.",
+    variables: [], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "MALL_MSG_WEEKEND", name: "Mall message · Weekend shopping", category: "deals",
+    description: "Ready-made mall message.",
+    defaultTitle: "🎉 Your weekend cart is calling", defaultBody: "Take a break and shop something nice on Cikka Mall this weekend.",
+    variables: [], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "MALL_MSG_POINTS", name: "Mall message · Earn CI Points", category: "deals",
+    description: "Ready-made mall message.",
+    defaultTitle: "💎 Shop and earn CI Points", defaultBody: "Every order on Cikka Mall earns you CI Points. Treat yourself today.",
+    variables: [], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "MALL_MSG_CART", name: "Mall message · Finish your order", category: "deals",
+    description: "Ready-made mall message.",
+    defaultTitle: "👀 Still thinking it over?", defaultBody: "The things you liked are on Cikka Mall. Come back and make them yours.",
+    variables: [], screen: "mall", actionLabel: null,
+  },
+  {
+    key: "PAY_MSG_BILLS", name: "Pay message · Pay your bills", category: "deals",
+    description: "Ready-made pay message.",
+    defaultTitle: "💡 Bills sorted in a few taps", defaultBody: "Pay your card and utility bills on Cikka Pay and earn rewards.",
+    variables: [], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "PAY_MSG_CARD", name: "Pay message · Card bill", category: "deals",
+    description: "Ready-made pay message.",
+    defaultTitle: "💳 Card bill on your mind?", defaultBody: "Pay your credit card bill on Cikka Pay and get it off your list.",
+    variables: [], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "PAY_MSG_DUE", name: "Pay message · Beat the due date", category: "deals",
+    description: "Ready-made pay message.",
+    defaultTitle: "⏰ Stay ahead of your due date", defaultBody: "Check your bills on Cikka Pay and pay them before they are due.",
+    variables: [], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "PAY_MSG_REWARDS", name: "Pay message · Pay and earn", category: "deals",
+    description: "Ready-made pay message.",
+    defaultTitle: "🎁 Make every payment count", defaultBody: "Pay with Cikka Pay and earn rewards on eligible bill payments.",
+    variables: [], screen: "pay", actionLabel: null,
+  },
+  {
+    key: "PAY_MSG_MONTH", name: "Pay message · Monthly bills", category: "deals",
+    description: "Ready-made pay message.",
+    defaultTitle: "📅 New month, fresh start", defaultBody: "Clear this month's bills on Cikka Pay, all in one place.",
+    variables: [], screen: "pay", actionLabel: null,
+  },
   // ── Deals ────────────────────────────────────────────────
   {
     key: "PROMO_CAMPAIGN", name: "Admin campaign (broadcast)", category: "deals",
