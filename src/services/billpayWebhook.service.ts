@@ -99,6 +99,22 @@ export function parseAmount(v: unknown): Prisma.Decimal | null {
   return d.greaterThan(DECIMAL_10_2_MAX) ? null : d;
 }
 
+/**
+ * Bill total. Setu's docs make `billDetails[]` the primary source and deprecate the top-level
+ * `billAmount` (it will be removed), so use the array first: summed, because LIST billers send one
+ * entry per bill. If any entry has no usable amount the sum would be wrong → top-level field.
+ */
+export function parseBillAmount(p: Record<string, unknown>): Prisma.Decimal | null {
+  if (Array.isArray(p.billDetails) && p.billDetails.length > 0) {
+    const amounts = p.billDetails.map((b) => parseAmount((b as Record<string, unknown> | null)?.billAmount));
+    if (amounts.every((a): a is Prisma.Decimal => a !== null)) {
+      const total = amounts.reduce((sum, a) => sum.plus(a), new Prisma.Decimal(0));
+      if (!total.greaterThan(DECIMAL_10_2_MAX)) return total;
+    }
+  }
+  return parseAmount(p.billAmount);
+}
+
 const IST_OFFSET_MS = 330 * 60 * 1000;
 
 /** "05-11-2026 14:03:27" (DD-MM-YYYY HH:mm[:ss], IST) → Date. Unparsable → null. */
@@ -286,7 +302,7 @@ function extractFields(p: Record<string, unknown>): Record<keyof TxnFields, unkn
     billerId: str(p.billerId),
     billerName: str(p.billerName),
     category: str(p.billerCategory),
-    billAmount: parseAmount(p.billAmount),
+    billAmount: parseBillAmount(p),
     amountPaid: parseAmount(p.amountPaid),
     paidOn: parsePaidOn(p.paidOn),
   };

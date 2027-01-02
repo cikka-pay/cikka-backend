@@ -65,7 +65,7 @@ import { fakePrisma } from "../billpayFakePrisma";
 import { walletService } from "../../services/wallet.service";
 import { RewardsCalcService } from "../../services/rewardsCalc.service";
 import billpayWebhookRoutes from "../../routes/billpayWebhook.routes";
-import { parseAmount, parsePaidOn, canTransition, buildDedupeKey } from "../../services/billpayWebhook.service";
+import { parseAmount, parseBillAmount, parsePaidOn, canTransition, buildDedupeKey } from "../../services/billpayWebhook.service";
 
 const API_KEY = "test-billpay-webhook-key";
 const USER_ID = "user-123";
@@ -134,6 +134,10 @@ describe("POST /api/webhooks/setu/billpay — auth", () => {
   it("rejects a wrong API key with 401", async () => {
     const res = await send({ event: "bill_payment_success", ...base() }, "wrong-key");
     expect(res.status).toBe(401);
+    // The rejection is logged so a key mismatch is visible, but the key itself never is.
+    const logged = JSON.stringify(vi.mocked(console.warn).mock.calls);
+    expect(logged).toContain("does not match");
+    expect(logged).not.toContain("wrong-key");
     expect(db.events).toHaveLength(0);
   });
 
@@ -175,6 +179,39 @@ describe("payment events", () => {
     expect(tx.amountPaid.toFixed(2)).toBe("601.00");
     expect(tx.paidOn.toISOString()).toBe("2026-11-05T08:33:27.000Z");
     expect(db.events[0].processedAt).toBeInstanceOf(Date);
+  });
+
+  it("processes Setu's documented bill_payment_success payload (amount from billDetails, no top-level billAmount)", async () => {
+    const res = await send({
+      txnId: "AXO101557980",
+      mobileNumber: "9481773053",
+      status: "PAYMENT_SUCCESS",
+      billId: "dfeeaf14-e43a-4196-90d0-41089e979ad5",
+      billerId: "MAHI00000NATIC",
+      billerName: "Mahindra Rural Housing Finance Ltd",
+      billerCategory: "Loan-Repayment",
+      sessionId: "1272707270496486911",
+      customerId: USER_ID,
+      amountPaid: "101.00",
+      orderId: "H001234566666",
+      event: "bill_payment_success",
+      refId: "CMA0I65RCU2I32C3L0H0KNYQYAG40021831",
+      paidOn: "02-01-2006 15:04:05",
+      billDetails: [
+        { billAmount: "101.0", billNumber: "6657801290", billDate: "2024-03-01", customerName: "Ram Charan", dueDate: "2024-03-20" },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const tx = db.txns[0];
+    expect(tx).toMatchObject({
+      status: "SUCCESS",
+      setuOrderId: "H001234566666",
+      bbpsTxnId: "AXO101557980",
+      sessionId: "1272707270496486911",
+      userId: USER_ID,
+    });
+    expect(tx.billAmount.toFixed(2)).toBe("101.00");
+    expect(tx.paidOn.toISOString()).toBe("2006-01-02T09:34:05.000Z");
   });
 
   it("records the error on a failure", async () => {
@@ -413,6 +450,14 @@ describe("helpers", () => {
     expect(parseAmount("abc")).toBeNull();
     expect(parseAmount("-5")).toBeNull();
     expect(parseAmount("")).toBeNull();
+  });
+
+  it("takes the bill amount from billDetails first, then the deprecated billAmount", () => {
+    expect(parseBillAmount({ billDetails: [{ billAmount: "101.0" }], billAmount: "105.0" })?.toFixed(2)).toBe("101.00");
+    expect(parseBillAmount({ billDetails: [{ billAmount: "100.50" }, { billAmount: "50" }] })?.toFixed(2)).toBe("150.50");
+    expect(parseBillAmount({ billDetails: [], billAmount: "105.0" })?.toFixed(2)).toBe("105.00");
+    expect(parseBillAmount({ billDetails: [{ billAmount: "100" }, null], billAmount: "105.0" })?.toFixed(2)).toBe("105.00");
+    expect(parseBillAmount({})).toBeNull();
   });
 
   it("parses paidOn as IST and rejects junk", () => {
