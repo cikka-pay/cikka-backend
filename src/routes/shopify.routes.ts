@@ -2,8 +2,9 @@ import { Router } from "express";
 import { requireRole, requireSellerAuth } from "../middleware/auth.middleware";
 import { createRateLimiter } from "../middleware/rateLimit.middleware";
 import {
-  shopifyCallback, shopifyConnect, shopifyDisconnect, shopifyImport, shopifyPreview, shopifyStatus, shopifyWebhook,
+  shopifyCallback, shopifyConnect, shopifyDisconnect, shopifyImport, shopifyPreview, shopifyStatus, shopifySync, shopifyWebhook,
 } from "../controllers/shopify.controller";
+import { shopifySyncStatus } from "../controllers/storeSync.controller";
 
 const router = Router();
 
@@ -19,5 +20,7 @@ router.post("/connect", ...seller, heavy, shopifyConnect);
 router.delete("/connection", ...seller, shopifyDisconnect);
 router.post("/preview", ...seller, heavy, shopifyPreview);
 router.post("/import", ...seller, heavy, shopifyImport);
+router.get("/sync-status", ...seller, shopifySyncStatus);
+router.post("/sync", ...seller, heavy, shopifySync);
 
 export default router;

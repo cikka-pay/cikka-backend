@@ -7,6 +7,8 @@ import {
 } from "../services/shopify.service";
 import { commitRows, publicRow, validateRows } from "../services/productBulkImport.service";
 import { scheduleImageRehost } from "../services/imageRehost.service";
+import { syncOneProduct, syncStore } from "../services/storeSync.service";
+import { registerShopifyWebhooks, shopifyProductIdForWebhook } from "../services/shopifyStore.adapter";
 
 async function loadSellerContext(req: Request, res: Response) {
   const sellerId = req.seller?.id;
@@ -38,6 +40,7 @@ export const shopifyConnect = asyncHandler(async (req: Request, res: Response) =
 
 export const shopifyDisconnect = asyncHandler(async (req: Request, res: Response) => {
   await prisma.shopifyConnection.deleteMany({ where: { sellerId: req.seller!.id } });
+  await prisma.storeProductLink.deleteMany({ where: { sellerId: req.seller!.id, platform: "SHOPIFY" } });
   res.json({ ok: true });
 });
 
@@ -45,12 +48,25 @@ export const shopifyDisconnect = asyncHandler(async (req: Request, res: Response
 export const shopifyCallback = asyncHandler(async (req: Request, res: Response) => {
   const back = (q: string) => res.redirect(`${config.sellerPortalUrl}/products?${q}`);
   try {
-    await completeInstall(req.query as Record<string, any>);
+    const { sellerId } = await completeInstall(req.query as Record<string, any>);
+    await registerShopifyWebhooks(sellerId).catch((e) => console.warn(`[Shopify] webhook setup failed: ${e?.message}`));
     back("shopify=connected");
   } catch (e) {
     console.warn(`[Shopify] install failed: ${(e as Error).message}`);
     back(`shopify=error&message=${encodeURIComponent(e instanceof ShopifyError ? e.message : "Could not connect your store")}`);
   }
+});
+
+export const shopifySync = asyncHandler(async (req: Request, res: Response) => {
+  const ctx = await loadSellerContext(req, res);
+  if (!ctx) return;
+  try {
+    // Also (re)registers webhooks for stores connected before live sync existed.
+    await registerShopifyWebhooks(ctx.sellerId).catch((e) => console.warn(`[Shopify] webhook setup failed: ${e?.message}`));
+    const result = await syncStore(ctx.sellerId, "SHOPIFY");
+    await prisma.shopifyConnection.updateMany({ where: { sellerId: ctx.sellerId }, data: { lastSyncAt: new Date() } });
+    res.json(result);
+  } catch (e) { if (!fail(res, e)) throw e; }
 });
 
 /** Read the store and show what an import would do (nothing is saved). */
@@ -80,6 +96,8 @@ export const shopifyImport = asyncHandler(async (req: Request, res: Response) =>
     const summary = await commitRows(prisma as any, ctx.sellerId, v.rows);
     scheduleImageRehost(summary.rows.filter((r) => r.id && (r.result === "created" || r.result === "updated")).map((r) => r.id!));
     await prisma.shopifyConnection.updateMany({ where: { sellerId: ctx.sellerId }, data: { lastSyncAt: new Date() } });
+    // Link the imported products so later store changes reach them.
+    await syncStore(ctx.sellerId, "SHOPIFY").catch((e) => console.warn(`[Shopify] linking after import failed: ${e?.message}`));
     res.json({ format: v.format, totalRows: v.totalRows, ...summary });
   } catch (e) { if (!fail(res, e)) throw e; }
 });
@@ -94,6 +112,14 @@ export const shopifyWebhook = asyncHandler(async (req: Request, res: Response) =
   const shop = String(req.header("x-shopify-shop-domain") || "").toLowerCase();
   if ((topic === "app/uninstalled" || topic === "shop/redact") && shop) {
     await prisma.shopifyConnection.deleteMany({ where: { shop } });
+  } else if (shop && (topic === "products/update" || topic === "inventory_levels/update")) {
+    const conn = await prisma.shopifyConnection.findUnique({ where: { shop } });
+    if (conn) {
+      try {
+        const id = await shopifyProductIdForWebhook(conn.sellerId, topic, req.body);
+        if (id) await syncOneProduct(conn.sellerId, "SHOPIFY", id);
+      } catch (e) { console.warn(`[Shopify] ${topic} sync failed for ${shop}: ${(e as Error).message}`); }
+    }
   }
   res.status(200).json({ ok: true });
 });

@@ -17,6 +17,7 @@ import { initSettlementCron } from "./cron/settlement.cron";
 import { initNotificationCampaignCron } from "./cron/notification-campaign.cron";
 import { installCronLeaderLock } from "./cron/leaderLock";
 import { initAccountDeletionCron } from "./cron/account-deletion.cron";
+import { initStoreSyncCron } from "./cron/store-sync.cron";
 import { prisma } from "./config/prisma";
 import { startJobs, stopJobs } from "./jobs";
 import { HubbleRestClient } from "./services/hubble-rest.service";
@@ -60,6 +61,7 @@ const server = app.listen(port, "0.0.0.0", () => {
     initBbpsRatioCron();
     initAutoBillFetchCron();
     initNotificationCron();
+    initStoreSyncCron();
     initAccountDeletionCron();
   }
 

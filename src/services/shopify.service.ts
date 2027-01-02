@@ -13,13 +13,13 @@ import type { RawVariant } from "./productVariantsImport";
  *
  * Env: SHOPIFY_API_KEY, SHOPIFY_API_SECRET (from the Shopify Partner Dashboard app),
  *      SHOPIFY_APP_URL (public https URL of THIS backend, e.g. https://api.cikka.club),
- *      optional SHOPIFY_SCOPES (default read_products,read_inventory), SHOPIFY_API_VERSION.
+ *      optional SHOPIFY_SCOPES (default read_products,read_inventory,write_orders), SHOPIFY_API_VERSION.
  */
 export const shopifyConfig = () => ({
   apiKey: process.env.SHOPIFY_API_KEY || "",
   apiSecret: process.env.SHOPIFY_API_SECRET || "",
   appUrl: (process.env.SHOPIFY_APP_URL || process.env.API_PUBLIC_URL || "").replace(/\/+$/, ""),
-  scopes: process.env.SHOPIFY_SCOPES || "read_products,read_inventory",
+  scopes: process.env.SHOPIFY_SCOPES || "read_products,read_inventory,write_orders",
   apiVersion: process.env.SHOPIFY_API_VERSION || "2026-10",
 });
 export const shopifyConfigured = () => { const c = shopifyConfig(); return !!(c.apiKey && c.apiSecret && c.appUrl); };
@@ -166,9 +166,9 @@ export async function getConnection(sellerId: string) {
 const VARIANT_FIELDS = `
   pageInfo { hasNextPage endCursor }
   nodes {
-    sku price compareAtPrice inventoryQuantity
+    id sku price compareAtPrice inventoryQuantity
     selectedOptions { name value }
-    inventoryItem { measurement { weight { unit value } } }
+    inventoryItem { id tracked measurement { weight { unit value } } }
   }`;
 
 const PRODUCTS_QUERY = `query Products($cursor: String) {
@@ -197,9 +197,9 @@ export interface ShopifyProductNode {
   options?: { name: string }[];
   images?: { nodes: { url: string }[] };
   variants?: { pageInfo?: PageInfo; nodes: Array<{
-    sku?: string; price?: string; compareAtPrice?: string | null; inventoryQuantity?: number | null;
+    id?: string; sku?: string; price?: string; compareAtPrice?: string | null; inventoryQuantity?: number | null;
     selectedOptions?: { name: string; value: string }[];
-    inventoryItem?: { measurement?: { weight?: { unit?: string; value?: number } | null } | null } | null;
+    inventoryItem?: { id?: string; tracked?: boolean; measurement?: { weight?: { unit?: string; value?: number } | null } | null } | null;
   }> };
 }
 
@@ -207,7 +207,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_THROTTLE_RETRIES = 6;
 
 /** One GraphQL call; waits and retries while Shopify says we are going too fast. */
-async function graphql(shop: string, accessToken: string, query: string, variables: Record<string, unknown>): Promise<any> {
+export async function graphql(shop: string, accessToken: string, query: string, variables: Record<string, unknown>): Promise<any> {
   const c = shopifyConfig();
   for (let attempt = 0; ; attempt++) {
     const res: any = await axios.post(
@@ -221,7 +221,7 @@ async function graphql(shop: string, accessToken: string, query: string, variabl
     if (throttled && attempt < MAX_THROTTLE_RETRIES) { await sleep(1000 * (attempt + 1)); continue; }
     if (res.status !== 200 || res.data?.errors) {
       console.warn(`[Shopify] GraphQL failed for ${shop}: HTTP ${res.status} ${errors.map((e) => e?.message).join("; ")}`);
-      throw new ShopifyError(502, "Could not read products from Shopify. Please try again");
+      throw new ShopifyError(502, "Shopify could not complete the request. Please try again");
     }
     return res.data?.data;
   }
@@ -245,6 +245,27 @@ export async function fetchShopifyProducts(shop: string, accessToken: string, ma
     cursor = page.pageInfo.endCursor;
   }
   return out.slice(0, max);
+}
+
+const PRODUCT_QUERY = `query Product($id: ID!) {
+  product(id: $id) {
+    id handle title descriptionHtml vendor productType status
+    category { fullName }
+    options { name }
+    images(first: 8) { nodes { url } }
+    variants(first: 100) {${VARIANT_FIELDS} }
+  }
+}`;
+
+export async function fetchShopifyProduct(shop: string, accessToken: string, id: string): Promise<ShopifyProductNode | null> {
+  const p: ShopifyProductNode | null = (await graphql(shop, accessToken, PRODUCT_QUERY, { id }))?.product ?? null;
+  let info = p?.variants?.pageInfo;
+  while (p && info?.hasNextPage) {
+    const more: any = (await graphql(shop, accessToken, VARIANTS_QUERY, { id, cursor: info.endCursor }))?.product?.variants;
+    p.variants!.nodes.push(...(more?.nodes || []));
+    info = more?.pageInfo;
+  }
+  return p;
 }
 
 // ── category ──────────────────────────────────────────────────────────────────

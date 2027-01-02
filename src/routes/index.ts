@@ -25,6 +25,7 @@ import cardsRoutes from "./cards.routes";
 import paymentRoutes from "./payment.routes";
 import reviewsRoutes from "./reviews.routes";
 import shopifyRoutes from "./shopify.routes";
+import woocommerceRoutes from "./woocommerce.routes";
 import rewardsRoutes from "./rewards.routes";
 import adminRewardsRoutes from "./adminRewards.routes";
 import shipwayRoutes from "./shipway.routes";
@@ -80,6 +81,7 @@ router.use("/user/orders", userOrdersRoutes);
 router.use("/user-orders", userOrdersRoutes);
 router.use("/reviews", reviewsRoutes);
 router.use("/shopify", shopifyRoutes);
+router.use("/woocommerce", woocommerceRoutes);
 router.use("/cards", cardsRoutes);
 router.use("/user/cards", cardsRoutes);
 // BBPS bill pay via Setu pre-built screens (spec 002): /api/bbps/session, /api/bbps/history[/:id]

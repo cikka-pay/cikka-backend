@@ -2263,3 +2263,49 @@ model CardArtUnlock {
   @@unique([userId, last4])
   @@map("card_art_unlocks")
 }
+
+model WooConnection {
+  id             String    @id @default(uuid())
+  sellerId       String    @unique
+  siteUrl        String    @unique
+  consumerKey    String // encrypted
+  consumerSecret String // encrypted
+  webhookSecret  String
+  lastSyncAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@map("woo_connections")
+}
+
+/// A Cikka product that mirrors a product in the seller's own store.
+model StoreProductLink {
+  id         String   @id @default(uuid())
+  sellerId   String
+  platform   String // SHOPIFY | WOOCOMMERCE
+  externalId String
+  productId  String
+  variants   Json // [{ externalId, inventoryItemId?, options: { Size: "M" } }]
+  snapshot   Json // last values seen in the store, so only real store edits are copied
+  updatedAt  DateTime @updatedAt
+
+  @@unique([sellerId, platform, externalId])
+  @@index([productId])
+  @@map("store_product_links")
+}
+
+model StoreOrderPush {
+  id              String   @id @default(uuid())
+  orderId         String
+  sellerId        String
+  platform        String
+  status          String   @default("PENDING") // PENDING | PUSHED | NEEDS_ATTENTION | CANCELLED
+  externalOrderId String?
+  error           String?
+  attempts        Int      @default(0)
+  nextAttemptAt   DateTime @default(now())
+  createdAt       DateTime @default(now())
+
+  @@unique([orderId, platform])
+  @@index([status, nextAttemptAt])
+  @@map("store_order_pushes")
+}

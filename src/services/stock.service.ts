@@ -16,6 +16,19 @@ import { prisma } from "../config/prisma";
 
 const PROVIDER = "stock";
 
+/** Mirror the order into the seller's own store (if connected). Never fails the order. */
+async function tellStore(action: "queueStoreOrder" | "cancelStoreOrder", orderNumber: string): Promise<void> {
+  if (process.env.NODE_ENV === "test") return;
+  try {
+    await Promise.all([import("./shopifyStore.adapter"), import("./woocommerce.service")]);
+    const sync = await import("./storeSync.service");
+    // Do not hold the buyer's checkout for a slow store; the cron retries.
+    void sync[action](orderNumber).catch((e: any) => console.warn(`[StoreSync] ${action} ${orderNumber}: ${e?.message}`));
+  } catch (e: any) {
+    console.warn(`[StoreSync] ${action} ${orderNumber}: ${e?.message}`);
+  }
+}
+
 type Line = { productId: string; variantId?: string | null; quantity?: number; qty?: number };
 const qtyOf = (l: Line) => Math.max(1, Math.round(Number(l.quantity ?? l.qty) || 1));
 
@@ -47,6 +60,7 @@ export async function decrementStockForOrder(orderNumber: string, lines: Line[])
     await prisma.webhookEvent.deleteMany({ where: { provider: PROVIDER, eventId: orderNumber } }).catch(() => {});
     throw e;
   }
+  await tellStore("queueStoreOrder", orderNumber);
   return true;
 }
 
@@ -79,6 +93,7 @@ async function notifyLowStock(l: Line, sold: number): Promise<void> {
 }
 
 export async function restockForOrder(orderNumber: string, lines: Line[]): Promise<boolean> {
+  await tellStore("cancelStoreOrder", orderNumber);
   const claimed = await prisma.webhookEvent.deleteMany({ where: { provider: PROVIDER, eventId: orderNumber } });
   if (claimed.count !== 1) return false; // never decremented (older order) or already restocked
   for (const l of lines) {
