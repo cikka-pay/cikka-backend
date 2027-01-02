@@ -1,3 +1,4 @@
+import { sellerWantsWhatsapp } from "../services/sellerChannels.service";
 import { restockForOrder } from "../services/stock.service";
 import { Request, Response } from "express";
 import { REWARD_LOCKED_ERROR } from "../services/orderRewardLock.service";
@@ -225,7 +226,7 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   // Automated Meta WhatsApp alert to seller
   const sellerPhone = seller.phone || (seller as any)?.onboarding?.signatoryMobile;
   const sellerBiz = seller.businessName || (seller as any)?.onboarding?.businessName || "Seller Partner";
-  if (sellerPhone) {
+  if (sellerPhone && (await sellerWantsWhatsapp(seller.id))) {
     metaWhatsAppService.sendNewOrderAlert({
       sellerPhone,
       sellerName: sellerBiz,

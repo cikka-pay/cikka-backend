@@ -38,6 +38,8 @@ export async function decrementStockForOrder(orderNumber: string, lines: Line[])
         console.error(`[Stock][ALERT] oversold: order ${orderNumber} product ${l.productId}${l.variantId ? ` variant ${l.variantId}` : ""} qty ${qty}`);
         if (l.variantId) await prisma.productVariant.updateMany({ where: { id: l.variantId, stockQty: { gt: 0 } }, data: { stockQty: 0 } });
         else await prisma.product.updateMany({ where: { id: l.productId, stockQty: { gt: 0 } }, data: { stockQty: 0 } });
+      } else {
+        await notifyLowStock(l, qty);
       }
     }
   } catch (e: any) {
@@ -46,6 +48,34 @@ export async function decrementStockForOrder(orderNumber: string, lines: Line[])
     throw e;
   }
   return true;
+}
+
+/** Seller notice when a sale takes stock down to the low-stock threshold (once per crossing). Never fails the order. */
+async function notifyLowStock(l: Line, sold: number): Promise<void> {
+  try {
+    const product = await prisma.product.findUnique({
+      where: { id: l.productId },
+      select: { sellerId: true, name: true, stockQty: true, lowStockThreshold: true },
+    });
+    if (!product) return;
+    const variant = l.variantId ? await prisma.productVariant.findUnique({ where: { id: l.variantId }, select: { stockQty: true } }) : null;
+    const left = variant ? variant.stockQty : product.stockQty;
+    const threshold = product.lowStockThreshold;
+    const becameLow = left <= threshold && left + sold > threshold;
+    const soldOut = left <= 0 && left + sold > 0;
+    if (!becameLow && !soldOut) return;
+    await prisma.notification.create({
+      data: {
+        sellerId: product.sellerId,
+        type: "INVENTORY",
+        title: soldOut ? `Out of stock: ${product.name}` : `Low stock: ${product.name}`,
+        body: soldOut ? "This item has sold out. Restock it to keep selling." : `Only ${left} left. Restock soon to avoid missing orders.`,
+        metadata: { productId: l.productId },
+      },
+    });
+  } catch (e: any) {
+    console.warn(`[Stock] low-stock notice failed for product ${l.productId}: ${e?.message}`);
+  }
 }
 
 export async function restockForOrder(orderNumber: string, lines: Line[]): Promise<boolean> {

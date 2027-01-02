@@ -289,6 +289,9 @@ model SellerSettings {
   notifyLowStock   Boolean @default(true)
   notifyNewOrder   Boolean @default(true)
   notifySettlement Boolean @default(true)
+  // Channels chosen in Settings > Notifications
+  notifyEmail      Boolean @default(true)
+  notifyWhatsapp   Boolean @default(true)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -101,8 +101,14 @@ export const prisma = new PrismaClient({ adapter }).$extends({
           if (a.create !== undefined) a.create = encryptWriteData(a.create, extra);
           if (a.update !== undefined) a.update = encryptWriteData(a.update, extra);
         }
-        const result = await query(args);
-        return decryptDeep(result);
+        const result = decryptDeep(await query(args));
+        // Every seller dashboard notification also goes out by email if the seller has that channel on.
+        if (model === "Notification" && operation === "create") {
+          void import("../services/sellerChannels.service")
+            .then((m) => m.emailSellerNotification(result as any))
+            .catch((e) => console.warn("[SellerChannels] email failed:", e?.message || e));
+        }
+        return result;
       },
     },
   },

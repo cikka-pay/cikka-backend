@@ -1,0 +1,2 @@
+ALTER TABLE "seller_settings" ADD COLUMN IF NOT EXISTS "notifyEmail" BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE "seller_settings" ADD COLUMN IF NOT EXISTS "notifyWhatsapp" BOOLEAN NOT NULL DEFAULT true;

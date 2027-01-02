@@ -15,6 +15,8 @@ const updateSettingsSchema = z.object({
   notifyLowStock:   z.boolean().optional(),
   notifyNewOrder:   z.boolean().optional(),
   notifySettlement: z.boolean().optional(),
+  notifyEmail:      z.boolean().optional(),
+  notifyWhatsapp:   z.boolean().optional(),
   // Operational preferences (Strict Policy: Only T+7 and T+14)
   settlementCycle:  z.enum(["T_PLUS_7", "T_PLUS_14"]).optional(),
   returnPolicy:     z.string().optional(),

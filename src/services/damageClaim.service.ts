@@ -1,3 +1,4 @@
+import { sellerWantsWhatsapp } from "../services/sellerChannels.service";
 import { prisma } from "../config/prisma";
 import { config } from "../config/env";
 import { NotificationType, OrderStatus } from "../generated/prisma/client";
@@ -150,7 +151,7 @@ async function notifyReplacementCreated(order: { id: string; orderNumber: string
   try {
     const seller = await prisma.seller.findUnique({ where: { id: order.sellerId }, include: { onboarding: true } });
     const phone = seller?.phone || (seller?.onboarding as any)?.signatoryMobile;
-    if (phone) {
+    if (phone && (await sellerWantsWhatsapp(order.sellerId))) {
       await metaWhatsAppService.sendReturnRequestAlert({
         sellerPhone: phone,
         sellerName: seller?.businessName || undefined,

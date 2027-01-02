@@ -3,6 +3,7 @@
  *  - notifySellerNewOrder: dashboard notification + WhatsApp alert (Pack Order / Cancel Order buttons)
  *  - applySellerStrike:    non-compliance strike; 3 strikes suspends the store
  */
+import { sellerWantsWhatsapp } from "../services/sellerChannels.service";
 import { prisma } from "../config/prisma";
 import { NotificationType } from "../generated/prisma/client";
 import { metaWhatsAppService } from "./meta-whatsapp.service";
@@ -61,7 +62,7 @@ export async function notifySellerNewOrder(orderId: string, opts?: { dashboard?:
       .catch(() => {});
 
     const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
-    if (sellerPhone) {
+    if (sellerPhone && (await sellerWantsWhatsapp(order.sellerId))) {
       const sent = await metaWhatsAppService.sendNewOrderAlert({
         sellerPhone,
         sellerName: order.seller?.businessName || "Seller",

@@ -1,3 +1,4 @@
+import { sellerWantsWhatsapp } from "../services/sellerChannels.service";
 import { Request, Response } from "express";
 import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
@@ -430,7 +431,7 @@ async function handleDamageClaimCreated(ret: any, order: any, authUserId: string
   if (!replacementSent) {
     try {
       const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
-      if (sellerPhone) {
+      if (sellerPhone && (await sellerWantsWhatsapp(order.sellerId))) {
         const wa = await metaWhatsAppService.sendReturnRequestAlert({
           sellerPhone, sellerName: order.seller?.businessName || undefined, orderNumber: order.orderNumber,
           productName: ret.product?.name || "Product", reason: `DAMAGED/DEFECTIVE - customer chose ${resolutionLabel.toUpperCase()} (photos in dashboard)`, slaHours: DAMAGE_SLA_HOURS,
@@ -615,7 +616,7 @@ export const createReturn = asyncHandler(async (req: Request, res: Response) => 
   // WhatsApp template to the seller (fails soft: the dashboard notification and SLA cron still cover it)
   try {
     const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
-    if (sellerPhone) {
+    if (sellerPhone && (await sellerWantsWhatsapp(order.sellerId))) {
       const wa = await metaWhatsAppService.sendReturnRequestAlert({
         sellerPhone,
         sellerName: order.seller?.businessName || undefined,
@@ -1227,7 +1228,7 @@ export const createExchange = asyncHandler(async (req: Request, res: Response) =
 
   try {
     const sellerPhone = order.seller?.phone || (order.seller?.onboarding as any)?.signatoryMobile;
-    if (sellerPhone && typeof (metaWhatsAppService as any).sendExchangeRequestAlert === "function") {
+    if (sellerPhone && typeof (metaWhatsAppService as any).sendExchangeRequestAlert === "function" && (await sellerWantsWhatsapp(order.sellerId))) {
       const wa = await metaWhatsAppService.sendExchangeRequestAlert({
         sellerPhone,
         sellerName: order.seller?.businessName || undefined,

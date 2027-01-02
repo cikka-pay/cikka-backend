@@ -1,3 +1,4 @@
+import { sellerWantsWhatsapp } from "../services/sellerChannels.service";
 import { restockForOrder } from "../services/stock.service";
 import cron from "node-cron";
 import { prisma } from "../config/prisma";
@@ -102,7 +103,7 @@ export async function checkAndEnforceOrderSLA() {
 
       // E. Send WhatsApp Notice to Seller
       const sellerPhone = seller.phone || (seller.onboarding as any)?.signatoryMobile;
-      if (sellerPhone) {
+      if (sellerPhone && (await sellerWantsWhatsapp(seller.id))) {
         const text = `⚠️ *URGENT: Order #${order.orderNumber} Cancelled & Performance Impacted*\n\n` +
           `Order #${order.orderNumber} was not packed within the required 2-day dispatch window and has been *automatically cancelled*.\n\n` +
           `A non-compliance strike (${newWarningCount}/3) has been recorded against your account. If your store accumulates 3 strikes, your selling privileges will be suspended.\n\n` +
