@@ -440,23 +440,6 @@ export async function cancelCampaign(id: string): Promise<CampaignDto> {
   return toDto(row, 0);
 }
 
-async function usersAtPromoCap(userIds: string[], cap: number, since: Date): Promise<Set<string>> {
-  if (cap <= 0 || userIds.length === 0) return new Set();
-  const out = new Set<string>();
-  for (let i = 0; i < userIds.length; i += 5000) {
-    const chunk = userIds.slice(i, i + 5000);
-    const rows = await prisma.$queryRaw<{ userId: string }[]>(Prisma.sql`
-      SELECT n."userId" AS "userId"
-      FROM "UserNotification" n
-      WHERE n."userId" IN (${Prisma.join(chunk)}) AND n."createdAt" >= ${since}
-        AND n."metadata"->>'isCampaign' = 'true'
-      GROUP BY n."userId" HAVING COUNT(*) >= ${cap}
-    `);
-    rows.forEach((r) => out.add(r.userId));
-  }
-  return out;
-}
-
 async function sentToday(): Promise<number> {
   const agg = await prisma.notificationCampaign.aggregate({
     _sum: { deliveredCount: true },
@@ -480,15 +463,19 @@ function screenToUrl(screen: string | null): string | undefined {
   }
 }
 
-/** Sends a campaign that is already claimed (status Sending). Applies daily cap and per-user promo cap. */
+/** Sends a campaign that is already claimed (status Sending). No daily or per-user limits: every targeted user gets it. */
 async function deliverCampaign(id: string): Promise<void> {
   const c = await prisma.notificationCampaign.findUnique({ where: { id } });
   if (!c || c.status !== "Sending") return;
   try {
-    const settings = await getNotificationSettings();
     let { userIds } = await resolveSegmentUserIds(c.segmentId);
-    const capped = await usersAtPromoCap(userIds, settings.perUserDailyPromoCap, startOfIstDay());
-    userIds = userIds.filter((u) => !capped.has(u));
+    if (userIds.length === 0) {
+      await prisma.notificationCampaign.update({
+        where: { id },
+        data: { status: "Failed", error: "No users in this audience", sentAt: new Date() },
+      });
+      return;
+    }
 
     // Random sample when the campaign targets less than 100% of the audience.
     if (c.reachPercent < 100) {
@@ -499,23 +486,12 @@ async function deliverCampaign(id: string): Promise<void> {
       userIds = userIds.slice(0, Math.max(1, Math.ceil((userIds.length * c.reachPercent) / 100)));
     }
 
-    const totalUsers = await prisma.user.count();
-    const capUsers = Math.floor((totalUsers * settings.dailyReachCapPercent) / 100);
-    const remaining = Math.max(0, capUsers - (await sentToday()));
-    if (remaining <= 0) {
-      await prisma.notificationCampaign.update({
-        where: { id },
-        data: { status: "Failed", error: "Daily reach cap reached", sentAt: new Date() },
-      });
-      return;
-    }
-    if (userIds.length > remaining) userIds = userIds.slice(0, remaining);
-
     let delivered = 0;
+    const skipReasons = new Map<string, number>();
     const CONCURRENCY = 20;
     for (let i = 0; i < userIds.length; i += CONCURRENCY) {
       const batch = userIds.slice(i, i + CONCURRENCY);
-      // Through the notification engine (P2 promo) so weekly caps, fatigue throttle and quiet hours all apply.
+      // Through the notification engine (P2 promo): quiet hours and the user's own preferences still apply.
       const results = await Promise.all(
         batch.map((userId) =>
           notify({
@@ -530,10 +506,29 @@ async function deliverCampaign(id: string): Promise<void> {
           }).catch(() => null),
         ),
       );
-      delivered += results.filter((r) => r && (r.status === "SENT" || r.status === "PENDING")).length;
+      for (const r of results) {
+        if (r && (r.status === "SENT" || r.status === "PENDING")) {
+          delivered++;
+        } else if (r?.reason) {
+          skipReasons.set(r.reason, (skipReasons.get(r.reason) ?? 0) + 1);
+        }
+      }
       if (i % (CONCURRENCY * 10) === 0) {
         await prisma.notificationCampaign.update({ where: { id }, data: { deliveredCount: delivered } });
       }
+    }
+    if (delivered === 0) {
+      const topReason = [...skipReasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      await prisma.notificationCampaign.update({
+        where: { id },
+        data: {
+          status: "Failed",
+          deliveredCount: 0,
+          error: topReason ? `0 delivered (skipped: ${topReason})` : "0 users delivered",
+          sentAt: new Date(),
+        },
+      });
+      return;
     }
     await prisma.notificationCampaign.update({
       where: { id },

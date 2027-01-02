@@ -100,9 +100,13 @@ export async function dispatchExpoPushForNotification(
       if (Array.isArray(json?.data)) {
         const staleTokens: string[] = [];
         json.data.forEach((ticket, idx) => {
-          if (ticket?.status === "error" && ticket?.details?.error === "DeviceNotRegistered") {
-            const stale = chunk[idx]?.to;
-            if (stale) staleTokens.push(stale);
+          if (ticket?.status === "error") {
+            if (ticket?.details?.error === "DeviceNotRegistered") {
+              const stale = chunk[idx]?.to;
+              if (stale) staleTokens.push(stale);
+            } else {
+              console.warn("[ExpoPush] Ticket error:", ticket?.details?.error || ticket);
+            }
           }
         });
         if (staleTokens.length > 0) {

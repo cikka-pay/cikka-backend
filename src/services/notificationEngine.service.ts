@@ -155,7 +155,8 @@ async function processRow(id: string, now: Date): Promise<NotifyResult> {
     const finalTitle = tpl.title ?? row.title;
     const finalBody = tpl.body ?? row.body;
 
-    if (priority === "P2" || priority === "P3") {
+    // Campaigns an admin sends from cikka-notification have no frequency limit. Automatic promos stay capped.
+    if ((priority === "P2" || priority === "P3") && row.type !== "PROMO_CAMPAIGN") {
       const since = new Date(now.getTime() - WEEK_MS);
       const [sameTier, promos, state] = await Promise.all([
         prisma.userNotification.count({ where: { userId: row.userId, priority, createdAt: { gte: since } } }),

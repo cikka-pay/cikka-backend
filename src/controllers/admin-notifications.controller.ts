@@ -23,7 +23,7 @@ import {
 
 /** Notification admin = SUPER_ADMIN or NOTIFICATION_ADMIN. */
 export function requireNotificationAdmin(req: Request, res: Response, next: NextFunction): void {
-  const role = String(req.admin?.role || "");
+  const role = String(req.admin?.role || "").trim().toUpperCase();
   if (role === "SUPER_ADMIN" || role === "NOTIFICATION_ADMIN") {
     next();
     return;
