@@ -3,7 +3,6 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { prisma } from "../config/prisma";
 import { SETTLEMENT_CYCLE_MAP } from "../utils/enumMaps";
 import { generateApplicationId } from "../services/auth.service";
-import { ensureSellerShipwayWarehouse } from "../services/shipwayWarehouse.service";
 
 export const getProfile = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
@@ -227,6 +226,8 @@ export const updateSettings = asyncHandler(async (req: Request, res: Response) =
 
 export const updateProfile = asyncHandler(async (req: Request, res: Response) => {
   const sellerId = req.seller!.id;
+  // Contact name, email, phone and business address are locked after onboarding
+  // (email/phone are login identifiers), so they are deliberately not read here.
   const {
     brandName,
     businessName,
@@ -234,67 +235,40 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
     businessCategory,
     brandDesc,
     description,
-    contactName,
-    signatoryName,
-    contactEmail,
-    signatoryEmail,
-    contactPhone,
-    signatoryMobile,
-    businessAddr,
     websiteUrl,
     website,
-    instaHandle,
-    otherSocial,
     logoUrl,
   } = req.body;
 
   const resolvedName = brandName || businessName;
   const resolvedCat = category || businessCategory;
   const resolvedDesc = brandDesc !== undefined ? brandDesc : description;
-  const resolvedSignatory = contactName || signatoryName;
-  const resolvedEmail = contactEmail || signatoryEmail;
-  const resolvedPhone = contactPhone || signatoryMobile;
   const resolvedWebsite = websiteUrl !== undefined ? websiteUrl : website;
 
-  // 1. Update Seller record
-  const sellerUpdateData: any = {};
-  if (resolvedName) sellerUpdateData.businessName = resolvedName;
-  if (resolvedEmail) sellerUpdateData.email = resolvedEmail;
-  if (resolvedPhone) sellerUpdateData.phone = resolvedPhone;
+  // The primary category can only be one the seller picked during onboarding.
+  if (resolvedCat !== undefined) {
+    const current = await prisma.sellerOnboarding.findUnique({ where: { sellerId } });
+    const allowed = Array.isArray(current?.productCategories) ? (current.productCategories as string[]) : [];
+    if (allowed.length > 0 && !allowed.includes(resolvedCat)) {
+      res.status(400).json({ success: false, error: "Choose a category you selected during onboarding." });
+      return;
+    }
+  }
 
-  if (Object.keys(sellerUpdateData).length > 0) {
+  // 1. Update Seller record
+  if (resolvedName) {
     await prisma.seller.update({
       where: { id: sellerId },
-      data: sellerUpdateData,
+      data: { businessName: resolvedName },
     });
   }
 
   // 2. Upsert SellerOnboarding record
-  const existingOnboarding = await prisma.sellerOnboarding.findUnique({
-    where: { sellerId },
-  });
-
-  let pickupAddressData = existingOnboarding?.pickupAddress
-    ? (existingOnboarding.pickupAddress as any)
-    : {};
-
-  if (businessAddr !== undefined) {
-    if (typeof pickupAddressData === 'object' && pickupAddressData !== null) {
-      pickupAddressData = { ...pickupAddressData, line1: businessAddr };
-    } else {
-      pickupAddressData = { line1: businessAddr };
-    }
-  }
-
   const onboardingUpdateData: any = {};
-  if (resolvedName !== undefined) onboardingUpdateData.businessName = resolvedName;
+  // Brand name lives on Seller only; SellerOnboarding.businessName is the GST legal name and must not change here.
   if (resolvedCat !== undefined) onboardingUpdateData.businessCategory = resolvedCat;
   if (resolvedDesc !== undefined) onboardingUpdateData.description = resolvedDesc;
-  if (resolvedSignatory !== undefined) onboardingUpdateData.signatoryName = resolvedSignatory;
-  if (resolvedEmail !== undefined) onboardingUpdateData.signatoryEmail = resolvedEmail;
-  if (resolvedPhone !== undefined) onboardingUpdateData.signatoryMobile = resolvedPhone;
   if (resolvedWebsite !== undefined) onboardingUpdateData.website = resolvedWebsite;
-  if (businessAddr !== undefined) onboardingUpdateData.pickupAddress = pickupAddressData;
   if (logoUrl !== undefined) onboardingUpdateData.logoUrl = logoUrl;
 
   const onboarding = await prisma.sellerOnboarding.upsert({
@@ -305,12 +279,6 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
       ...onboardingUpdateData,
     },
   });
-
-  if (businessAddr !== undefined) {
-    ensureSellerShipwayWarehouse(sellerId).catch((err) => {
-      console.warn(`[Shipway Warehouse Sync Notice] Seller #${sellerId}:`, err?.message || err);
-    });
-  }
 
   const updatedSeller = await prisma.seller.findUnique({
     where: { id: sellerId },

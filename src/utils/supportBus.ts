@@ -23,6 +23,17 @@ const bus = new EventEmitter();
 bus.setMaxListeners(0);
 
 const PANEL_CHANNEL = "support:panel";
+const SELLER_PANEL_CHANNEL = "support:seller-panel";
+
+export function emitSellerSupportEvent(event: Omit<SupportRealtimeEvent, "userId"> & { sellerId: string }): void {
+  bus.emit(SELLER_PANEL_CHANNEL, { ...event, userId: event.sellerId });
+}
+
+export function subscribeSellerPanelSupportEvents(listener: (event: SupportRealtimeEvent) => void): () => void {
+  bus.on(SELLER_PANEL_CHANNEL, listener);
+  return () => bus.off(SELLER_PANEL_CHANNEL, listener);
+}
+
 const userChannel = (userId: string) => `user:${userId}`;
 
 export function emitSupportEvent(event: SupportRealtimeEvent): void {

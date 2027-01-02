@@ -172,6 +172,7 @@ model Seller {
   agreementConfig   SellerAgreementConfig?
   teamMembers       TeamMember[]
 
+  supportTickets SellerSupportTicket[]
   @@map("sellers")
 }
 
@@ -1156,6 +1157,7 @@ model AdminUser {
   role         String  @default("COMPLIANCE_OFFICER") // SUPER_ADMIN | ONBOARDING_VERIFIER | COMPLIANCE_OFFICER
   isActive     Boolean @default(true)
 
+  supportChannel String @default("USER") // USER | SELLER | ALL: which support desk this member works
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1363,6 +1365,48 @@ model SupportTicketMessage {
   @@map("support_ticket_messages")
 }
 
+model SellerSupportTicket {
+  id           String                 @id @default(uuid())
+  ticketNumber String                 @unique
+  sellerId     String
+  seller       Seller                 @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  subject      String
+  category     String                 @default("OTHER")
+  priority     String                 @default("MEDIUM")
+  status       String                 @default("OPEN") // OPEN | IN_PROGRESS | RESOLVED | CLOSED
+  description  String                 @db.Text
+  attachments  Json?
+  orderId      String?
+  assignedToId String?
+  resolvedBy   String?
+  resolvedAt   DateTime?
+  messages     SellerSupportMessage[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([sellerId, createdAt])
+  @@index([status, createdAt])
+  @@map("seller_support_tickets")
+}
+
+model SellerSupportMessage {
+  id           String              @id @default(uuid())
+  ticketId     String
+  ticket       SellerSupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  senderType   String // SELLER | AGENT
+  senderId     String
+  senderName   String?
+  body         String              @db.Text
+  templateId   String?
+  sentViaEmail Boolean             @default(false)
+
+  createdAt DateTime @default(now())
+
+  @@index([ticketId, createdAt])
+  @@map("seller_support_messages")
+}
+
 model SupportReplyTemplate {
   id       String  @id @default(uuid())
   title    String
@@ -1371,6 +1415,7 @@ model SupportReplyTemplate {
   body     String  @db.Text
   isActive Boolean @default(true)
 
+  channel  String  @default("USER") // USER | SELLER
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response, Router } from "express";
-import { requireUserAuth } from "../middleware/auth.middleware";
+import { requireSellerAuth, requireUserAuth } from "../middleware/auth.middleware";
+import * as seller from "../controllers/sellerSupport.controller";
 import {
   createUserTicket,
   getMyTickets,
@@ -34,6 +35,11 @@ router.get("/tickets/:id", requireUserAuth, getMyTicketDetail);
 router.post("/tickets/:id/reply", requireUserAuth, replyToMyTicket);
 router.post("/activity", requireUserAuth, trackUserActivity);
 router.post("/inbound-email", handleInboundSupportEmail);
+
+// Seller dashboard
+router.post("/seller/tickets", requireSellerAuth, seller.createMyTicket);
+router.get("/seller/tickets", requireSellerAuth, seller.listMyTickets);
+router.post("/seller/tickets/:id/reply", requireSellerAuth, seller.replyToMyTicket);
 
 export default router;
 

@@ -15,9 +15,10 @@ export async function sellerWantsWhatsapp(sellerId: string): Promise<boolean> {
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Email copy of a seller dashboard notification, when the seller has Email Notifications on. */
-export async function emailSellerNotification(n: { sellerId?: string; title?: string; body?: string }): Promise<void> {
+export async function emailSellerNotification(n: { sellerId?: string; title?: string; body?: string; metadata?: any }): Promise<void> {
   if (process.env.NODE_ENV === "test" || !process.env.RESEND_API_KEY?.trim()) return;
-  if (!n?.sellerId || !n.title) return;
+  // skipEmail: the sender already emailed the seller (or chose not to).
+  if (!n?.sellerId || !n.title || n.metadata?.skipEmail) return;
 
   const seller = await prisma.seller.findUnique({
     where: { id: n.sellerId },

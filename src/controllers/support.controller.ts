@@ -191,13 +191,13 @@ function findAutoReplyTemplate(subject: string, category: string) {
 }
 
 async function ensureDefaultTemplates() {
-  const count = await prisma.supportReplyTemplate.count();
+  const count = await prisma.supportReplyTemplate.count({ where: { channel: "USER" } });
   if (count === 0) {
     await prisma.supportReplyTemplate.createMany({ data: DEFAULT_TEMPLATES });
   }
 }
 
-function interpolateTemplate(
+export function interpolateTemplate(
   text: string,
   vars: Record<string, string | undefined | null>
 ): string {
@@ -239,7 +239,7 @@ async function generateDailyTicketNumber(): Promise<string> {
 
 async function pickAutoAssigneeId(): Promise<string | null> {
   let candidates = await prisma.adminUser.findMany({
-    where: { isActive: true, role: "SUPPORT_AGENT" },
+    where: { isActive: true, role: "SUPPORT_AGENT", supportChannel: { not: "SELLER" } },
     select: { id: true },
     orderBy: { createdAt: "asc" },
   });
@@ -682,6 +682,7 @@ export const supportAdminLogin = asyncHandler(async (req: Request, res: Response
       email: admin.email,
       name: admin.name,
       role: admin.role,
+      supportChannel: admin.supportChannel,
     },
   });
 });
@@ -694,7 +695,7 @@ export const getSupportAdminMe = asyncHandler(async (req: Request, res: Response
   }
   const admin = await prisma.adminUser.findUnique({
     where: { id: adminId },
-    select: { id: true, email: true, name: true, role: true, isActive: true },
+    select: { id: true, email: true, name: true, role: true, isActive: true, supportChannel: true },
   });
   if (!admin || !admin.isActive) {
     res.status(401).json({ error: "Unauthorized" });
@@ -1163,6 +1164,7 @@ export const listUserMovements = asyncHandler(async (req: Request, res: Response
 export const listReplyTemplates = asyncHandler(async (_req: Request, res: Response) => {
   await ensureDefaultTemplates();
   const templates = await prisma.supportReplyTemplate.findMany({
+    where: { channel: "USER" },
     orderBy: { createdAt: "asc" },
   });
   res.json({ success: true, templates });
@@ -1216,6 +1218,26 @@ const ALLOWED_SUPPORT_ROLES = new Set([
   "SUPPORT_VIEWER",
 ]);
 
+const SUPPORT_CHANNELS = new Set(["USER", "SELLER", "ALL"]);
+
+/** Agents and viewers only reach their own desk; admins and leads reach both. */
+export function requireSupportChannel(channel: "USER" | "SELLER") {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const admin = await prisma.adminUser.findUnique({
+      where: { id: req.admin?.id || "" },
+      select: { role: true, supportChannel: true },
+    });
+    const ok =
+      admin &&
+      (admin.role === "SUPER_ADMIN" || admin.role === "SUPPORT_LEAD" || admin.supportChannel !== (channel === "USER" ? "SELLER" : "USER"));
+    if (!ok) {
+      res.status(403).json({ success: false, error: "You do not have access to this support channel" });
+      return;
+    }
+    next();
+  };
+}
+
 export function requireSupportRole(allowedRoles: string[]) {
   const allowed = new Set(allowedRoles.map((r) => r.toUpperCase()));
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -1257,6 +1279,7 @@ export const listSupportTeam = asyncHandler(async (_req: Request, res: Response)
       role: true,
       isActive: true,
       createdAt: true,
+      supportChannel: true,
       updatedAt: true,
     },
     orderBy: { createdAt: "asc" },
@@ -1265,7 +1288,7 @@ export const listSupportTeam = asyncHandler(async (_req: Request, res: Response)
 });
 
 export const inviteSupportMember = asyncHandler(async (req: Request, res: Response) => {
-  const { name, email, role, password, sendEmail = true, loginUrl } = req.body || {};
+  const { name, email, role, password, sendEmail = true, loginUrl, supportChannel } = req.body || {};
   const cleanName = String(name || "").trim();
   const cleanEmail = String(email || "").trim().toLowerCase();
   const cleanRole = String(role || "SUPPORT_AGENT").trim().toUpperCase();
@@ -1293,6 +1316,7 @@ export const inviteSupportMember = asyncHandler(async (req: Request, res: Respon
       name: cleanName,
       email: cleanEmail,
       role: cleanRole,
+      supportChannel: SUPPORT_CHANNELS.has(supportChannel) ? supportChannel : "USER",
       passwordHash,
       isActive: true,
     },
@@ -1303,6 +1327,7 @@ export const inviteSupportMember = asyncHandler(async (req: Request, res: Respon
       role: true,
       isActive: true,
       createdAt: true,
+      supportChannel: true,
     },
   });
 
@@ -1335,7 +1360,7 @@ export const inviteSupportMember = asyncHandler(async (req: Request, res: Respon
 
 export const updateSupportMember = asyncHandler(async (req: Request, res: Response) => {
   const { id } = req.params;
-  const { role, isActive, name } = req.body || {};
+  const { role, isActive, name, supportChannel } = req.body || {};
 
   if (id === req.admin?.id && isActive === false) {
     res.status(400).json({ success: false, error: "You cannot deactivate your own account" });
@@ -1358,6 +1383,9 @@ export const updateSupportMember = asyncHandler(async (req: Request, res: Respon
     }
     data.role = cleanRole;
   }
+  if (SUPPORT_CHANNELS.has(supportChannel)) {
+    data.supportChannel = supportChannel;
+  }
   if (isActive !== undefined) {
     data.isActive = Boolean(isActive);
   }
@@ -1372,6 +1400,7 @@ export const updateSupportMember = asyncHandler(async (req: Request, res: Respon
       role: true,
       isActive: true,
       createdAt: true,
+      supportChannel: true,
     },
   });
 
@@ -1452,7 +1481,7 @@ export const getMasterOverview = asyncHandler(async (_req: Request, res: Respons
     prisma.supportTicket.count({ where: { status: { in: ["RESOLVED", "CLOSED"] } } }),
     prisma.user.count(),
     prisma.adminUser.findMany({
-      select: { id: true, name: true, email: true, role: true, isActive: true, createdAt: true },
+      select: { id: true, name: true, email: true, role: true, isActive: true, createdAt: true, supportChannel: true },
       orderBy: { createdAt: "asc" },
     }),
     prisma.supportTicket.findMany({
@@ -1571,7 +1600,7 @@ export const assignSupportTicket = asyncHandler(async (req: Request, res: Respon
 export const listEmailPreviews = asyncHandler(async (_req: Request, res: Response) => {
   await ensureDefaultTemplates();
   const dbTemplates = await prisma.supportReplyTemplate.findMany({
-    where: { isActive: true },
+    where: { isActive: true, channel: "USER" },
     orderBy: { createdAt: "asc" },
   });
 
